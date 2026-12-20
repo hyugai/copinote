@@ -1,0 +1,203 @@
+use std::fs;
+use std::path::PathBuf;
+
+use copinote::config::Config;
+use copinote::domain::{
+    NormalizedRect, Underline, extract_underline_links, format_underline_quote, slugify,
+};
+use copinote::error::StorageError;
+use copinote::storage::Repository;
+use tempfile::TempDir;
+
+fn setup_repo() -> (TempDir, Repository) {
+    let dir = TempDir::new().expect("temp dir");
+    let config = Config::for_repo_root(dir.path());
+    let repo = Repository::init(config).expect("init repo");
+    (dir, repo)
+}
+
+fn write_fake_pdf(dir: &TempDir, name: &str, body: &[u8]) -> PathBuf {
+    let path = dir.path().join(name);
+    fs::write(&path, body).expect("write fake pdf");
+    path
+}
+
+#[test]
+fn initializes_copinote_storage_root() {
+    let (dir, repo) = setup_repo();
+    assert_eq!(repo.config().storage_root, dir.path().join(".copinote"));
+    assert!(dir.path().join(".copinote").is_dir());
+    assert!(dir.path().join(".copinote/projects").is_dir());
+}
+
+#[test]
+fn discovers_repo_root_from_nested_directory() {
+    let (dir, _repo) = setup_repo();
+    fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+    let nested = dir.path().join("a/b/c");
+    fs::create_dir_all(&nested).unwrap();
+
+    let discovered = Config::discover_from(&nested);
+    assert_eq!(discovered.storage_root, dir.path().join(".copinote"));
+}
+
+#[test]
+fn slugify_handles_punctuation_and_spaces() {
+    assert_eq!(slugify("Distributed Systems 101!").unwrap(), "distributed-systems-101");
+    assert_eq!(slugify("  Raft: Paper (2014) ").unwrap(), "raft-paper-2014");
+    assert!(slugify("   ").is_err());
+    assert!(slugify("!!!").is_err());
+}
+
+#[test]
+fn project_crud_and_rename() {
+    let (_dir, repo) = setup_repo();
+
+    let created = repo
+        .create_project("Distributed Systems", "Core papers")
+        .expect("create project");
+    assert_eq!(created.slug, "distributed-systems");
+    assert_eq!(repo.list_projects().unwrap().len(), 1);
+
+    // Duplicate slug rejected.
+    let err = repo
+        .create_project("distributed systems", "dup")
+        .unwrap_err();
+    assert!(matches!(err, StorageError::ProjectAlreadyExists(_)));
+
+    // Rename moves directory and persists updated manifest.
+    let mut edited = repo.load_project(&created.slug).unwrap();
+    let old_slug = edited.slug.clone();
+    edited.rename("Consensus Papers").unwrap();
+    edited.description = "Updated description".into();
+    let updated = repo.update_project(&old_slug, edited).unwrap();
+
+    assert_eq!(updated.slug, "consensus-papers");
+    assert!(!repo.project_dir(&old_slug).exists());
+    assert!(repo.project_manifest_path(&updated.slug).exists());
+    assert_eq!(
+        repo.load_project("consensus-papers").unwrap().description,
+        "Updated description"
+    );
+
+    repo.delete_project("consensus-papers").unwrap();
+    assert!(repo.list_projects().unwrap().is_empty());
+}
+
+#[test]
+fn dom_crud_copies_readonly_pdf_and_matches_sha256() {
+    let (dir, repo) = setup_repo();
+    let project = repo.create_project("Papers", "").unwrap();
+
+    let pdf_path = write_fake_pdf(&dir, "raft.pdf", b"%PDF-1.4 sample content");
+    let dom = repo
+        .create_dom_from_pdf(&project.slug, "Raft Paper", &pdf_path, 18)
+        .expect("create dom");
+
+    let managed_pdf = repo.dom_pdf_path(&project.slug, &dom);
+    assert!(managed_pdf.exists());
+    assert!(fs::metadata(&managed_pdf).unwrap().permissions().readonly());
+    assert!(repo.dom_annotations_path(&project.slug, &dom.slug).exists());
+    assert!(repo.dom_chapters_dir(&project.slug, &dom.slug).is_dir());
+    assert!(repo.dom_cache_dir(&project.slug, &dom.slug).is_dir());
+
+    // Reject non-PDF paths.
+    let txt_path = write_fake_pdf(&dir, "notes.txt", b"not a pdf");
+    let err = repo
+        .create_dom_from_pdf(&project.slug, "Bad", &txt_path, 1)
+        .unwrap_err();
+    assert!(matches!(err, StorageError::InvalidPdfPath(_)));
+
+    // Find by SHA-256 supports /open reuse.
+    let found = repo
+        .find_dom_by_pdf_sha256(&project.slug, &dom.pdf_sha256)
+        .unwrap()
+        .expect("dom found by sha256");
+    assert_eq!(found.id, dom.id);
+
+    // Rename DOM.
+    let mut edited = found;
+    let old_slug = edited.slug.clone();
+    edited.rename("Raft Extended").unwrap();
+    let renamed = repo.update_dom(&project.slug, &old_slug, edited).unwrap();
+    assert_eq!(renamed.slug, "raft-extended");
+    assert!(!repo.dom_dir(&project.slug, &old_slug).exists());
+
+    // Delete DOM cascades even with read-only managed PDF.
+    repo.delete_dom(&project.slug, &renamed.slug).unwrap();
+    assert!(repo.list_doms(&project.slug).unwrap().is_empty());
+}
+
+#[test]
+fn chapter_and_underline_linking_round_trip() {
+    let (dir, repo) = setup_repo();
+    let project = repo.create_project("Research", "").unwrap();
+    let pdf_path = write_fake_pdf(&dir, "paper.pdf", b"%PDF-1.4 demo");
+    let dom = repo
+        .create_dom_from_pdf(&project.slug, "Demo Paper", &pdf_path, 10)
+        .unwrap();
+
+    // Create two chapters and verify sequential numbering.
+    let ch1 = repo.create_chapter(&project.slug, &dom.slug, "Intro").unwrap();
+    let ch2 = repo
+        .create_chapter(&project.slug, &dom.slug, "Methods")
+        .unwrap();
+    assert_eq!(ch1.rel_path, "chapters/01-intro.md");
+    assert_eq!(ch2.rel_path, "chapters/02-methods.md");
+
+    let dom_reloaded = repo.load_dom(&project.slug, &dom.slug).unwrap();
+    assert_eq!(dom_reloaded.chapters, vec![ch1.rel_path.clone(), ch2.rel_path.clone()]);
+
+    // Add normalized multi-line underline.
+    let r1 = NormalizedRect::from_page_coords(60.0, 200.0, 540.0, 215.0, 600.0, 800.0).unwrap();
+    let r2 = NormalizedRect::from_page_coords(60.0, 220.0, 300.0, 235.0, 600.0, 800.0).unwrap();
+    assert_eq!(r1.to_pixels(1200, 1600), (120, 400, 1080, 430));
+
+    let ul = Underline::new(
+        3,
+        vec![r1, r2],
+        "Exact extracted text span",
+        "yellow",
+        Some(ch2.rel_path.clone()),
+    )
+    .unwrap();
+    let ul = repo.add_underline(&project.slug, &dom.slug, ul).unwrap();
+
+    // Persist a chapter reference linking back to the underline.
+    let mut content = repo.load_chapter(&project.slug, &dom.slug, &ch2.rel_path).unwrap();
+    content.push('\n');
+    content.push_str(&format_underline_quote(3, &ul.id, &ul.quote));
+    repo.save_chapter(&project.slug, &dom.slug, &ch2.rel_path, &content)
+        .unwrap();
+
+    let links = extract_underline_links(&content);
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].label, "p.3");
+    assert_eq!(links[0].underline_id, ul.id);
+
+    let refs = repo
+        .find_underline_references(&project.slug, &dom.slug, &ul.id)
+        .unwrap();
+    assert_eq!(refs, vec![(ch2.rel_path.clone(), 1)]);
+
+    // Delete underline and strip references from chapters.
+    let (_removed, stripped) = repo
+        .delete_underline(&project.slug, &dom.slug, &ul.id, true)
+        .unwrap();
+    assert_eq!(stripped, 1);
+
+    let updated_content = repo.load_chapter(&project.slug, &dom.slug, &ch2.rel_path).unwrap();
+    assert!(extract_underline_links(&updated_content).is_empty());
+    assert!(repo
+        .load_annotations(&project.slug, &dom.slug)
+        .unwrap()
+        .underlines
+        .is_empty());
+
+    // Delete chapter removes manifest reference and file.
+    repo.delete_chapter(&project.slug, &dom.slug, &ch1.rel_path)
+        .unwrap();
+    let dom_after = repo.load_dom(&project.slug, &dom.slug).unwrap();
+    assert_eq!(dom_after.chapters, vec![ch2.rel_path]);
+    assert!(!repo.chapter_path(&project.slug, &dom.slug, &ch1.rel_path).exists());
+}

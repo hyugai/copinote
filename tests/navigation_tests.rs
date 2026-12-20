@@ -1,0 +1,152 @@
+use std::fs;
+
+use copinote::app::{App, EntityRef, Focus, Mode, format_gutter_cell};
+use copinote::config::Config;
+use copinote::storage::Repository;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use tempfile::TempDir;
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn setup_app_with_projects(count: usize) -> (TempDir, App) {
+    let dir = TempDir::new().unwrap();
+    let repo = Repository::init(Config::for_repo_root(dir.path())).unwrap();
+    for i in 1..=count {
+        repo.create_project(&format!("Project {i:02}"), "").unwrap();
+    }
+    let app = App::new(repo).unwrap();
+    (dir, app)
+}
+
+#[test]
+fn vim_j_k_count_gg_g_and_esc() {
+    let (_dir, mut app) = setup_app_with_projects(8);
+    assert_eq!(app.cursor, 0);
+
+    app.handle_key_event(key(KeyCode::Char('j')));
+    assert_eq!(app.cursor, 1);
+
+    // 4j moves down 4 lines.
+    app.handle_key_event(key(KeyCode::Char('4')));
+    assert_eq!(app.count_buffer, "4");
+    app.handle_key_event(key(KeyCode::Char('j')));
+    assert_eq!(app.cursor, 5);
+    assert!(app.count_buffer.is_empty());
+
+    // 12j clamps to last row (index 7).
+    app.handle_key_event(key(KeyCode::Char('1')));
+    app.handle_key_event(key(KeyCode::Char('2')));
+    app.handle_key_event(key(KeyCode::Char('j')));
+    assert_eq!(app.cursor, 7);
+
+    // 3k moves up 3 lines.
+    app.handle_key_event(key(KeyCode::Char('3')));
+    app.handle_key_event(key(KeyCode::Char('k')));
+    assert_eq!(app.cursor, 4);
+
+    // Esc clears pending count without moving.
+    app.handle_key_event(key(KeyCode::Char('5')));
+    app.handle_key_event(key(KeyCode::Esc));
+    assert!(app.count_buffer.is_empty());
+    assert_eq!(app.cursor, 4);
+
+    // gg jumps to top, G jumps to bottom.
+    app.handle_key_event(key(KeyCode::Char('g')));
+    assert!(app.pending_g);
+    app.handle_key_event(key(KeyCode::Char('g')));
+    assert_eq!(app.cursor, 0);
+    assert!(!app.pending_g);
+
+    app.handle_key_event(key(KeyCode::Char('G')));
+    assert_eq!(app.cursor, 7);
+}
+
+#[test]
+fn leading_zero_does_not_start_count() {
+    let (_dir, mut app) = setup_app_with_projects(3);
+    app.handle_key_event(key(KeyCode::Char('0')));
+    assert!(app.count_buffer.is_empty());
+
+    // '10' is valid.
+    app.handle_key_event(key(KeyCode::Char('1')));
+    app.handle_key_event(key(KeyCode::Char('0')));
+    assert_eq!(app.count_buffer, "10");
+}
+
+#[test]
+fn relative_line_number_gutter_left_indents_current_row() {
+    let total = 5;
+    let cursor = 2;
+
+    let r0 = format_gutter_cell(0, cursor, total);
+    let r1 = format_gutter_cell(1, cursor, total);
+    let r2 = format_gutter_cell(2, cursor, total);
+    let r3 = format_gutter_cell(3, cursor, total);
+    let r4 = format_gutter_cell(4, cursor, total);
+
+    assert!(!r0.is_current && r0.text == "  2 ");
+    assert!(!r1.is_current && r1.text == "  1 ");
+    assert!(r2.is_current && r2.text == "3   ");
+    assert!(!r3.is_current && r3.text == "  1 ");
+    assert!(!r4.is_current && r4.text == "  2 ");
+
+    // Current line starts at column 0; non-current rows are indented right.
+    assert!(r2.text.starts_with('3'));
+    assert!(r1.text.starts_with(' '));
+}
+
+#[test]
+fn expand_collapse_and_tab_focus_cycling() {
+    let (dir, mut app) = setup_app_with_projects(1);
+    let pdf_path = dir.path().join("paper.pdf");
+    fs::write(&pdf_path, b"%PDF-1.4 test").unwrap();
+
+    let dom = app
+        .repo()
+        .create_dom_from_pdf("project-01", "Paper", &pdf_path, 4)
+        .unwrap();
+    app.repo()
+        .create_chapter("project-01", &dom.slug, "Intro")
+        .unwrap();
+    app.reload_tree().unwrap();
+
+    assert_eq!(app.nodes.len(), 1);
+    assert!(matches!(app.selected_entity(), Some(EntityRef::Project { .. })));
+
+    // Expand project.
+    app.handle_key_event(key(KeyCode::Char('l')));
+    assert_eq!(app.nodes.len(), 2);
+
+    // Move to DOM and expand it -> reveals PDF and chapter.
+    app.handle_key_event(key(KeyCode::Char('j')));
+    app.handle_key_event(key(KeyCode::Enter));
+    assert_eq!(app.nodes.len(), 4);
+    assert!(matches!(app.nodes[2].entity, EntityRef::Pdf { .. }));
+    assert!(matches!(app.nodes[3].entity, EntityRef::Chapter { .. }));
+
+    // Move to chapter and press h -> jumps to parent DOM.
+    app.cursor = 3;
+    app.handle_key_event(key(KeyCode::Char('h')));
+    assert!(matches!(app.selected_entity(), Some(EntityRef::Dom { .. })));
+
+    // Collapse DOM.
+    app.handle_key_event(key(KeyCode::Char('h')));
+    assert_eq!(app.nodes.len(), 2);
+
+    // Tab cycles Browser -> Preview -> RightPanel -> Browser.
+    assert_eq!(app.focus, Focus::Browser);
+    app.handle_key_event(key(KeyCode::Tab));
+    assert_eq!(app.focus, Focus::Preview);
+    app.handle_key_event(key(KeyCode::Tab));
+    assert_eq!(app.focus, Focus::RightPanel);
+    app.handle_key_event(key(KeyCode::Tab));
+    assert_eq!(app.focus, Focus::Browser);
+
+    // Pressing / enters Command mode.
+    app.handle_key_event(key(KeyCode::Char('/')));
+    assert_eq!(app.mode, Mode::Command);
+    app.handle_key_event(key(KeyCode::Esc));
+    assert_eq!(app.mode, Mode::Normal);
+}

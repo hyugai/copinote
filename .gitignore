@@ -1,5 +1,5 @@
 /target/
 **/*.rs.bk
 *.pdb
-# Remove the line below if this repo is an executable/binary rather than a library
-Cargo.lock
+.copinote/
+

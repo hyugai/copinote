@@ -1,0 +1,281 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use copinote::app::{App, Focus, Mode, RightPanelView};
+use copinote::command::handlers::execute_raw;
+use copinote::command::{Command, CommandError, parse_command, suggest_commands};
+use copinote::config::Config;
+use copinote::editor::RightEditor;
+use copinote::pdf::{PageBBoxes, PdfBackend, PdfResult};
+use copinote::picker::{FilePicker, PickOutcome};
+use copinote::storage::Repository;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use image::{DynamicImage, Rgba, RgbaImage};
+use tempfile::TempDir;
+
+struct MockPicker(PickOutcome);
+
+impl FilePicker for MockPicker {
+    fn pick_pdf(&self, _start_dir: &Path) -> Result<PickOutcome, String> {
+        Ok(self.0.clone())
+    }
+}
+
+struct StubPdfBackend;
+
+impl PdfBackend for StubPdfBackend {
+    fn page_count(&self, _pdf_path: &Path) -> PdfResult<usize> {
+        Ok(2)
+    }
+
+    fn render_page(
+        &self,
+        _pdf_path: &Path,
+        _page: usize,
+        _dpi: u16,
+        out_png: &Path,
+    ) -> PdfResult<PathBuf> {
+        if let Some(parent) = out_png.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let img = DynamicImage::ImageRgba8(RgbaImage::from_pixel(
+            64,
+            64,
+            Rgba([255, 255, 255, 255]),
+        ));
+        img.save(out_png).unwrap();
+        Ok(out_png.to_path_buf())
+    }
+
+    fn extract_bboxes(&self, _pdf_path: &Path) -> PdfResult<Vec<PageBBoxes>> {
+        Ok(Vec::new())
+    }
+}
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn type_command(app: &mut App, cmd: &str) {
+    app.handle_key_event(key(KeyCode::Char('/')));
+    for ch in cmd.chars() {
+        app.handle_key_event(key(KeyCode::Char(ch)));
+    }
+    app.handle_key_event(key(KeyCode::Enter));
+}
+
+fn setup_app() -> (TempDir, App) {
+    let dir = TempDir::new().unwrap();
+    let repo = Repository::init(Config::for_repo_root(dir.path())).unwrap();
+    let app = App::new(repo).unwrap();
+    (dir, app)
+}
+
+#[test]
+fn parses_valid_and_invalid_commands() {
+    assert_eq!(
+        parse_command("/project Distributed Systems").unwrap(),
+        Command::Project {
+            name: "Distributed Systems".into()
+        }
+    );
+    assert_eq!(parse_command("open").unwrap(), Command::Open { path: None });
+    assert_eq!(parse_command("/pdf").unwrap(), Command::Pdf { start_dir: None });
+    assert_eq!(
+        parse_command("/pdf /tmp/papers").unwrap(),
+        Command::Pdf {
+            start_dir: Some("/tmp/papers".into())
+        }
+    );
+    assert_eq!(
+        parse_command("/open ./docs/raft.pdf").unwrap(),
+        Command::Open {
+            path: Some("./docs/raft.pdf".into())
+        }
+    );
+    assert_eq!(parse_command("/edit").unwrap(), Command::Edit);
+    assert_eq!(
+        parse_command("/chapter Leader Election").unwrap(),
+        Command::Chapter {
+            title: "Leader Election".into()
+        }
+    );
+    assert_eq!(parse_command("/del").unwrap(), Command::Del);
+    assert_eq!(parse_command("/w").unwrap(), Command::Write);
+    assert_eq!(parse_command("/q").unwrap(), Command::Quit);
+    assert_eq!(parse_command("/help").unwrap(), Command::Help);
+
+    assert_eq!(parse_command("   "), Err(CommandError::Empty));
+    assert!(matches!(
+        parse_command("/project"),
+        Err(CommandError::MissingArg { command: "project", .. })
+    ));
+    assert!(matches!(
+        parse_command("/chapter"),
+        Err(CommandError::MissingArg { command: "chapter", .. })
+    ));
+    assert!(matches!(
+        parse_command("/del extra"),
+        Err(CommandError::UnexpectedArg { command: "del", .. })
+    ));
+    assert!(matches!(
+        parse_command("/nope"),
+        Err(CommandError::Unknown(_))
+    ));
+}
+
+#[test]
+fn command_mode_project_chapter_edit_del_and_quit() {
+    let (dir, mut app) = setup_app();
+
+    // Create project via / command mode.
+    type_command(&mut app, "project Systems");
+    assert_eq!(app.nodes.len(), 1);
+    assert_eq!(app.command_history, vec!["project Systems".to_owned()]);
+
+    // Universal /edit targets Project in right panel; Esc returns focus to Browser.
+    execute_raw(&mut app, "/edit");
+    assert_eq!(app.focus, Focus::RightPanel);
+    assert_eq!(app.right_panel, RightPanelView::Edit);
+    assert!(matches!(app.active_editor, Some(RightEditor::Project(_))));
+    app.handle_key_event(key(KeyCode::Esc));
+    assert_eq!(app.focus, Focus::Browser);
+
+    // Create DOM and add chapter via /chapter.
+    let pdf_path = dir.path().join("raft.pdf");
+    fs::write(&pdf_path, b"%PDF-1.4 content").unwrap();
+    let dom = app
+        .repo()
+        .create_dom_from_pdf("systems", "Raft", &pdf_path, 12)
+        .unwrap();
+    app.expand_project("systems");
+    app.reload_tree().unwrap();
+    app.cursor = 1; // Select DOM.
+
+    type_command(&mut app, "chapter Overview");
+    let reloaded = app.repo().load_dom("systems", &dom.slug).unwrap();
+    assert_eq!(reloaded.chapters, vec!["chapters/01-overview.md".to_owned()]);
+
+    // /del opens confirm modal; 'n' cancels.
+    type_command(&mut app, "del");
+    assert_eq!(app.mode, Mode::ConfirmDelete);
+    app.handle_key_event(key(KeyCode::Char('n')));
+    assert_eq!(app.mode, Mode::Normal);
+    assert!(app.repo().load_dom("systems", &dom.slug).is_ok());
+
+    // /del + 'y' deletes selected chapter.
+    type_command(&mut app, "del");
+    app.handle_key_event(key(KeyCode::Char('y')));
+    assert_eq!(app.mode, Mode::Normal);
+    assert!(app
+        .repo()
+        .load_dom("systems", &dom.slug)
+        .unwrap()
+        .chapters
+        .is_empty());
+
+    // /help toggles help overlay.
+    type_command(&mut app, "help");
+    assert_eq!(app.mode, Mode::Help);
+    app.handle_key_event(key(KeyCode::Esc));
+    assert_eq!(app.mode, Mode::Normal);
+
+    // /q exits.
+    type_command(&mut app, "q");
+    assert!(app.should_quit);
+}
+
+#[test]
+fn command_history_recall_with_up_and_down() {
+    let (_dir, mut app) = setup_app();
+    type_command(&mut app, "project Alpha");
+    type_command(&mut app, "project Beta");
+
+    app.handle_key_event(key(KeyCode::Char('/')));
+    app.handle_key_event(key(KeyCode::Up));
+    assert_eq!(app.command_input, "project Beta");
+    app.handle_key_event(key(KeyCode::Up));
+    assert_eq!(app.command_input, "project Alpha");
+    app.handle_key_event(key(KeyCode::Down));
+    assert_eq!(app.command_input, "project Beta");
+    app.handle_key_event(key(KeyCode::Down));
+    assert!(app.command_input.is_empty());
+}
+
+#[test]
+fn command_suggestions_and_tab_completion() {
+    let (_dir, mut app) = setup_app();
+    let matches = suggest_commands("/pr");
+    assert_eq!(matches.len(), 1);
+    assert!(matches[0].0.starts_with("project"));
+
+    app.handle_key_event(key(KeyCode::Char('/')));
+    app.handle_key_event(key(KeyCode::Char('p')));
+    app.handle_key_event(key(KeyCode::Char('r')));
+    app.handle_key_event(key(KeyCode::Tab));
+    assert_eq!(app.command_input, "project ");
+}
+
+#[test]
+fn pdf_command_external_picker_outcomes() {
+    let dir = TempDir::new().unwrap();
+    let repo = Repository::init(Config::for_repo_root(dir.path())).unwrap();
+    let mut app = App::with_pdf_backend(repo, Arc::new(StubPdfBackend)).unwrap();
+
+    let pdf_path = dir.path().join("picked.pdf");
+    fs::write(&pdf_path, b"%PDF-1.4 picked").unwrap();
+
+    // Without a project, /pdf warns instead of opening picker.
+    app.set_file_picker(Arc::new(MockPicker(PickOutcome::Selected(pdf_path.clone()))));
+    execute_raw(&mut app, "/pdf");
+    assert!(app.pdf_viewer.is_none());
+
+    // With a project, Selected imports PDF and opens viewer.
+    execute_raw(&mut app, "/project Inbox");
+    execute_raw(&mut app, &format!("/pdf {}", dir.path().display()));
+    assert!(matches!(app.right_panel, RightPanelView::OpenDom { .. }));
+    assert_eq!(app.repo().list_doms("inbox").unwrap().len(), 1);
+
+    // Cancelled leaves state intact.
+    app.set_file_picker(Arc::new(MockPicker(PickOutcome::Cancelled)));
+    execute_raw(&mut app, "/pdf");
+    assert!(app.status.as_ref().unwrap().text.contains("cancelled"));
+
+    // External browser fallback gives guidance to run /open.
+    app.set_file_picker(Arc::new(MockPicker(PickOutcome::OpenedExternalBrowser {
+        tool: "dolphin",
+        dir: dir.path().to_path_buf(),
+    })));
+    execute_raw(&mut app, "/pdf");
+    assert!(app.status.as_ref().unwrap().text.contains("/open"));
+
+    // Unavailable reports helpful error.
+    app.set_file_picker(Arc::new(MockPicker(PickOutcome::Unavailable)));
+    execute_raw(&mut app, "/pdf");
+    assert!(app.status.as_ref().unwrap().text.contains("No external file explorer"));
+}
+
+#[test]
+fn dirty_editor_prompts_before_quit() {
+    let (_dir, mut app) = setup_app();
+    execute_raw(&mut app, "/project Notes");
+    execute_raw(&mut app, "/edit");
+    app.handle_key_event(key(KeyCode::Char('!'))); // Make project name dirty.
+    assert!(app.is_dirty());
+
+    execute_raw(&mut app, "/q");
+    assert_eq!(app.mode, Mode::ConfirmQuit);
+    assert!(!app.should_quit);
+
+    // Cancel keeps app running.
+    app.handle_key_event(key(KeyCode::Esc));
+    assert_eq!(app.mode, Mode::Normal);
+    assert!(!app.should_quit);
+
+    // Save & quit persists change and exits.
+    execute_raw(&mut app, "/q");
+    app.handle_key_event(key(KeyCode::Char('s')));
+    assert!(app.should_quit);
+    assert_eq!(app.repo().list_projects().unwrap()[0].name, "Notes!");
+}

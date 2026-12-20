@@ -1,0 +1,321 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use quick_xml::Reader;
+use quick_xml::events::Event;
+
+use crate::domain::NormalizedRect;
+use crate::error::PdfError;
+use crate::pdf::{LineBox, PageBBoxes, PdfBackend, PdfResult, WordBox};
+
+pub const TOOL_PDFINFO: &str = "pdfinfo";
+pub const TOOL_PDFTOPPM: &str = "pdftoppm";
+pub const TOOL_PDFTOTEXT: &str = "pdftotext";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PopplerStatus {
+    pub pdfinfo: bool,
+    pub pdftoppm: bool,
+    pub pdftotext: bool,
+}
+
+impl PopplerStatus {
+    pub fn all_present(&self) -> bool {
+        self.pdfinfo && self.pdftoppm && self.pdftotext
+    }
+
+    pub fn missing(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if !self.pdfinfo {
+            out.push(TOOL_PDFINFO);
+        }
+        if !self.pdftoppm {
+            out.push(TOOL_PDFTOPPM);
+        }
+        if !self.pdftotext {
+            out.push(TOOL_PDFTOTEXT);
+        }
+        out
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct PopplerBackend;
+
+impl PopplerBackend {
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub fn probe_tools() -> PopplerStatus {
+        let available = |tool: &str| {
+            Command::new(tool)
+                .arg("-v")
+                .output()
+                .map(|_| true)
+                .unwrap_or(false)
+        };
+        PopplerStatus {
+            pdfinfo: available(TOOL_PDFINFO),
+            pdftoppm: available(TOOL_PDFTOPPM),
+            pdftotext: available(TOOL_PDFTOTEXT),
+        }
+    }
+
+    fn map_io_err(tool: &'static str, source: std::io::Error) -> PdfError {
+        if source.kind() == std::io::ErrorKind::NotFound {
+            PdfError::ToolMissing(tool)
+        } else {
+            PdfError::CommandIo { tool, source }
+        }
+    }
+}
+
+impl PdfBackend for PopplerBackend {
+    fn page_count(&self, pdf_path: &Path) -> PdfResult<usize> {
+        let output = Command::new(TOOL_PDFINFO)
+            .arg(pdf_path)
+            .output()
+            .map_err(|e| Self::map_io_err(TOOL_PDFINFO, e))?;
+
+        if !output.status.success() {
+            return Err(PdfError::CommandFailed {
+                tool: TOOL_PDFINFO,
+                status: output.status.to_string(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            });
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        parse_pdfinfo_pages(&stdout)
+    }
+
+    fn render_page(
+        &self,
+        pdf_path: &Path,
+        page: usize,
+        dpi: u16,
+        out_png: &Path,
+    ) -> PdfResult<PathBuf> {
+        if page == 0 {
+            return Err(PdfError::PageOutOfRange {
+                page,
+                page_count: 0,
+            });
+        }
+        if let Some(parent) = out_png.parent() {
+            std::fs::create_dir_all(parent).map_err(|source| PdfError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+
+        // `pdftoppm -singlefile` appends `.png` automatically to the output prefix.
+        let stem = out_png.with_extension("");
+        let output = Command::new(TOOL_PDFTOPPM)
+            .args([
+                "-png",
+                "-singlefile",
+                "-r",
+                &dpi.to_string(),
+                "-f",
+                &page.to_string(),
+                "-l",
+                &page.to_string(),
+            ])
+            .arg(pdf_path)
+            .arg(&stem)
+            .output()
+            .map_err(|e| Self::map_io_err(TOOL_PDFTOPPM, e))?;
+
+        if !output.status.success() {
+            return Err(PdfError::CommandFailed {
+                tool: TOOL_PDFTOPPM,
+                status: output.status.to_string(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            });
+        }
+
+        let produced = stem.with_extension("png");
+        if produced != out_png && produced.exists() {
+            std::fs::rename(&produced, out_png).map_err(|source| PdfError::Io {
+                path: out_png.to_path_buf(),
+                source,
+            })?;
+        }
+        Ok(out_png.to_path_buf())
+    }
+
+    fn extract_bboxes(&self, pdf_path: &Path) -> PdfResult<Vec<PageBBoxes>> {
+        let output = Command::new(TOOL_PDFTOTEXT)
+            .arg("-bbox-layout")
+            .arg(pdf_path)
+            .arg("-")
+            .output()
+            .map_err(|e| Self::map_io_err(TOOL_PDFTOTEXT, e))?;
+
+        if !output.status.success() {
+            return Err(PdfError::CommandFailed {
+                tool: TOOL_PDFTOTEXT,
+                status: output.status.to_string(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            });
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        parse_bbox_layout_xml(&stdout)
+    }
+}
+
+/// Parses the `Pages:` line from `pdfinfo` output.
+pub fn parse_pdfinfo_pages(stdout: &str) -> PdfResult<usize> {
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix("Pages:") {
+            return rest
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or(PdfError::InvalidPageCount);
+        }
+    }
+    Err(PdfError::InvalidPageCount)
+}
+
+fn attr_f64(
+    elem: &quick_xml::events::BytesStart<'_>,
+    key: &[u8],
+) -> PdfResult<Option<f64>> {
+    for attr in elem.attributes() {
+        let attr = attr.map_err(|e| PdfError::XmlParse(e.to_string()))?;
+        if attr.key.as_ref() == key {
+            let val = attr
+                .unescape_value()
+                .map_err(|e| PdfError::XmlParse(e.to_string()))?;
+            let num = val
+                .parse::<f64>()
+                .map_err(|e| PdfError::XmlParse(format!("invalid float {val:?}: {e}")))?;
+            return Ok(Some(num));
+        }
+    }
+    Ok(None)
+}
+
+fn parse_norm_rect(
+    elem: &quick_xml::events::BytesStart<'_>,
+    page_w: f64,
+    page_h: f64,
+) -> PdfResult<Option<NormalizedRect>> {
+    let (Some(x_min), Some(y_min), Some(x_max), Some(y_max)) = (
+        attr_f64(elem, b"xMin")?,
+        attr_f64(elem, b"yMin")?,
+        attr_f64(elem, b"xMax")?,
+        attr_f64(elem, b"yMax")?,
+    ) else {
+        return Ok(None);
+    };
+    let rect = NormalizedRect::from_page_coords(x_min, y_min, x_max, y_max, page_w, page_h)
+        .map_err(|e| PdfError::XmlParse(e.to_string()))?;
+    Ok(Some(rect))
+}
+
+/// Parses XHTML output produced by `pdftotext -bbox-layout` into normalized page/line/word boxes.
+pub fn parse_bbox_layout_xml(xml: &str) -> PdfResult<Vec<PageBBoxes>> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+
+    let mut pages = Vec::new();
+    let mut current_page: Option<PageBBoxes> = None;
+    let mut current_line: Option<LineBox> = None;
+    let mut current_word_rect: Option<NormalizedRect> = None;
+    let mut current_word_text = String::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) => match e.name().as_ref() {
+                b"page" => {
+                    let width_pt = attr_f64(e, b"width")?.unwrap_or(0.0);
+                    let height_pt = attr_f64(e, b"height")?.unwrap_or(0.0);
+                    current_page = Some(PageBBoxes {
+                        page: pages.len() + 1,
+                        width_pt,
+                        height_pt,
+                        lines: Vec::new(),
+                    });
+                }
+                b"line" => {
+                    if let Some(page) = &current_page
+                        && let Some(rect) = parse_norm_rect(e, page.width_pt, page.height_pt)?
+                    {
+                        current_line = Some(LineBox {
+                            rect,
+                            words: Vec::new(),
+                        });
+                    }
+                }
+                b"word" => {
+                    if let Some(page) = &current_page {
+                        current_word_rect = parse_norm_rect(e, page.width_pt, page.height_pt)?;
+                        current_word_text.clear();
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Text(e)) => {
+                if current_word_rect.is_some() {
+                    let text = e
+                        .unescape()
+                        .map_err(|err| PdfError::XmlParse(err.to_string()))?;
+                    current_word_text.push_str(&text);
+                }
+            }
+            Ok(Event::End(ref e)) => match e.name().as_ref() {
+                b"word" => {
+                    if let Some(rect) = current_word_rect.take() {
+                        let trimmed = current_word_text.trim();
+                        if !trimmed.is_empty()
+                            && let Some(line) = &mut current_line
+                        {
+                            line.words.push(WordBox {
+                                text: trimmed.to_owned(),
+                                rect,
+                            });
+                        }
+                    }
+                    current_word_text.clear();
+                }
+                b"line" => {
+                    if let Some(line) = current_line.take()
+                        && !line.words.is_empty()
+                        && let Some(page) = &mut current_page
+                    {
+                        page.lines.push(line);
+                    }
+                }
+                b"page" => {
+                    if let Some(page) = current_page.take() {
+                        pages.push(page);
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Empty(ref e)) => {
+                if e.name().as_ref() == b"page" {
+                    let width_pt = attr_f64(e, b"width")?.unwrap_or(0.0);
+                    let height_pt = attr_f64(e, b"height")?.unwrap_or(0.0);
+                    pages.push(PageBBoxes {
+                        page: pages.len() + 1,
+                        width_pt,
+                        height_pt,
+                        lines: Vec::new(),
+                    });
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(err) => return Err(PdfError::XmlParse(err.to_string())),
+            _ => {}
+        }
+    }
+
+    Ok(pages)
+}
