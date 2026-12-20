@@ -14,11 +14,17 @@ pub const COMMAND_SPECS: &[(&str, &str)] = &[
     ("q", "Quit copinote"),
 ];
 
-/// Returns matching `(usage, description)` entries for the current Command mode prefix.
+/// Returns matching `(usage, description)` entries for the current Command mode prefix,
+/// ordered with the longest matching command first when a prefix is typed.
 pub fn suggest_commands(input: &str) -> Vec<(&'static str, &'static str)> {
-    let prefix = input.trim_start().strip_prefix('/').unwrap_or(input.trim_start());
-    let cmd_part = prefix.split_whitespace().next().unwrap_or("");
-    COMMAND_SPECS
+    let trimmed = input.trim_start();
+    let prefix = trimmed.strip_prefix('/').unwrap_or(trimmed);
+    let cmd_part = prefix
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut matches: Vec<(&'static str, &'static str)> = COMMAND_SPECS
         .iter()
         .copied()
         .filter(|(usage, _)| {
@@ -27,9 +33,43 @@ pub fn suggest_commands(input: &str) -> Vec<(&'static str, &'static str)> {
                     .split_whitespace()
                     .next()
                     .unwrap_or("")
-                    .starts_with(cmd_part)
+                    .starts_with(&cmd_part)
         })
-        .collect()
+        .collect();
+    if !cmd_part.is_empty() {
+        matches.sort_by_key(|(usage, _)| {
+            std::cmp::Reverse(usage.split_whitespace().next().unwrap_or("").len())
+        });
+    }
+    matches
+}
+
+/// Returns the longest matching command name (without leading `/`) when `input` is an
+/// incomplete `/prefix` (at least one character after `/` and no trailing whitespace/arguments).
+pub fn autocomplete_candidate(input: &str) -> Option<&'static str> {
+    let trimmed = input.trim_start();
+    let Some(prefix) = trimmed.strip_prefix('/') else {
+        return None;
+    };
+    if prefix.is_empty() || prefix.contains(char::is_whitespace) {
+        return None;
+    }
+    let token = prefix.to_ascii_lowercase();
+    let (usage, _) = *suggest_commands(&token).first()?;
+    let cmd_name = usage.split_whitespace().next().unwrap_or("");
+    if !cmd_name.is_empty() && token != cmd_name {
+        Some(cmd_name)
+    } else {
+        None
+    }
+}
+
+/// Returns whether the named command accepts arguments (used to append a trailing space).
+pub fn command_takes_args(cmd_name: &str) -> bool {
+    COMMAND_SPECS
+        .iter()
+        .find(|(usage, _)| usage.split_whitespace().next() == Some(cmd_name))
+        .is_some_and(|(usage, _)| usage.contains(' '))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

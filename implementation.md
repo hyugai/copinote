@@ -366,3 +366,179 @@ Example with cursor on absolute line `3`:
 
 - Add `.copinote/` (or `.copinote/**/.cache/`) to `.gitignore` so test data and cached page PNGs don't pollute `git status`.
 - Consider removing `Cargo.lock` from `.gitignore` since `copinote` is a binary crate.
+
+## UI/UX Alignment with `copitask`
+
+Aligned `copinote`'s Ratatui UI/UX with `../copitask` while preserving `copinote`'s `Project -> DOM -> PDF / Chapter` domain and existing commands.
+
+### Changes Made
+
+1. **Layout & Collapsible Right Panel (`src/ui/mod.rs`, `src/ui/right_panel.rs`, `src/app.rs`)**
+   - Switched root layout to 3 vertical regions: `Min(0)` workspace, `Length(1)` status bar, and persistent `Length(3)` bordered `Command` box.
+   - Replaced `RightPanelView::Welcome` with `RightPanelView::Hidden` so the left column fills 100% width by default and opens in a `40% / 60%` horizontal split on `/open` or `/edit`.
+   - `Tab` skips the hidden right panel (`Browser -> Preview -> Browser`); `Esc` closes a clean open right panel back to `Hidden` (dirty editors warn and return focus to `Browser` instead of discarding edits).
+
+2. **Status Bar, Persistent Command Box & Inline Delete (`src/ui/command_bar.rs`, `src/ui/confirm.rs`, `src/command/mod.rs`, `src/app.rs`)**
+   - Added `render_status_bar` with per-mode colored solid badges (`NORMAL`, `COMMAND`, `FUZZY`, `DELETE`, `CONFIRM`, `HELP`, `VIM NORMAL`, `VIM INSERT`, `ANNOTATE`, `PREVIEW`, `PANEL`), entity breadcrumb (`target_breadcrumb()`), dirty/pending indicators, and status/error messages or contextual key hints.
+   - Added persistent 3-line bordered `Command` input box with inline dimmed ghost-text autocomplete suffix, `Left`/`Right`/`Home`/`End`/`Delete` cursor editing (`command_cursor`), longest-match-first `suggest_commands`, `autocomplete_candidate`, and `Enter`-to-complete-or-run.
+   - Highlighted top match in the `Commands` popup with `> ` and `DarkGray` background.
+   - Moved `ConfirmDelete` inline into the bottom Command box with a red border (`Confirm Delete`), removing the centered delete modal while keeping `ConfirmQuit` and `Help` popups.
+
+3. **Browser Tree Visuals & Separate Gutter (`src/ui/browser.rs`)**
+   - Split the Browser inner area into a separate relative-line-number gutter `List` and tree `List` so the selected row's `DarkGray` highlight starts after the line-number column.
+   - Highlighted active border in `Cyan` with `" Browser (Normal) "` title.
+   - Replaced `▾`/`▸` fold glyphs with Nerd Font icons (`\u{f115}`/`\u{f07b}`/`\u{f114}` projects, `\u{f02d}` DOMs, `\u{f1c1}` PDFs, `\u{f15c}` chapters).
+
+4. **`ff` Fuzzy Search (`src/app.rs`, `src/ui/command_bar.rs`, `src/ui/mod.rs`)**
+   - Added `Mode::FuzzySearch`, `pending_f`, `fuzzy_input`, `fuzzy_cursor`, `fuzzy_selected`, `fuzzy_matches()` (subsequence ranking across all projects, DOMs, PDFs, and chapters including collapsed nodes), and `dim_background`.
+   - Results popup (`Results (i/total)`) stays hidden while input is empty, anchors directly above the Command box once typing, cycles with `Tab`/`Shift+Tab`/`Up`/`Down`, and jumps on `Enter` while auto-expanding parent Project/DOM nodes.
+
+5. **Right Panel Badges, Styled Preview & Terminal Cursor Shapes (`src/ui/editor.rs`, `src/ui/pdf_view.rs`, `src/ui/preview.rs`, `src/main.rs`)**
+   - Switched right-panel borders to `Magenta` when actively editing or annotating, `Cyan` when focused read-only, and `DarkGray` when unfocused.
+   - Unified panel titles to `<Entity>[*] [<BADGE>]` (`[READ-ONLY]`, `[ANNOTATE]`, `[EDIT]`, `[VIM NORMAL]`, `[VIM INSERT]`).
+   - Added styled Markdown rendering in `Live Preview` (`#`/`##`/`###` headings, `• ` bullets, `` `code` ``, `**bold**`).
+   - Added `crossterm::cursor::SetCursorStyle` switching in `src/main.rs` (`SteadyBar` in Command/Fuzzy/Insert/form inputs, `SteadyBlock` in Chapter Vim Normal, `DefaultUserShape` elsewhere and restored on exit/panic).
+
+### Tests & Verification
+
+- Updated `tests/navigation_tests.rs` to cover `Tab` skipping hidden right panel, cycling once open, and `Esc` closing a clean panel.
+- Updated `tests/ui_tests.rs` to cover full-width hidden layout, separate gutter highlight, Nerd Font icons, command ghost-text/longest-match autocomplete, inline `ConfirmDelete`, `ff` fuzzy search jump/auto-expand, `[VIM NORMAL]` badge, and styled Markdown preview.
+- Verified with `cargo test`: **28 passed, 0 failed, 0 warnings** (`annotation_tests`: 3, `command_tests`: 6, `navigation_tests`: 4, `pdf_poppler_tests`: 4, `storage_tests`: 6, `ui_tests`: 5).
+
+### Live Preview Initially Hidden
+
+- Added `App::show_preview: bool` (defaults to `false`) in `src/app.rs` so `Browser` fills 100% of the workspace height (and width while the right panel is hidden).
+- Automatically enables `show_preview = true` on `/open` (both `open_dom_pdf` and opening PDF via `edit_selected_entity`) and when pressing `l`/`Enter` on a chapter.
+- `Esc` resets `show_preview = false` when closing a clean right panel (or hiding standalone preview); `Tab` cycling skips hidden `Preview` and hidden `RightPanel`.
+- Updated `src/ui/mod.rs` to split `left_area` `55% / 45%` only when `app.show_preview` is `true`, and otherwise render `Browser` across the full `left_area`.
+- Updated `tests/ui_tests.rs` and `tests/navigation_tests.rs` and verified with `cargo test` (**28 passed, 0 failed, 0 warnings**).
+
+### Editable White `/` in Command Mode
+
+- Initialized `command_input = "/"` and `command_cursor = 1` at all 4 entry points into `Mode::Command` in `src/app.rs` (Normal mode, Project editor, DOM editor, Chapter editor).
+- Updated `Tab` and `Enter` autocomplete in `src/app.rs` to preserve the leading `/`.
+- Updated `autocomplete_candidate` in `src/command/mod.rs` to require a leading `/`.
+- Removed the static yellow `/` prefix in `src/ui/command_bar.rs`, rendering `app.command_input` directly in `Color::White` and positioning the cursor at `app.command_cursor`.
+- Updated `tests/command_tests.rs` and `tests/ui_tests.rs` (including assertions for `Color::White` on `/` and deleting `/` with `Backspace`), and verified with `cargo test` (**28 passed, 0 failed, 0 warnings**).
+
+### PDF Rendering Quality & Readability Fix
+
+1. **Higher DPI & explicit anti-aliasing (`src/pdf/cache.rs`, `src/pdf/poppler.rs`)**
+   - Raised `DEFAULT_RENDER_DPI` from `150` to `200`.
+   - Passed `-aa yes -aaVector yes` explicitly to `pdftoppm`.
+
+2. **High-quality downscaling filter (`src/ui/pdf_view.rs`)**
+   - Switched `StatefulImage::default()` from default `FilterType::Nearest` to `Resize::Fit(Some(FilterType::CatmullRom))` to preserve thin glyph strokes.
+
+3. **Fit-Width scrollable viewport & zoom (`src/app.rs`, `src/ui/pdf_view.rs`)**
+   - Added `PdfViewMode::{FitWidth, FitPage}` (default `FitWidth`), `crop_fit_width_slice`, cached viewport slicing (`composited_image` + `last_slice_key`), and zoom (`50%..=250%` in `25%` steps).
+   - Added PDF reader keys while focused: `j`/`k` scroll within page (stepping to next/prev page at bounds), `[`/`]` and `PgUp`/`PgDn` switch pages directly, `gg`/`G` jump to page top/bottom then first/last page, `w` toggles `Fit-Width`/`Fit-Page`, `+`/`=`/`-` zooms, `t` toggles `Image`/`Text`.
+   - Auto-centers active annotation highlight vertically in `Fit-Width` mode, and switches back to `Image` mode when `/edit` starts PDF annotation.
+
+4. **Protocol diagnostics, env override & `B+guard` text fallback (`src/main.rs`, `src/app.rs`, `src/ui/pdf_view.rs`)**
+   - Added `COPINOTE_IMAGE_PROTOCOL` (`kitty|sixel|iterm2|halfblocks`) and `COPINOTE_FONT_SIZE` (`WxH`) overrides in `src/main.rs` (helpful for `foot` inside `tmux` where Sixel may fall back to `Halfblocks`).
+   - Displayed the active protocol and concise hint in the PDF viewer footer (fitting inside typical 60–64 column right panes).
+   - Added `PdfDisplayMode::{Image, Text}` backed by cached `bboxes` (`pdftotext -bbox-layout`), auto-switching to `Text` when `ProtocolType::Halfblocks` is detected **and** page 1 has extractable text (staying on `Image` for scanned/image-only pages).
+
+5. **Tests & Verification**
+   - Added `protocol_override_crop_math_and_text_fallback_guard` in `tests/pdf_poppler_tests.rs`.
+   - Verified with `cargo test`: **29 passed, 0 failed, 0 warnings**.
+
+### PDF `Fit-Page` Default, RAM-Efficient `Protocol` Cache & Scrolling Performance
+
+1. **Default to `Fit-Page` (`src/app.rs`)**
+   - Changed `open_dom_pdf` to initialize `view_mode: PdfViewMode::FitPage` (keeping `w` to toggle `Fit-Width` / `Fit-Page` and `+`/`-` for zoom).
+   - Eliminated the redundant double `new_resize_protocol()` + full-page clone on page loads.
+
+2. **RAM-efficient fixed `Protocol` LRU cache (`src/app.rs`, `src/ui/pdf_view.rs`)**
+   - Switched from `StatefulProtocol` (`StatefulImage`) to fixed-size `Protocol` (`ratatui_image::Image::new(protocol)`) using `FilterType::CatmullRom`, dropping the decoded ~15.5 MB bitmap immediately after encoding so only compact encoded escape data is retained.
+   - Removed the unused `base_image` field and drop `composited_image` in idle `Fit-Page` read-only mode (keeping one decoded image only while actively in `Fit-Width` or `Annotate` mode).
+   - Added a bounded LRU cache (`PDF_PROTOCOL_CACHE_CAP = 4`, keyed by `PdfCacheKey { project_slug, dom_slug, page, dpi, area_w, area_h, annotations_rev }`), invalidated cleanly on annotation mutations/underline selection changes.
+
+3. **Single persistent background pre-render & pre-encode worker (`src/app.rs`)**
+   - Replaced unbounded `std::thread::spawn` in `prefetch_adjacent_pages()` with `PdfPrefetchWorker` (single worker thread, `mpsc` channels, and `in_flight` deduplication).
+   - Pre-renders disk PNGs and pre-encodes `current_page + 1` / `current_page - 1` into `Protocol` off the UI thread with `FilterType::CatmullRom`; `poll_prefetch_results()` drains completed pages into the LRU cache and triggers a redraw if matching the current page.
+
+4. **Zero-copy underline fast path (`src/pdf/overlay.rs`)**
+   - Added `apply_underlines_into` (consuming `DynamicImage` without cloning when a page has no underlines) while preserving `apply_underlines` for existing callers/tests.
+
+5. **Event coalescing & dirty-only redraws (`src/main.rs`)**
+   - Coalesced all queued `Event::Key` press events (`event::poll(Duration::ZERO)`) before drawing so rapid/held `j`/`k` jumps straight to the target page in one render.
+   - Skipped idle redraws when no input, resize, or completed background prefetch occurred.
+
+6. **Tests & Verification**
+   - Updated `tests/pdf_poppler_tests.rs` to assert `Fit-Page` default, idle `composited_image.is_none()` after draw, cache retention across page flips, and cache invalidation.
+   - Verified with `cargo test`: **29 passed, 0 failed, 0 warnings**.
+
+### Fast Zero-Dep RLE Sixel Encoder, Non-Blocking Latest-Wins Worker & Breadcrumb Cache
+
+1. **Fast zero-dep PDF-tuned RLE Sixel encoder (`src/pdf/sixel.rs`, `src/pdf/mod.rs`)**
+   - Replaced `ratatui-image`'s hardcoded `DiffusionMethod::Stucki` + `Quality::HIGH` Sixel encoding with a zero-dependency dither-free RLE Sixel encoder (`FastSixel`, `FastSixelWidget`, `encode_rgb8_fast_sixel`) using a fixed 23-color palette (16-level grayscale ramp + 6 underline colors + cyan annotate highlight tint).
+   - Uses `FilterType::CatmullRom` resizing to exact pixel dimensions, RLE-encodes runs (`!<count><ch>`), emits only used palette definitions, and wraps output with `tmux` passthrough when `detect_tmux()` is true.
+   - Kept `ratatui-image` `Protocol` for Kitty / iTerm2 / Halfblocks via `RenderedPageImage::{FastSixel, Protocol}`.
+
+2. **Full panel width default (`src/app.rs`)**
+   - Changed `open_dom_pdf` back to `PdfViewMode::FitWidth` so pages span the full width of the right panel (with `w` toggling `Fit-Page` and `+`/`-` zooming).
+
+3. **Non-blocking latest-wins background worker (`src/app.rs`, `src/ui/pdf_view.rs`)**
+   - Upgraded `PdfPrefetchWorker` with a `Condvar`-backed priority `VecDeque` (`enqueue_priority` pushes to front and bumps `desired_gen`, `enqueue_prefetch` pushes to back) so stale skipped pages are aborted immediately.
+   - On `Fit-Page` read-only cache misses, `reload_pdf_page_image()` enqueues non-blockingly and shows `[loading]` in the title instead of freezing the UI thread.
+
+4. **Cached status-bar breadcrumb (`src/app.rs`, `src/ui/command_bar.rs`)**
+   - Added `App::cached_breadcrumb`, updated inside `refresh_preview()`, removing repeated per-frame `load_project()` / `load_dom()` TOML reads in `render_status_bar()`.
+
+5. **Tests & Verification**
+   - Added `fast_sixel_encoder_uses_rle_and_tmux_passthrough` and updated `protocol_override_crop_math_and_text_fallback_guard` in `tests/pdf_poppler_tests.rs`.
+   - Verified with `cargo test`: **30 passed, 0 failed, 0 warnings** (`pdf_poppler_tests` time dropped from 3.79s to 1.65s).
+   - Built release binary with `cargo build --release`.
+
+### Sixel Blurriness & `tmux` Pane Clipping Fix
+
+1. **Raw Sixel by default in `tmux` + 6-px band clamping (`src/pdf/sixel.rs`, `src/app.rs`)**
+   - Defaulted `should_use_tmux_passthrough()` to `false` so `tmux 3.8` clips raw Sixel strictly inside the pane instead of bypassing bounds via `\x1bPtmux;` passthrough (opt-in via `COPINOTE_TMUX_PASSTHROUGH=1|true|yes|on`).
+   - Clamped `max_h` and `target_h` down to multiples of 6 pixels so Sixel bands never overflow the pane's bottom border.
+   - Switched Sixel header from `P2=1` to `P2=0` (opaque background) to prevent stale text bleeding through.
+
+2. **Real `foot` cell pixel size via `crossterm::terminal::window_size()` (`src/main.rs`)**
+   - When `Picker::from_query_stdio()` fails or falls back to `(8, 16)`, reads kernel `TIOCGWINSZ` dimensions via `crossterm::terminal::window_size()` to compute exact `(width / columns, height / rows)`.
+   - Keeps `COPINOTE_FONT_SIZE=WxH` and `COPINOTE_IMAGE_PROTOCOL` as highest-priority overrides.
+
+3. **Text-clarity levels curve (`src/pdf/sixel.rs`)**
+   - Added `grayscale_level_for_luma()` (`<= 48 -> 0`, `>= 232 -> 15`, linear stretch in between) so thin anti-aliased strokes remain dark and crisp after `CatmullRom` downscaling.
+
+4. **Fullscreen PDF toggle (`z`) & footer diagnostics (`src/app.rs`, `src/ui/mod.rs`, `src/ui/pdf_view.rs`)**
+   - Added `App::pdf_fullscreen` and `toggle_pdf_fullscreen()` bound to `z` in the focused PDF pane (expands PDF across 100% terminal width; resets on `Esc` close).
+   - Updated the PDF footer to display active cell pixel size and `tmux` mode (e.g., `Proto: Sixel 10x20 raw | Fit-Width 100% | w:fit z:full +/-:zoom t:text`).
+
+5. **Tests & Verification**
+   - Expanded `fast_sixel_encoder_uses_rle_and_tmux_passthrough` and `protocol_override_crop_math_and_text_fallback_guard` in `tests/pdf_poppler_tests.rs`.
+   - Verified with `cargo test`: **30 passed, 0 failed, 0 warnings**.
+   - Rebuilt release binary with `cargo build --release`.
+
+### Full-Color `icy_sixel` (`DiffusionMethod::None`, `Quality::LOW`) & Mild Sharpen
+
+- Added `icy_sixel = "0.1.3"` directly to `Cargo.toml` (already present in `Cargo.lock`).
+- Replaced the 23-color fixed palette encoder in `src/pdf/sixel.rs` with `icy_sixel::sixel_string(..., PixelFormat::RGB888, DiffusionMethod::None, MethodForLargest::Auto, MethodForRep::Auto, Quality::LOW)` so book covers, colored headings, code blocks, links, underlines, and subpixel anti-aliased text fringes render with accurate adaptive 256 colors and no Stucki dithering noise.
+- Added a mild `unsharpen(0.6, 8)` pass in `FastSixel::from_image` when downscaling after `FilterType::CatmullRom`.
+- Retained 6-px band height clamping, raw Sixel default in `tmux` (`COPINOTE_TMUX_PASSTHROUGH=1` opt-in), `crossterm::terminal::window_size()` cell sizing, and the `z` fullscreen PDF toggle.
+- Updated `fast_sixel_encoder_preserves_colors_and_tmux_passthrough` in `tests/pdf_poppler_tests.rs` to assert accurate adaptive navy-blue color preservation, valid framing, `tmux` passthrough wrapping, and 6-px band clamping.
+- Verified with `cargo test` (**30 passed, 0 failed, 0 warnings**) and rebuilt release binary with `cargo build --release`.
+
+### Default `COPINOTE_IMAGE_PROTOCOL` to `sixel`
+
+- Updated `src/main.rs` so `picker.set_protocol_type(...)` defaults to `ProtocolType::Sixel` whenever `COPINOTE_IMAGE_PROTOCOL` is unset or invalid (still overridden by `COPINOTE_IMAGE_PROTOCOL=kitty|iterm2|halfblocks|sixel`).
+- Verified with `cargo test` (**30 passed, 0 failed, 0 warnings**) and rebuilt release binary (`cargo build --release`).
+
+### Lazy Per-Page `bboxes` Cache (RAM Optimization)
+
+- Added `bboxes_dir`, `page_bboxes_json_path`, and `get_or_extract_page_bboxes` in `src/pdf/cache.rs`:
+  - Fast path reads only `.cache/bboxes/page-{page}.json` (~32 KB avg on `Docker Deep Dive`).
+  - Migration path splits legacy monolithic `.cache/bboxes.json` once into per-page files and returns only the requested page.
+  - Extract path runs `backend.extract_bboxes`, writes per-page files (no new monolithic `bboxes.json`), and returns only the requested page.
+  - Preserved `get_or_extract_bboxes` for existing callers/tests.
+- Replaced `PdfViewerState::bboxes: Vec<PageBBoxes>` with `current_bboxes: Option<PageBBoxes>` in `src/app.rs` and added `App::ensure_current_page_bboxes()`:
+  - In `Sixel`/image mode, `/open` skips `bboxes` completely (`current_bboxes: None`, ~0 MB).
+  - Loads lazily on `t` (`Text` view), `/edit` (`Annotate`), or `Halfblocks` fallback check on `/open`.
+  - Drops `current_bboxes` immediately on page change (reloaded only when in `Text` or `Annotate` mode), on exiting `Annotate` in `Image` mode, on toggling back to `Image` mode, and on closing the right panel.
+- Added `lazy_per_page_bboxes_cache_and_legacy_migration` in `tests/pdf_poppler_tests.rs`.
+- Verified with `cargo test` (**31 passed, 0 failed, 0 warnings**) and rebuilt release binary (`cargo build --release`).

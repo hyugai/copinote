@@ -1,6 +1,7 @@
 pub mod cache;
 pub mod overlay;
 pub mod poppler;
+pub mod sixel;
 
 use std::path::{Path, PathBuf};
 

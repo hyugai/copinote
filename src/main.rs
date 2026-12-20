@@ -3,6 +3,7 @@ use std::io;
 use std::panic;
 use std::time::Duration;
 
+use crossterm::cursor::SetCursorStyle;
 use crossterm::event::{self, Event, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -10,16 +11,57 @@ use crossterm::terminal::{
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui_image::picker::Picker;
+use ratatui_image::picker::{Picker, ProtocolType};
 
-use copinote::app::App;
+use copinote::app::{App, Focus, Mode, RightPanelView, parse_font_size, parse_image_protocol};
 use copinote::config::Config;
+use copinote::editor::RightEditor;
 use copinote::storage::Repository;
 use copinote::ui;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CursorShape {
+    Default,
+    Block,
+    Bar,
+}
+
+impl CursorShape {
+    fn to_crossterm(self) -> SetCursorStyle {
+        match self {
+            CursorShape::Default => SetCursorStyle::DefaultUserShape,
+            CursorShape::Block => SetCursorStyle::SteadyBlock,
+            CursorShape::Bar => SetCursorStyle::SteadyBar,
+        }
+    }
+}
+
+fn desired_cursor_shape(app: &App) -> CursorShape {
+    match app.mode {
+        Mode::Command | Mode::FuzzySearch => CursorShape::Bar,
+        Mode::Normal
+            if app.focus == Focus::RightPanel
+                && matches!(app.right_panel, RightPanelView::Edit) =>
+        {
+            match &app.active_editor {
+                Some(RightEditor::Chapter(ch)) if ch.insert_mode => CursorShape::Bar,
+                Some(RightEditor::Chapter(_)) => CursorShape::Block,
+                Some(RightEditor::Project(_)) => CursorShape::Bar,
+                Some(RightEditor::Dom(dom)) if dom.editing_title => CursorShape::Bar,
+                _ => CursorShape::Default,
+            }
+        }
+        _ => CursorShape::Default,
+    }
+}
+
 fn restore_terminal() {
     let _ = disable_raw_mode();
-    let _ = execute!(io::stdout(), LeaveAlternateScreen);
+    let _ = execute!(
+        io::stdout(),
+        SetCursorStyle::DefaultUserShape,
+        LeaveAlternateScreen
+    );
 }
 
 fn main() -> anyhow::Result<()> {
@@ -40,22 +82,78 @@ fn main() -> anyhow::Result<()> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::from_fontsize((8, 16)));
+    let mut picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::from_fontsize((8, 16)));
+    // Inside tmux, stdio font-size queries often fail and silently fall back to (8, 16).
+    // Prefer real kernel TIOCGWINSZ pixel dimensions when available.
+    if picker.font_size() == (8, 16)
+        && let Ok(ws) = crossterm::terminal::window_size()
+        && ws.width > 0
+        && ws.height > 0
+        && ws.columns > 0
+        && ws.rows > 0
+    {
+        let fw = (ws.width / ws.columns).max(1);
+        let fh = (ws.height / ws.rows).max(1);
+        let proto = picker.protocol_type();
+        picker = Picker::from_fontsize((fw, fh));
+        picker.set_protocol_type(proto);
+    }
+    if let Ok(raw_size) = env::var("COPINOTE_FONT_SIZE")
+        && let Some((w, h)) = parse_font_size(&raw_size)
+    {
+        let proto = picker.protocol_type();
+        picker = Picker::from_fontsize((w, h));
+        picker.set_protocol_type(proto);
+    }
+    let proto = env::var("COPINOTE_IMAGE_PROTOCOL")
+        .ok()
+        .and_then(|raw| parse_image_protocol(&raw))
+        .unwrap_or(ProtocolType::Sixel);
+    picker.set_protocol_type(proto);
     app.set_picker(picker);
+
+    let mut current_shape = CursorShape::Default;
+    let mut needs_redraw = true;
 
     let run_result = (|| -> anyhow::Result<()> {
         loop {
-            terminal.draw(|frame| ui::render(frame, &mut app))?;
+            if app.poll_prefetch_results() {
+                needs_redraw = true;
+            }
+
+            if needs_redraw {
+                let next_shape = desired_cursor_shape(&app);
+                if next_shape != current_shape {
+                    execute!(terminal.backend_mut(), next_shape.to_crossterm())?;
+                    current_shape = next_shape;
+                }
+                terminal.draw(|frame| ui::render(frame, &mut app))?;
+                needs_redraw = false;
+            }
 
             if app.should_quit {
                 break;
             }
 
-            if event::poll(Duration::from_millis(200))?
-                && let Event::Key(key) = event::read()?
-                && key.kind == KeyEventKind::Press
-            {
-                app.handle_key_event(key);
+            if event::poll(Duration::from_millis(50))? {
+                loop {
+                    match event::read()? {
+                        Event::Key(key) if key.kind == KeyEventKind::Press => {
+                            app.handle_key_event(key);
+                            needs_redraw = true;
+                            if app.should_quit {
+                                break;
+                            }
+                        }
+                        Event::Resize(_, _) => {
+                            needs_redraw = true;
+                        }
+                        _ => {}
+                    }
+                    if !event::poll(Duration::ZERO)? {
+                        break;
+                    }
+                }
             }
         }
         Ok(())

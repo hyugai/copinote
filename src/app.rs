@@ -1,21 +1,27 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use image::DynamicImage;
-use ratatui_image::picker::Picker;
-use ratatui_image::protocol::StatefulProtocol;
+use ratatui::layout::Rect;
+use ratatui_image::picker::{Picker, ProtocolType};
+use ratatui_image::protocol::Protocol;
+use ratatui_image::{FilterType, Resize};
 
-use crate::command::{handlers, suggest_commands};
+use crate::command::{autocomplete_candidate, command_takes_args, handlers, suggest_commands};
 use crate::domain::{Underline, format_underline_quote};
 use crate::editor::{
     ChapterEditor, DomEditor, PdfAnnotateState, ProjectEditor, RightEditor,
 };
 use crate::error::Result;
-use crate::pdf::cache::{DEFAULT_RENDER_DPI, get_or_extract_bboxes, get_or_render_page};
-use crate::pdf::overlay::{apply_underlines, draw_highlight_rect};
+use crate::pdf::cache::{
+    DEFAULT_RENDER_DPI, get_or_extract_page_bboxes, get_or_render_page,
+};
+use crate::pdf::overlay::{apply_underlines_into, draw_highlight_rect};
 use crate::pdf::poppler::PopplerBackend;
+use crate::pdf::sixel::{FastSixel, should_use_tmux_passthrough};
 use crate::pdf::{PageBBoxes, PdfBackend};
 use crate::picker::{FilePicker, PickOutcome, SystemFilePicker};
 use crate::storage::{Repository, fs as storage_fs};
@@ -25,6 +31,7 @@ use image::Rgba;
 pub enum Mode {
     Normal,
     Command,
+    FuzzySearch,
     ConfirmDelete,
     ConfirmQuit,
     Help,
@@ -35,7 +42,9 @@ impl Mode {
         match self {
             Self::Normal => "NORMAL",
             Self::Command => "COMMAND",
-            Self::ConfirmDelete | Self::ConfirmQuit => "CONFIRM",
+            Self::FuzzySearch => "FUZZY",
+            Self::ConfirmDelete => "DELETE",
+            Self::ConfirmQuit => "CONFIRM",
             Self::Help => "HELP",
         }
     }
@@ -132,12 +141,315 @@ pub struct BrowserNode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RightPanelView {
-    Welcome,
+    Hidden,
     OpenDom {
         project_slug: String,
         dom_slug: String,
     },
     Edit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FuzzyMatch {
+    pub name: String,
+    pub breadcrumb: String,
+    pub entity: EntityRef,
+    pub score: usize,
+}
+
+fn byte_index_at_char(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(i, _)| i)
+        .unwrap_or(s.len())
+}
+
+fn fuzzy_score(query: &str, name: &str, breadcrumb: &str) -> Option<usize> {
+    let q: Vec<char> = query.to_lowercase().chars().collect();
+    if q.is_empty() {
+        return Some(0);
+    }
+    if let Some(s) = subseq_score(&q, name) {
+        return Some(1000 + s);
+    }
+    let full = format!("{breadcrumb} > {name}");
+    subseq_score(&q, &full)
+}
+
+fn subseq_score(query: &[char], target: &str) -> Option<usize> {
+    let t: Vec<char> = target.to_lowercase().chars().collect();
+    let mut qi = 0usize;
+    let mut score = 0usize;
+    let mut prev_match: Option<usize> = None;
+    for (ti, &ch) in t.iter().enumerate() {
+        if ch == query[qi] {
+            score += 1;
+            if prev_match == Some(ti.wrapping_sub(1)) {
+                score += 5;
+            }
+            if ti == 0 || matches!(t[ti - 1], ' ' | '-' | '_' | '>' | '/') {
+                score += 4;
+            }
+            prev_match = Some(ti);
+            qi += 1;
+            if qi == query.len() {
+                if t == query {
+                    score += 50;
+                } else if t.starts_with(query) {
+                    score += 20;
+                }
+                return Some(score);
+            }
+        }
+    }
+    None
+}
+
+pub const PDF_SCROLL_STEP_PX: u32 = 160;
+pub const PDF_ZOOM_MIN_PCT: u16 = 50;
+pub const PDF_ZOOM_MAX_PCT: u16 = 250;
+pub const PDF_ZOOM_STEP_PCT: u16 = 25;
+pub const PDF_PROTOCOL_CACHE_CAP: usize = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PdfCacheKey {
+    pub project_slug: String,
+    pub dom_slug: String,
+    pub page: usize,
+    pub dpi: u16,
+    pub area_w: u16,
+    pub area_h: u16,
+    pub annotations_rev: u64,
+}
+
+/// Encoded page image: uses our fast zero-dep RLE Sixel encoder for `Sixel`
+/// (avoiding `ratatui-image`'s slow Stucki dithering) and `Protocol` otherwise.
+pub enum RenderedPageImage {
+    FastSixel(FastSixel),
+    Protocol(Protocol),
+}
+
+fn encode_page_image(
+    picker: &Picker,
+    image: DynamicImage,
+    area: Rect,
+    is_tmux: bool,
+) -> Option<RenderedPageImage> {
+    if picker.protocol_type() == ProtocolType::Sixel {
+        Some(RenderedPageImage::FastSixel(FastSixel::from_image(
+            &image,
+            area,
+            picker.font_size(),
+            is_tmux,
+        )))
+    } else {
+        picker
+            .new_protocol(image, area, Resize::Fit(Some(FilterType::CatmullRom)))
+            .ok()
+            .map(RenderedPageImage::Protocol)
+    }
+}
+
+struct PrefetchJob {
+    key: PdfCacheKey,
+    pdf_path: PathBuf,
+    cache_dir: PathBuf,
+    underlines: Vec<Underline>,
+    picker: Picker,
+    area: Rect,
+    is_tmux: bool,
+    priority_gen: Option<u64>,
+    backend: Arc<dyn PdfBackend>,
+}
+
+struct PrefetchResult {
+    key: PdfCacheKey,
+    image: RenderedPageImage,
+    underline_count: usize,
+}
+
+struct WorkerQueue {
+    jobs: VecDeque<PrefetchJob>,
+    in_flight: HashSet<PdfCacheKey>,
+    shutdown: bool,
+}
+
+struct PdfPrefetchWorker {
+    queue: Arc<(Mutex<WorkerQueue>, Condvar)>,
+    rx: mpsc::Receiver<PrefetchResult>,
+    desired_gen: Arc<AtomicU64>,
+}
+
+impl Drop for PdfPrefetchWorker {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.queue;
+        if let Ok(mut q) = lock.lock() {
+            q.shutdown = true;
+            cvar.notify_all();
+        }
+    }
+}
+
+impl PdfPrefetchWorker {
+    fn spawn() -> Self {
+        let queue = Arc::new((
+            Mutex::new(WorkerQueue {
+                jobs: VecDeque::new(),
+                in_flight: HashSet::new(),
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let (res_tx, res_rx) = mpsc::channel::<PrefetchResult>();
+        let desired_gen = Arc::new(AtomicU64::new(0));
+
+        let q_bg = Arc::clone(&queue);
+        let gen_bg = Arc::clone(&desired_gen);
+
+        std::thread::spawn(move || loop {
+            let job = {
+                let (lock, cvar) = &*q_bg;
+                let mut q = match lock.lock() {
+                    Ok(guard) => guard,
+                    Err(_) => break,
+                };
+                while q.jobs.is_empty() && !q.shutdown {
+                    q = match cvar.wait(q) {
+                        Ok(guard) => guard,
+                        Err(_) => return,
+                    };
+                }
+                if q.shutdown {
+                    break;
+                }
+                q.jobs.pop_front()
+            };
+            let Some(job) = job else {
+                continue;
+            };
+
+            // Skip superseded priority jobs immediately (latest-wins).
+            let current_gen = gen_bg.load(Ordering::Acquire);
+            let stale = job.priority_gen.is_some_and(|g| g < current_gen);
+            if stale {
+                if let Ok(mut q) = q_bg.0.lock() {
+                    q.in_flight.remove(&job.key);
+                }
+                continue;
+            }
+
+            let outcome = (|| -> Option<RenderedPageImage> {
+                let png_path = get_or_render_page(
+                    job.backend.as_ref(),
+                    &job.pdf_path,
+                    &job.cache_dir,
+                    job.key.page,
+                    job.key.dpi,
+                )
+                .ok()?;
+                if job.priority_gen.is_some_and(|g| g < gen_bg.load(Ordering::Acquire)) {
+                    return None;
+                }
+                let base = image::open(&png_path).ok()?;
+                let ul_refs: Vec<&Underline> = job.underlines.iter().collect();
+                let composited = apply_underlines_into(base, &ul_refs, None);
+                encode_page_image(&job.picker, composited, job.area, job.is_tmux)
+            })();
+
+            if let Ok(mut q) = q_bg.0.lock() {
+                q.in_flight.remove(&job.key);
+            }
+            if let Some(image) = outcome {
+                let _ = res_tx.send(PrefetchResult {
+                    key: job.key,
+                    image,
+                    underline_count: job.underlines.len(),
+                });
+            }
+        });
+
+        Self {
+            queue,
+            rx: res_rx,
+            desired_gen,
+        }
+    }
+
+    fn enqueue_priority(&self, mut job: PrefetchJob) {
+        let generation = self.desired_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        job.priority_gen = Some(generation);
+        let (lock, cvar) = &*self.queue;
+        if let Ok(mut q) = lock.lock() {
+            q.jobs.retain(|j| j.key != job.key);
+            q.in_flight.insert(job.key.clone());
+            q.jobs.push_front(job);
+            cvar.notify_one();
+        }
+    }
+
+    fn enqueue_prefetch(&self, job: PrefetchJob) {
+        let (lock, cvar) = &*self.queue;
+        if let Ok(mut q) = lock.lock()
+            && q.in_flight.insert(job.key.clone())
+        {
+            q.jobs.push_back(job);
+            cvar.notify_one();
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PdfViewMode {
+    FitWidth,
+    FitPage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PdfDisplayMode {
+    Image,
+    Text,
+}
+
+/// Parses `COPINOTE_IMAGE_PROTOCOL` (`kitty`, `sixel`, `iterm2`, `halfblocks`).
+pub fn parse_image_protocol(raw: &str) -> Option<ProtocolType> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "kitty" => Some(ProtocolType::Kitty),
+        "sixel" => Some(ProtocolType::Sixel),
+        "iterm2" | "iterm" => Some(ProtocolType::Iterm2),
+        "halfblocks" | "halfblock" => Some(ProtocolType::Halfblocks),
+        _ => None,
+    }
+}
+
+/// Parses `COPINOTE_FONT_SIZE` formatted as `WxH` (e.g. `10x20`).
+pub fn parse_font_size(raw: &str) -> Option<(u16, u16)> {
+    let (w, h) = raw.trim().split_once(['x', 'X', ','])?;
+    let width = w.trim().parse::<u16>().ok().filter(|&v| v > 0)?;
+    let height = h.trim().parse::<u16>().ok().filter(|&v| v > 0)?;
+    Some((width, height))
+}
+
+/// Computes `(crop_x, crop_y, crop_w, crop_h, max_scroll_px)` for Fit-Width PDF rendering.
+pub fn crop_fit_width_slice(
+    img_w: u32,
+    img_h: u32,
+    vp_w: u32,
+    vp_h: u32,
+    zoom_pct: u16,
+    scroll_px: u32,
+) -> (u32, u32, u32, u32, u32) {
+    if img_w == 0 || img_h == 0 || vp_w == 0 || vp_h == 0 {
+        return (0, 0, img_w, img_h, 0);
+    }
+    let scale = 100.0 / zoom_pct.clamp(PDF_ZOOM_MIN_PCT, PDF_ZOOM_MAX_PCT) as f64;
+    let crop_w = ((img_w as f64) * scale).round().clamp(1.0, img_w as f64) as u32;
+    let crop_x = img_w.saturating_sub(crop_w) / 2;
+    let crop_h = ((crop_w as f64) * (vp_h as f64) / (vp_w as f64))
+        .round()
+        .clamp(1.0, img_h as f64) as u32;
+    let max_scroll_px = img_h.saturating_sub(crop_h);
+    let clamped_y = scroll_px.min(max_scroll_px);
+    (crop_x, clamped_y, crop_w, crop_h, max_scroll_px)
 }
 
 pub struct PdfViewerState {
@@ -149,22 +461,87 @@ pub struct PdfViewerState {
     pub page_count: usize,
     pub current_page: usize,
     pub dpi: u16,
-    pub bboxes: Vec<PageBBoxes>,
-    pub base_image: Option<DynamicImage>,
-    pub protocol: Option<StatefulProtocol>,
+    pub view_mode: PdfViewMode,
+    pub display_mode: PdfDisplayMode,
+    pub zoom_pct: u16,
+    pub scroll_px: u32,
+    pub max_scroll_px: u32,
+    pub text_scroll: usize,
+    pub max_text_scroll: usize,
+    pub current_bboxes: Option<PageBBoxes>,
+    pub composited_image: Option<DynamicImage>,
+    pub last_slice_key: Option<(u32, u32, u32, u32, u16, u16)>,
+    pub last_viewport: Option<(u16, u16)>,
+    pub annotations_rev: u64,
+    pub protocol: Option<RenderedPageImage>,
+    pub protocol_key: Option<PdfCacheKey>,
+    pub protocol_cache: VecDeque<(PdfCacheKey, usize, RenderedPageImage)>,
+    pub loading_page: bool,
     pub page_underline_count: usize,
     pub annotate: PdfAnnotateState,
     pub last_error: Option<String>,
 }
 
 impl PdfViewerState {
+    pub fn current_cache_key(&self, area_w: u16, area_h: u16) -> PdfCacheKey {
+        PdfCacheKey {
+            project_slug: self.project_slug.clone(),
+            dom_slug: self.dom_slug.clone(),
+            page: self.current_page,
+            dpi: self.dpi,
+            area_w,
+            area_h,
+            annotations_rev: self.annotations_rev,
+        }
+    }
+
+    pub fn cache_insert(
+        &mut self,
+        key: PdfCacheKey,
+        underline_count: usize,
+        image: RenderedPageImage,
+    ) {
+        self.protocol_cache.retain(|(k, _, _)| k != &key);
+        self.protocol_cache.push_back((key, underline_count, image));
+        while self.protocol_cache.len() > PDF_PROTOCOL_CACHE_CAP {
+            self.protocol_cache.pop_front();
+        }
+    }
+
+    pub fn cache_take(&mut self, key: &PdfCacheKey) -> Option<(usize, RenderedPageImage)> {
+        let pos = self.protocol_cache.iter().position(|(k, _, _)| k == key)?;
+        let (_, ul_count, image) = self.protocol_cache.remove(pos)?;
+        Some((ul_count, image))
+    }
+
+    pub fn has_cached_protocol(&self, key: &PdfCacheKey) -> bool {
+        self.protocol_key.as_ref() == Some(key)
+            || self.protocol_cache.iter().any(|(k, _, _)| k == key)
+    }
+
+    pub fn invalidate_protocol_cache(&mut self) {
+        self.annotations_rev = self.annotations_rev.wrapping_add(1);
+        self.protocol_cache.clear();
+        self.protocol_key = None;
+        self.last_slice_key = None;
+    }
     pub fn current_page_bboxes(&self) -> Option<&PageBBoxes> {
-        self.bboxes.get(self.current_page.saturating_sub(1))
+        self.current_bboxes
+            .as_ref()
+            .filter(|b| b.page == self.current_page)
     }
 
     pub fn current_page_is_scanned(&self) -> bool {
         self.current_page_bboxes()
             .is_some_and(PageBBoxes::is_scanned)
+    }
+
+    /// Returns crisp line-ordered text extracted from cached `bboxes` for the current page.
+    pub fn page_text_lines(&self) -> Vec<String> {
+        let Some(page) = self.current_page_bboxes() else {
+            return Vec::new();
+        };
+        page.lines.iter().map(|line| line.joined_text()).collect()
     }
 
     pub fn selected_quote_preview(&self) -> String {
@@ -278,6 +655,8 @@ pub fn format_gutter_cell(row_idx: usize, cursor_idx: usize, total_rows: usize) 
 pub struct App {
     repo: Repository,
     pdf_backend: Arc<dyn PdfBackend>,
+    prefetch_worker: Option<PdfPrefetchWorker>,
+    is_tmux: bool,
     file_picker: Arc<dyn FilePicker>,
     picker: Picker,
     pub pdf_viewer: Option<PdfViewerState>,
@@ -289,11 +668,19 @@ pub struct App {
     pub cursor: usize,
     pub count_buffer: String,
     pub pending_g: bool,
+    pub pending_f: bool,
     pub command_input: String,
+    pub command_cursor: usize,
+    pub fuzzy_input: String,
+    pub fuzzy_cursor: usize,
+    pub fuzzy_selected: usize,
     pub command_history: Vec<String>,
     history_index: Option<usize>,
     pub status: Option<StatusMessage>,
+    pub cached_breadcrumb: String,
     pub right_panel: RightPanelView,
+    pub show_preview: bool,
+    pub pdf_fullscreen: bool,
     pub preview_scroll: usize,
     pub right_scroll: usize,
     pub pending_delete: Option<PendingDelete>,
@@ -320,6 +707,8 @@ impl App {
         let mut app = Self {
             repo,
             pdf_backend,
+            prefetch_worker: None,
+            is_tmux: should_use_tmux_passthrough(),
             file_picker: Arc::new(SystemFilePicker::new()),
             picker: Picker::from_fontsize((8, 16)),
             pdf_viewer: None,
@@ -331,15 +720,19 @@ impl App {
             cursor: 0,
             count_buffer: String::new(),
             pending_g: false,
+            pending_f: false,
             command_input: String::new(),
+            command_cursor: 0,
+            fuzzy_input: String::new(),
+            fuzzy_cursor: 0,
+            fuzzy_selected: 0,
             command_history: Vec::new(),
             history_index: None,
-            status: Some(StatusMessage {
-                level: StatusLevel::Info,
-                text: "Press / for commands (/project, /pdf, /open, /edit, /del, /help, /q)"
-                    .to_owned(),
-            }),
-            right_panel: RightPanelView::Welcome,
+            status: None,
+            cached_breadcrumb: "No selection".to_owned(),
+            right_panel: RightPanelView::Hidden,
+            show_preview: false,
+            pdf_fullscreen: false,
             preview_scroll: 0,
             right_scroll: 0,
             pending_delete: None,
@@ -357,6 +750,180 @@ impl App {
 
     pub fn set_picker(&mut self, picker: Picker) {
         self.picker = picker;
+    }
+
+    pub fn picker_protocol(&self) -> ProtocolType {
+        self.picker.protocol_type()
+    }
+
+    pub fn picker_font_size(&self) -> (u16, u16) {
+        self.picker.font_size()
+    }
+
+    pub fn tmux_passthrough(&self) -> bool {
+        self.is_tmux
+    }
+
+    pub fn toggle_pdf_fullscreen(&mut self) {
+        self.pdf_fullscreen = !self.pdf_fullscreen;
+        if let Some(viewer) = self.pdf_viewer.as_mut() {
+            viewer.last_slice_key = None;
+        }
+        let label = if self.pdf_fullscreen {
+            "Fullscreen PDF"
+        } else {
+            "Split view"
+        };
+        self.set_status(StatusLevel::Info, label);
+    }
+
+    pub fn protocol_label(&self) -> &'static str {
+        match self.picker.protocol_type() {
+            ProtocolType::Kitty => "Kitty",
+            ProtocolType::Sixel => "Sixel",
+            ProtocolType::Iterm2 => "iTerm2",
+            ProtocolType::Halfblocks => "Halfblocks",
+        }
+    }
+
+    /// Rebuilds the viewport image (`FastSixel` for Sixel, `Protocol` otherwise)
+    /// for `Fit-Width` (scrollable full-width slice) or `Fit-Page` (RAM-efficient LRU cache).
+    pub fn update_pdf_viewport_protocol(&mut self, area_cols: u16, area_rows: u16) {
+        if area_cols == 0 || area_rows == 0 {
+            return;
+        }
+        let area = Rect::new(0, 0, area_cols, area_rows);
+        let (font_w, font_h) = self.picker.font_size();
+        let vp_w = (area_cols as u32).saturating_mul(font_w.max(1) as u32);
+        let vp_h = (area_rows as u32).saturating_mul(font_h.max(1) as u32);
+
+        let needs_encode = {
+            let Some(viewer) = self.pdf_viewer.as_mut() else {
+                return;
+            };
+            if viewer.display_mode != PdfDisplayMode::Image {
+                return;
+            }
+            let viewport_changed = viewer.last_viewport != Some((area_cols, area_rows));
+            viewer.last_viewport = Some((area_cols, area_rows));
+
+            if viewer.view_mode == PdfViewMode::FitPage && !viewer.annotate.active {
+                viewer.max_scroll_px = 0;
+                viewer.scroll_px = 0;
+                let key = viewer.current_cache_key(area_cols, area_rows);
+                if viewer.protocol_key.as_ref() == Some(&key) && viewer.protocol.is_some() {
+                    viewer.composited_image = None;
+                    viewer.loading_page = false;
+                    return;
+                }
+                if let Some((ul_count, img)) = viewer.cache_take(&key) {
+                    if let Some(prev_img) = viewer.protocol.take()
+                        && let Some(prev_key) = viewer.protocol_key.take()
+                    {
+                        viewer.cache_insert(prev_key, viewer.page_underline_count, prev_img);
+                    }
+                    viewer.page_underline_count = ul_count;
+                    viewer.protocol = Some(img);
+                    viewer.protocol_key = Some(key);
+                    viewer.composited_image = None;
+                    viewer.loading_page = false;
+                    if viewport_changed {
+                        self.prefetch_adjacent_pages();
+                    }
+                    return;
+                }
+                true
+            } else {
+                false
+            }
+        };
+
+        if needs_encode {
+            let has_composited = self
+                .pdf_viewer
+                .as_ref()
+                .is_some_and(|v| v.composited_image.is_some());
+            if !has_composited {
+                self.enqueue_current_page_priority(area_cols, area_rows);
+                return;
+            }
+            let Some(viewer) = self.pdf_viewer.as_mut() else {
+                return;
+            };
+            if let Some(composited) = viewer.composited_image.take() {
+                let key = viewer.current_cache_key(area_cols, area_rows);
+                if let Some(img) = encode_page_image(&self.picker, composited, area, self.is_tmux) {
+                    if let Some(prev_img) = viewer.protocol.take()
+                        && let Some(prev_key) = viewer.protocol_key.take()
+                    {
+                        viewer.cache_insert(prev_key, viewer.page_underline_count, prev_img);
+                    }
+                    viewer.protocol = Some(img);
+                    viewer.protocol_key = Some(key);
+                    viewer.last_slice_key = None;
+                    viewer.loading_page = false;
+                    viewer.last_error = None;
+                }
+            }
+            self.prefetch_adjacent_pages();
+            return;
+        }
+
+        // Fit-Width or Annotate mode: keep one decoded composited image for fast slice encoding.
+        let has_composited = self
+            .pdf_viewer
+            .as_ref()
+            .is_some_and(|v| v.composited_image.is_some());
+        if !has_composited {
+            self.load_current_composited_image();
+        }
+        let Some(viewer) = self.pdf_viewer.as_mut() else {
+            return;
+        };
+        let Some(composited) = viewer.composited_image.as_ref() else {
+            return;
+        };
+        let img_w = composited.width();
+        let img_h = composited.height();
+        if img_w == 0 || img_h == 0 || vp_w == 0 || vp_h == 0 {
+            return;
+        }
+
+        let (slice_key, cropped) = match viewer.view_mode {
+            PdfViewMode::FitPage => {
+                viewer.max_scroll_px = 0;
+                viewer.scroll_px = 0;
+                let key = (0, 0, img_w, img_h, viewer.current_page as u16, 0);
+                if viewer.last_slice_key == Some(key) && viewer.protocol.is_some() {
+                    return;
+                }
+                (key, composited.clone())
+            }
+            PdfViewMode::FitWidth => {
+                let (cx, cy, cw, ch, max_y) = crop_fit_width_slice(
+                    img_w,
+                    img_h,
+                    vp_w,
+                    vp_h,
+                    viewer.zoom_pct,
+                    viewer.scroll_px,
+                );
+                viewer.scroll_px = cy;
+                viewer.max_scroll_px = max_y;
+                let key = (cx, cy, cw, ch, viewer.current_page as u16, viewer.zoom_pct);
+                if viewer.last_slice_key == Some(key) && viewer.protocol.is_some() {
+                    return;
+                }
+                (key, composited.crop_imm(cx, cy, cw, ch))
+            }
+        };
+
+        if let Some(img) = encode_page_image(&self.picker, cropped, area, self.is_tmux) {
+            viewer.protocol = Some(img);
+            viewer.protocol_key = None;
+            viewer.last_slice_key = Some(slice_key);
+            viewer.loading_page = false;
+        }
     }
 
     pub fn set_file_picker(&mut self, file_picker: Arc<dyn FilePicker>) {
@@ -500,6 +1067,7 @@ impl App {
                 if !already_open {
                     self.open_dom_pdf(&project_slug, &dom_slug);
                 }
+                self.ensure_current_page_bboxes();
                 if let Some(viewer) = self.pdf_viewer.as_mut() {
                     if viewer.current_page_is_scanned() {
                         self.set_status(
@@ -509,7 +1077,9 @@ impl App {
                         return;
                     }
                     viewer.annotate.active = true;
-                    if let Some(page) = viewer.bboxes.get(viewer.current_page.saturating_sub(1)) {
+                    viewer.display_mode = PdfDisplayMode::Image;
+                    viewer.last_slice_key = None;
+                    if let Some(page) = viewer.current_bboxes.as_ref() {
                         viewer.annotate.clamp(page);
                     }
                 }
@@ -517,6 +1087,7 @@ impl App {
                     project_slug,
                     dom_slug,
                 };
+                self.show_preview = true;
                 self.reload_pdf_page_image();
                 self.focus_right_panel();
                 self.set_status(
@@ -693,6 +1264,7 @@ impl App {
                 if let Some(v) = self.pdf_viewer.as_mut() {
                     v.annotate.active_underline_id = Some(saved.id.clone());
                     v.annotate.visual_anchor = None;
+                    v.invalidate_protocol_cache();
                 }
                 self.reload_pdf_page_image();
                 self.refresh_preview();
@@ -795,6 +1367,8 @@ impl App {
         if let Some(viewer) = self.pdf_viewer.as_mut() {
             viewer.current_page = target_page.clamp(1, viewer.page_count.max(1));
             viewer.annotate.active_underline_id = Some(underline_id.to_owned());
+            viewer.invalidate_protocol_cache();
+            viewer.current_bboxes = None;
         }
         self.reload_pdf_page_image();
         self.set_status(
@@ -917,8 +1491,24 @@ impl App {
             self.pdf_backend.page_count(&pdf_path).unwrap_or(1).max(1)
         };
 
-        let bboxes = get_or_extract_bboxes(self.pdf_backend.as_ref(), &pdf_path, &cache_dir)
-            .unwrap_or_default();
+        // Load only page 1's bboxes on Halfblocks for B+guard text fallback; in Sixel/Kitty
+        // image mode, defer loading completely until Text view (`t`) or Annotate (`/edit`).
+        let current_bboxes = if self.picker.protocol_type() == ProtocolType::Halfblocks {
+            get_or_extract_page_bboxes(self.pdf_backend.as_ref(), &pdf_path, &cache_dir, 1)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+
+        // Auto-switch to crisp Text view when stuck on Halfblocks, unless page 1 is scanned.
+        let initial_display = if self.picker.protocol_type() == ProtocolType::Halfblocks
+            && current_bboxes.as_ref().is_some_and(|p| !p.is_scanned())
+        {
+            PdfDisplayMode::Text
+        } else {
+            PdfDisplayMode::Image
+        };
 
         self.pdf_viewer = Some(PdfViewerState {
             project_slug: project_slug.to_owned(),
@@ -929,9 +1519,22 @@ impl App {
             page_count,
             current_page: 1,
             dpi: DEFAULT_RENDER_DPI,
-            bboxes,
-            base_image: None,
+            view_mode: PdfViewMode::FitWidth,
+            display_mode: initial_display,
+            zoom_pct: 100,
+            scroll_px: 0,
+            max_scroll_px: 0,
+            text_scroll: 0,
+            max_text_scroll: 0,
+            current_bboxes,
+            composited_image: None,
+            last_slice_key: None,
+            last_viewport: None,
+            annotations_rev: 0,
             protocol: None,
+            protocol_key: None,
+            protocol_cache: VecDeque::new(),
+            loading_page: false,
             page_underline_count: 0,
             annotate: PdfAnnotateState::default(),
             last_error: None,
@@ -945,6 +1548,7 @@ impl App {
             project_slug: project_slug.to_owned(),
             dom_slug: dom.slug.clone(),
         };
+        self.show_preview = true;
         self.focus_right_panel();
 
         if sha_mismatch {
@@ -963,7 +1567,8 @@ impl App {
         }
     }
 
-    pub fn reload_pdf_page_image(&mut self) {
+    /// Decodes the current page PNG and composites underlines (+ annotate highlight if active).
+    fn load_current_composited_image(&mut self) {
         let Some(viewer) = self.pdf_viewer.as_mut() else {
             return;
         };
@@ -978,8 +1583,9 @@ impl App {
             Ok(path) => path,
             Err(err) => {
                 viewer.last_error = Some(err.to_string());
-                viewer.base_image = None;
+                viewer.composited_image = None;
                 viewer.protocol = None;
+                viewer.protocol_key = None;
                 return;
             }
         };
@@ -988,8 +1594,9 @@ impl App {
             Ok(img) => img,
             Err(err) => {
                 viewer.last_error = Some(format!("Failed to decode {}: {err}", png_path.display()));
-                viewer.base_image = None;
+                viewer.composited_image = None;
                 viewer.protocol = None;
+                viewer.protocol_key = None;
                 return;
             }
         };
@@ -1005,63 +1612,372 @@ impl App {
         viewer.page_underline_count = page_underlines.len();
 
         let active_id = viewer.annotate.active_underline_id.as_deref();
-        let mut composited = apply_underlines(&base, &page_underlines, active_id);
+        let mut composited = apply_underlines_into(base, &page_underlines, active_id);
 
         if viewer.annotate.active
-            && let Some(page_bboxes) = viewer.bboxes.get(viewer.current_page.saturating_sub(1))
+            && let Some(page_bboxes) = viewer.current_bboxes.as_ref()
+            && page_bboxes.page == viewer.current_page
         {
             let (sel_rects, _) = viewer.annotate.selection_rects_and_quote(page_bboxes);
             if !sel_rects.is_empty() {
-                let mut rgba = composited.to_rgba8();
+                let mut rgba = composited.into_rgba8();
+                let mut y_min_sum = 1.0f64;
+                let mut y_max_sum = 0.0f64;
                 for rect in sel_rects {
+                    y_min_sum = y_min_sum.min(rect.y0);
+                    y_max_sum = y_max_sum.max(rect.y1);
                     draw_highlight_rect(&mut rgba, rect, Rgba([0, 190, 255, 80]));
+                }
+                if viewer.view_mode == PdfViewMode::FitWidth && viewer.max_scroll_px > 0 {
+                    let mid_y = ((y_min_sum + y_max_sum) * 0.5) * rgba.height() as f64;
+                    let half_vp = rgba.height().saturating_sub(viewer.max_scroll_px) as f64 * 0.5;
+                    viewer.scroll_px = (mid_y - half_vp)
+                        .round()
+                        .clamp(0.0, viewer.max_scroll_px as f64) as u32;
                 }
                 composited = DynamicImage::ImageRgba8(rgba);
             }
         }
 
-        viewer.protocol = Some(self.picker.new_resize_protocol(composited));
-        viewer.base_image = Some(base);
+        viewer.composited_image = Some(composited);
         viewer.last_error = None;
+    }
+
+    fn enqueue_current_page_priority(&mut self, area_w: u16, area_h: u16) {
+        let Some(viewer) = self.pdf_viewer.as_mut() else {
+            return;
+        };
+        viewer.loading_page = true;
+        let key = viewer.current_cache_key(area_w, area_h);
+        let annotations = self
+            .repo
+            .load_annotations(&viewer.project_slug, &viewer.dom_slug)
+            .ok();
+        let underlines = annotations
+            .as_ref()
+            .map(|a| a.for_page(viewer.current_page).into_iter().cloned().collect())
+            .unwrap_or_default();
+        let job = PrefetchJob {
+            key,
+            pdf_path: viewer.pdf_path.clone(),
+            cache_dir: viewer.cache_dir.clone(),
+            underlines,
+            picker: self.picker,
+            area: Rect::new(0, 0, area_w, area_h),
+            is_tmux: self.is_tmux,
+            priority_gen: None,
+            backend: Arc::clone(&self.pdf_backend),
+        };
+        let worker = self.prefetch_worker.get_or_insert_with(PdfPrefetchWorker::spawn);
+        worker.enqueue_priority(job);
+    }
+
+    pub fn reload_pdf_page_image(&mut self) {
+        // Fast path: RAM-efficient LRU hit for Fit-Page read-only mode (zero decode/encode).
+        let (fast_hit, fit_page_viewport) = {
+            let Some(viewer) = self.pdf_viewer.as_mut() else {
+                return;
+            };
+            if viewer.view_mode == PdfViewMode::FitPage
+                && !viewer.annotate.active
+                && let Some((w, h)) = viewer.last_viewport
+            {
+                let key = viewer.current_cache_key(w, h);
+                if viewer.protocol_key.as_ref() == Some(&key) && viewer.protocol.is_some() {
+                    viewer.loading_page = false;
+                    (true, Some((w, h)))
+                } else if let Some((ul_count, img)) = viewer.cache_take(&key) {
+                    if let Some(prev_img) = viewer.protocol.take()
+                        && let Some(prev_key) = viewer.protocol_key.take()
+                    {
+                        viewer.cache_insert(prev_key, viewer.page_underline_count, prev_img);
+                    }
+                    viewer.page_underline_count = ul_count;
+                    viewer.protocol = Some(img);
+                    viewer.protocol_key = Some(key);
+                    viewer.composited_image = None;
+                    viewer.last_slice_key = None;
+                    viewer.loading_page = false;
+                    viewer.last_error = None;
+                    (true, Some((w, h)))
+                } else {
+                    (false, Some((w, h)))
+                }
+            } else {
+                (false, None)
+            }
+        };
+        if fast_hit {
+            self.prefetch_adjacent_pages();
+            return;
+        }
+        // Non-blocking latest-wins path on Fit-Page cache miss once viewport is known.
+        if let Some((w, h)) = fit_page_viewport {
+            self.enqueue_current_page_priority(w, h);
+            self.prefetch_adjacent_pages();
+            return;
+        }
+
+        self.load_current_composited_image();
+        let viewport = self.pdf_viewer.as_ref().and_then(|v| v.last_viewport);
+        if let Some((w, h)) = viewport {
+            let area = Rect::new(0, 0, w, h);
+            let Some(viewer) = self.pdf_viewer.as_mut() else {
+                return;
+            };
+            if viewer.view_mode == PdfViewMode::FitPage
+                && !viewer.annotate.active
+                && let Some(composited) = viewer.composited_image.take()
+            {
+                let key = viewer.current_cache_key(w, h);
+                if let Some(img) = encode_page_image(&self.picker, composited, area, self.is_tmux) {
+                    if let Some(prev_img) = viewer.protocol.take()
+                        && let Some(prev_key) = viewer.protocol_key.take()
+                    {
+                        viewer.cache_insert(prev_key, viewer.page_underline_count, prev_img);
+                    }
+                    viewer.protocol = Some(img);
+                    viewer.protocol_key = Some(key);
+                    viewer.loading_page = false;
+                }
+            }
+            viewer.last_slice_key = None;
+        } else if let Some(viewer) = self.pdf_viewer.as_mut() {
+            viewer.last_slice_key = None;
+        }
         self.prefetch_adjacent_pages();
     }
 
-    /// Best-effort background pre-rendering for `current_page - 1` and `current_page + 1`.
-    fn prefetch_adjacent_pages(&self) {
+    /// Drains finished background pre-encoded pages into the bounded LRU cache.
+    /// Returns `true` if the currently visible page was updated (caller should redraw).
+    pub fn poll_prefetch_results(&mut self) -> bool {
+        let Some(worker) = self.prefetch_worker.as_ref() else {
+            return false;
+        };
+        let mut results = Vec::new();
+        while let Ok(res) = worker.rx.try_recv() {
+            results.push(res);
+        }
+        if results.is_empty() {
+            return false;
+        }
+        let Some(viewer) = self.pdf_viewer.as_mut() else {
+            return false;
+        };
+        let mut updated_current = false;
+        for res in results {
+            if res.key.project_slug != viewer.project_slug
+                || res.key.dom_slug != viewer.dom_slug
+                || res.key.annotations_rev != viewer.annotations_rev
+            {
+                continue;
+            }
+            let matches_current = viewer.view_mode == PdfViewMode::FitPage
+                && !viewer.annotate.active
+                && viewer.display_mode == PdfDisplayMode::Image
+                && viewer.last_viewport == Some((res.key.area_w, res.key.area_h))
+                && res.key.page == viewer.current_page
+                && res.key.dpi == viewer.dpi;
+            if matches_current {
+                if let Some(prev_img) = viewer.protocol.take()
+                    && let Some(prev_key) = viewer.protocol_key.take()
+                {
+                    viewer.cache_insert(prev_key, viewer.page_underline_count, prev_img);
+                }
+                viewer.page_underline_count = res.underline_count;
+                viewer.protocol = Some(res.image);
+                viewer.protocol_key = Some(res.key);
+                viewer.composited_image = None;
+                viewer.loading_page = false;
+                updated_current = true;
+            } else {
+                viewer.cache_insert(res.key, res.underline_count, res.image);
+            }
+        }
+        updated_current
+    }
+
+    /// Queues adjacent pages (`current_page + 1`, `current_page - 1`) on the single
+    /// persistent background worker for PNG rendering + fast encoding.
+    fn prefetch_adjacent_pages(&mut self) {
         let Some(viewer) = self.pdf_viewer.as_ref() else {
             return;
         };
-        let mut pages = Vec::new();
-        if viewer.current_page > 1 {
-            pages.push(viewer.current_page - 1);
+        if viewer.display_mode != PdfDisplayMode::Image {
+            return;
         }
+        let mut pages = Vec::new();
         if viewer.current_page < viewer.page_count {
             pages.push(viewer.current_page + 1);
+        }
+        if viewer.current_page > 1 {
+            pages.push(viewer.current_page - 1);
         }
         if pages.is_empty() {
             return;
         }
+        let Some((area_w, area_h)) = viewer.last_viewport else {
+            return;
+        };
 
-        let backend = Arc::clone(&self.pdf_backend);
+        let annotations = self
+            .repo
+            .load_annotations(&viewer.project_slug, &viewer.dom_slug)
+            .ok();
+        let project_slug = viewer.project_slug.clone();
+        let dom_slug = viewer.dom_slug.clone();
         let pdf_path = viewer.pdf_path.clone();
         let cache_dir = viewer.cache_dir.clone();
         let dpi = viewer.dpi;
-        std::thread::spawn(move || {
-            for page in pages {
-                let _ = get_or_render_page(backend.as_ref(), &pdf_path, &cache_dir, page, dpi);
-            }
-        });
+        let annotations_rev = viewer.annotations_rev;
+        let area = Rect::new(0, 0, area_w, area_h);
+        let is_tmux = self.is_tmux;
+
+        let jobs: Vec<PrefetchJob> = pages
+            .into_iter()
+            .filter_map(|page| {
+                let key = PdfCacheKey {
+                    project_slug: project_slug.clone(),
+                    dom_slug: dom_slug.clone(),
+                    page,
+                    dpi,
+                    area_w,
+                    area_h,
+                    annotations_rev,
+                };
+                if viewer.has_cached_protocol(&key) {
+                    return None;
+                }
+                let underlines = annotations
+                    .as_ref()
+                    .map(|a| a.for_page(page).into_iter().cloned().collect())
+                    .unwrap_or_default();
+                Some(PrefetchJob {
+                    key,
+                    pdf_path: pdf_path.clone(),
+                    cache_dir: cache_dir.clone(),
+                    underlines,
+                    picker: self.picker,
+                    area,
+                    is_tmux,
+                    priority_gen: None,
+                    backend: Arc::clone(&self.pdf_backend),
+                })
+            })
+            .collect();
+
+        if jobs.is_empty() {
+            return;
+        }
+        let worker = self.prefetch_worker.get_or_insert_with(PdfPrefetchWorker::spawn);
+        for job in jobs {
+            worker.enqueue_prefetch(job);
+        }
     }
 
-    pub fn pdf_goto_page(&mut self, page: usize) {
+    /// Lazily loads only the active page's bounding boxes (~32 KB avg) into RAM.
+    pub fn ensure_current_page_bboxes(&mut self) {
         let Some(viewer) = self.pdf_viewer.as_mut() else {
             return;
         };
-        let clamped = page.clamp(1, viewer.page_count.max(1));
-        if clamped != viewer.current_page {
-            viewer.current_page = clamped;
-            viewer.annotate.reset_cursor();
+        if viewer
+            .current_bboxes
+            .as_ref()
+            .is_some_and(|b| b.page == viewer.current_page)
+        {
+            return;
+        }
+        viewer.current_bboxes = get_or_extract_page_bboxes(
+            self.pdf_backend.as_ref(),
+            &viewer.pdf_path,
+            &viewer.cache_dir,
+            viewer.current_page,
+        )
+        .ok()
+        .flatten();
+    }
+
+    pub fn pdf_goto_page(&mut self, page: usize) {
+        let (changed, needs_bboxes) = {
+            let Some(viewer) = self.pdf_viewer.as_mut() else {
+                return;
+            };
+            let clamped = page.clamp(1, viewer.page_count.max(1));
+            if clamped != viewer.current_page {
+                viewer.current_page = clamped;
+                viewer.scroll_px = 0;
+                viewer.text_scroll = 0;
+                viewer.current_bboxes = None;
+                viewer.annotate.reset_cursor();
+                (
+                    true,
+                    viewer.display_mode == PdfDisplayMode::Text || viewer.annotate.active,
+                )
+            } else {
+                (false, false)
+            }
+        };
+        if changed {
+            if needs_bboxes {
+                self.ensure_current_page_bboxes();
+            }
             self.reload_pdf_page_image();
+        }
+    }
+
+    pub fn toggle_pdf_view_mode(&mut self) {
+        let Some(viewer) = self.pdf_viewer.as_mut() else {
+            return;
+        };
+        viewer.view_mode = match viewer.view_mode {
+            PdfViewMode::FitWidth => PdfViewMode::FitPage,
+            PdfViewMode::FitPage => PdfViewMode::FitWidth,
+        };
+        viewer.scroll_px = 0;
+        viewer.last_slice_key = None;
+        if viewer.view_mode == PdfViewMode::FitPage && !viewer.annotate.active {
+            viewer.composited_image = None;
+        }
+        let label = match viewer.view_mode {
+            PdfViewMode::FitWidth => "Fit-Width",
+            PdfViewMode::FitPage => "Fit-Page",
+        };
+        self.set_status(StatusLevel::Info, format!("PDF view: {label}"));
+    }
+
+    pub fn toggle_pdf_display_mode(&mut self) {
+        let switched_to_text = {
+            let Some(viewer) = self.pdf_viewer.as_mut() else {
+                return;
+            };
+            viewer.display_mode = match viewer.display_mode {
+                PdfDisplayMode::Image => PdfDisplayMode::Text,
+                PdfDisplayMode::Text => PdfDisplayMode::Image,
+            };
+            viewer.last_slice_key = None;
+            if viewer.display_mode == PdfDisplayMode::Image && !viewer.annotate.active {
+                viewer.current_bboxes = None;
+            }
+            viewer.display_mode == PdfDisplayMode::Text
+        };
+        if switched_to_text {
+            self.ensure_current_page_bboxes();
+        }
+        let label = if switched_to_text { "Text" } else { "Image" };
+        self.set_status(StatusLevel::Info, format!("PDF display: {label}"));
+    }
+
+    pub fn adjust_pdf_zoom(&mut self, delta: i16) {
+        let Some(viewer) = self.pdf_viewer.as_mut() else {
+            return;
+        };
+        let next = (viewer.zoom_pct as i16 + delta)
+            .clamp(PDF_ZOOM_MIN_PCT as i16, PDF_ZOOM_MAX_PCT as i16) as u16;
+        if next != viewer.zoom_pct {
+            viewer.zoom_pct = next;
+            viewer.view_mode = PdfViewMode::FitWidth;
+            viewer.last_slice_key = None;
+            self.set_status(StatusLevel::Info, format!("PDF zoom: {next}%"));
         }
     }
 
@@ -1086,6 +2002,176 @@ impl App {
             level,
             text: text.into(),
         });
+    }
+
+    pub fn has_right_panel(&self) -> bool {
+        !matches!(self.right_panel, RightPanelView::Hidden)
+    }
+
+    pub fn close_right_panel(&mut self) {
+        if self.is_dirty() {
+            self.focus = Focus::Browser;
+            self.set_status(
+                StatusLevel::Error,
+                "Unsaved changes in editor — save (/w or Ctrl-s) before closing",
+            );
+            return;
+        }
+        self.right_panel = RightPanelView::Hidden;
+        self.show_preview = false;
+        self.pdf_fullscreen = false;
+        self.active_editor = None;
+        if let Some(viewer) = self.pdf_viewer.as_mut() {
+            viewer.annotate.active = false;
+            if viewer.display_mode == PdfDisplayMode::Image {
+                viewer.current_bboxes = None;
+            }
+        }
+        if matches!(self.focus, Focus::RightPanel | Focus::Preview) {
+            self.focus = Focus::Browser;
+        }
+    }
+
+    pub fn target_breadcrumb(&self) -> String {
+        let Some(entity) = self.selected_entity() else {
+            return "No selection".to_owned();
+        };
+        match entity {
+            EntityRef::Project { name, .. } => name,
+            EntityRef::Dom {
+                project_slug,
+                title,
+                ..
+            } => {
+                let p_name = self
+                    .repo
+                    .load_project(&project_slug)
+                    .map(|p| p.name)
+                    .unwrap_or(project_slug);
+                format!("{p_name} > {title}")
+            }
+            EntityRef::Pdf {
+                project_slug,
+                dom_slug,
+                filename,
+            } => {
+                let p_name = self
+                    .repo
+                    .load_project(&project_slug)
+                    .map(|p| p.name)
+                    .unwrap_or_else(|_| project_slug.clone());
+                let d_title = self
+                    .repo
+                    .load_dom(&project_slug, &dom_slug)
+                    .map(|d| d.title)
+                    .unwrap_or(dom_slug);
+                format!("{p_name} > {d_title} > {filename}")
+            }
+            EntityRef::Chapter {
+                project_slug,
+                dom_slug,
+                display_name,
+                ..
+            } => {
+                let p_name = self
+                    .repo
+                    .load_project(&project_slug)
+                    .map(|p| p.name)
+                    .unwrap_or_else(|_| project_slug.clone());
+                let d_title = self
+                    .repo
+                    .load_dom(&project_slug, &dom_slug)
+                    .map(|d| d.title)
+                    .unwrap_or(dom_slug);
+                format!("{p_name} > {d_title} > {display_name}")
+            }
+        }
+    }
+
+    /// Returns ranked fuzzy matches across all projects, DOMs, PDFs, and chapters
+    /// (including nodes inside collapsed parents).
+    pub fn fuzzy_matches(&self) -> Vec<FuzzyMatch> {
+        if self.fuzzy_input.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let Ok(projects) = self.repo.list_projects() else {
+            return out;
+        };
+        for project in projects {
+            let p_crumb = "projects".to_owned();
+            if let Some(score) = fuzzy_score(&self.fuzzy_input, &project.name, &p_crumb) {
+                out.push(FuzzyMatch {
+                    name: project.name.clone(),
+                    breadcrumb: p_crumb,
+                    entity: EntityRef::Project {
+                        slug: project.slug.clone(),
+                        name: project.name.clone(),
+                    },
+                    score,
+                });
+            }
+            let Ok(doms) = self.repo.list_doms(&project.slug) else {
+                continue;
+            };
+            for dom in doms {
+                let d_crumb = project.name.clone();
+                if let Some(score) = fuzzy_score(&self.fuzzy_input, &dom.title, &d_crumb) {
+                    out.push(FuzzyMatch {
+                        name: dom.title.clone(),
+                        breadcrumb: d_crumb,
+                        entity: EntityRef::Dom {
+                            project_slug: project.slug.clone(),
+                            slug: dom.slug.clone(),
+                            title: dom.title.clone(),
+                        },
+                        score,
+                    });
+                }
+                let pdf_name = dom.pdf_file.clone();
+                let dom_crumb = format!("{} > {}", project.name, dom.title);
+                if let Some(score) = fuzzy_score(&self.fuzzy_input, &pdf_name, &dom_crumb) {
+                    out.push(FuzzyMatch {
+                        name: pdf_name.clone(),
+                        breadcrumb: dom_crumb.clone(),
+                        entity: EntityRef::Pdf {
+                            project_slug: project.slug.clone(),
+                            dom_slug: dom.slug.clone(),
+                            filename: pdf_name,
+                        },
+                        score,
+                    });
+                }
+                for rel_path in &dom.chapters {
+                    let display_name = rel_path
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(rel_path.as_str())
+                        .strip_suffix(".md")
+                        .unwrap_or(rel_path.as_str())
+                        .to_owned();
+                    if let Some(score) = fuzzy_score(&self.fuzzy_input, &display_name, &dom_crumb) {
+                        out.push(FuzzyMatch {
+                            name: display_name.clone(),
+                            breadcrumb: dom_crumb.clone(),
+                            entity: EntityRef::Chapter {
+                                project_slug: project.slug.clone(),
+                                dom_slug: dom.slug.clone(),
+                                rel_path: rel_path.clone(),
+                                display_name,
+                            },
+                            score,
+                        });
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        out
     }
 
     pub fn focus_right_panel(&mut self) {
@@ -1242,6 +2328,7 @@ impl App {
     }
 
     pub fn refresh_preview(&mut self) {
+        self.cached_breadcrumb = self.target_breadcrumb();
         self.preview_scroll = 0;
         self.preview_text = match self.selected_entity() {
             None => "No projects yet.\n\nUse /project <name> to create your first project."
@@ -1351,10 +2438,33 @@ impl App {
             }
             Focus::RightPanel => {
                 if matches!(self.right_panel, RightPanelView::OpenDom { .. })
-                    && let Some(viewer) = &self.pdf_viewer
+                    && let Some(viewer) = self.pdf_viewer.as_mut()
                 {
-                    let target = viewer.current_page.saturating_add(count);
-                    self.pdf_goto_page(target);
+                    match (viewer.display_mode, viewer.view_mode) {
+                        (PdfDisplayMode::Text, _) => {
+                            if viewer.text_scroll < viewer.max_text_scroll {
+                                viewer.text_scroll =
+                                    viewer.text_scroll.saturating_add(count).min(viewer.max_text_scroll);
+                            } else {
+                                let target = viewer.current_page.saturating_add(1);
+                                self.pdf_goto_page(target);
+                            }
+                        }
+                        (PdfDisplayMode::Image, PdfViewMode::FitWidth) => {
+                            if viewer.scroll_px < viewer.max_scroll_px {
+                                let step = PDF_SCROLL_STEP_PX.saturating_mul(count as u32);
+                                viewer.scroll_px =
+                                    viewer.scroll_px.saturating_add(step).min(viewer.max_scroll_px);
+                            } else {
+                                let target = viewer.current_page.saturating_add(1);
+                                self.pdf_goto_page(target);
+                            }
+                        }
+                        (PdfDisplayMode::Image, PdfViewMode::FitPage) => {
+                            let target = viewer.current_page.saturating_add(count);
+                            self.pdf_goto_page(target);
+                        }
+                    }
                 } else {
                     self.right_scroll = self.right_scroll.saturating_add(count);
                 }
@@ -1373,10 +2483,31 @@ impl App {
             }
             Focus::RightPanel => {
                 if matches!(self.right_panel, RightPanelView::OpenDom { .. })
-                    && let Some(viewer) = &self.pdf_viewer
+                    && let Some(viewer) = self.pdf_viewer.as_mut()
                 {
-                    let target = viewer.current_page.saturating_sub(count);
-                    self.pdf_goto_page(target);
+                    match (viewer.display_mode, viewer.view_mode) {
+                        (PdfDisplayMode::Text, _) => {
+                            if viewer.text_scroll > 0 {
+                                viewer.text_scroll = viewer.text_scroll.saturating_sub(count);
+                            } else {
+                                let target = viewer.current_page.saturating_sub(1);
+                                self.pdf_goto_page(target);
+                            }
+                        }
+                        (PdfDisplayMode::Image, PdfViewMode::FitWidth) => {
+                            if viewer.scroll_px > 0 {
+                                let step = PDF_SCROLL_STEP_PX.saturating_mul(count as u32);
+                                viewer.scroll_px = viewer.scroll_px.saturating_sub(step);
+                            } else {
+                                let target = viewer.current_page.saturating_sub(1);
+                                self.pdf_goto_page(target);
+                            }
+                        }
+                        (PdfDisplayMode::Image, PdfViewMode::FitPage) => {
+                            let target = viewer.current_page.saturating_sub(count);
+                            self.pdf_goto_page(target);
+                        }
+                    }
                 } else {
                     self.right_scroll = self.right_scroll.saturating_sub(count);
                 }
@@ -1393,7 +2524,19 @@ impl App {
             Focus::Preview => self.preview_scroll = 0,
             Focus::RightPanel => {
                 if matches!(self.right_panel, RightPanelView::OpenDom { .. }) {
-                    self.pdf_goto_page(1);
+                    let at_top = self
+                        .pdf_viewer
+                        .as_ref()
+                        .is_some_and(|v| match v.display_mode {
+                            PdfDisplayMode::Text => v.text_scroll == 0,
+                            PdfDisplayMode::Image => v.scroll_px == 0,
+                        });
+                    if at_top {
+                        self.pdf_goto_page(1);
+                    } else if let Some(viewer) = self.pdf_viewer.as_mut() {
+                        viewer.scroll_px = 0;
+                        viewer.text_scroll = 0;
+                    }
                 } else {
                     self.right_scroll = 0;
                 }
@@ -1416,7 +2559,19 @@ impl App {
                 if matches!(self.right_panel, RightPanelView::OpenDom { .. })
                     && let Some(last) = self.pdf_viewer.as_ref().map(|v| v.page_count)
                 {
-                    self.pdf_goto_page(last);
+                    let at_bottom = self
+                        .pdf_viewer
+                        .as_ref()
+                        .is_some_and(|v| match v.display_mode {
+                            PdfDisplayMode::Text => v.text_scroll >= v.max_text_scroll,
+                            PdfDisplayMode::Image => v.scroll_px >= v.max_scroll_px,
+                        });
+                    if at_bottom {
+                        self.pdf_goto_page(last);
+                    } else if let Some(viewer) = self.pdf_viewer.as_mut() {
+                        viewer.scroll_px = viewer.max_scroll_px;
+                        viewer.text_scroll = viewer.max_text_scroll;
+                    }
                 }
             }
         }
@@ -1445,6 +2600,7 @@ impl App {
                 self.open_dom_pdf(&project_slug, &dom_slug);
             }
             EntityRef::Chapter { .. } => {
+                self.show_preview = true;
                 self.focus = Focus::Preview;
             }
         }
@@ -1555,6 +2711,9 @@ impl App {
                     {
                         v.annotate.active_underline_id = None;
                     }
+                    if let Some(v) = self.pdf_viewer.as_mut() {
+                        v.invalidate_protocol_cache();
+                    }
                     self.reload_pdf_page_image();
                     if stripped > 0 {
                         format!("Deleted underline '{underline_id}' and stripped {stripped} link(s)")
@@ -1580,6 +2739,7 @@ impl App {
         match self.mode {
             Mode::Normal => self.handle_normal_key(key),
             Mode::Command => self.handle_command_key(key),
+            Mode::FuzzySearch => self.handle_fuzzy_key(key),
             Mode::ConfirmDelete => self.handle_confirm_key(key),
             Mode::ConfirmQuit => self.handle_confirm_quit_key(key),
             Mode::Help => self.handle_help_key(key),
@@ -1656,12 +2816,28 @@ impl App {
         match key.code {
             KeyCode::Char('/') => {
                 self.pending_g = false;
+                self.pending_f = false;
                 self.count_buffer.clear();
-                self.command_input.clear();
+                self.command_input = "/".to_owned();
+                self.command_cursor = 1;
                 self.history_index = None;
                 self.mode = Mode::Command;
             }
+            KeyCode::Char('f') => {
+                self.pending_g = false;
+                self.count_buffer.clear();
+                if self.pending_f {
+                    self.pending_f = false;
+                    self.fuzzy_input.clear();
+                    self.fuzzy_cursor = 0;
+                    self.fuzzy_selected = 0;
+                    self.mode = Mode::FuzzySearch;
+                } else {
+                    self.pending_f = true;
+                }
+            }
             KeyCode::Char(d) if d.is_ascii_digit() => {
+                self.pending_f = false;
                 // Leading '0' does not start a count in Vim.
                 if d != '0' || !self.count_buffer.is_empty() {
                     self.count_buffer.push(d);
@@ -1670,25 +2846,111 @@ impl App {
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 self.pending_g = false;
+                self.pending_f = false;
                 let count = self.take_count();
                 self.move_down(count);
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 self.pending_g = false;
+                self.pending_f = false;
                 let count = self.take_count();
                 self.move_up(count);
             }
             KeyCode::PageDown => {
                 self.pending_g = false;
+                self.pending_f = false;
                 let count = self.take_count();
-                self.move_down(count);
+                if self.focus == Focus::RightPanel
+                    && matches!(self.right_panel, RightPanelView::OpenDom { .. })
+                    && let Some(current) = self.pdf_viewer.as_ref().map(|v| v.current_page)
+                {
+                    self.pdf_goto_page(current.saturating_add(count));
+                } else {
+                    self.move_down(count);
+                }
             }
             KeyCode::PageUp => {
                 self.pending_g = false;
+                self.pending_f = false;
                 let count = self.take_count();
-                self.move_up(count);
+                if self.focus == Focus::RightPanel
+                    && matches!(self.right_panel, RightPanelView::OpenDom { .. })
+                    && let Some(current) = self.pdf_viewer.as_ref().map(|v| v.current_page)
+                {
+                    self.pdf_goto_page(current.saturating_sub(count));
+                } else {
+                    self.move_up(count);
+                }
+            }
+            KeyCode::Char(']')
+                if self.focus == Focus::RightPanel
+                    && matches!(self.right_panel, RightPanelView::OpenDom { .. }) =>
+            {
+                self.pending_g = false;
+                self.pending_f = false;
+                let count = self.take_count();
+                if let Some(current) = self.pdf_viewer.as_ref().map(|v| v.current_page) {
+                    self.pdf_goto_page(current.saturating_add(count));
+                }
+            }
+            KeyCode::Char('[')
+                if self.focus == Focus::RightPanel
+                    && matches!(self.right_panel, RightPanelView::OpenDom { .. }) =>
+            {
+                self.pending_g = false;
+                self.pending_f = false;
+                let count = self.take_count();
+                if let Some(current) = self.pdf_viewer.as_ref().map(|v| v.current_page) {
+                    self.pdf_goto_page(current.saturating_sub(count));
+                }
+            }
+            KeyCode::Char('w')
+                if self.focus == Focus::RightPanel
+                    && matches!(self.right_panel, RightPanelView::OpenDom { .. }) =>
+            {
+                self.pending_g = false;
+                self.pending_f = false;
+                self.count_buffer.clear();
+                self.toggle_pdf_view_mode();
+            }
+            KeyCode::Char('t')
+                if self.focus == Focus::RightPanel
+                    && matches!(self.right_panel, RightPanelView::OpenDom { .. }) =>
+            {
+                self.pending_g = false;
+                self.pending_f = false;
+                self.count_buffer.clear();
+                self.toggle_pdf_display_mode();
+            }
+            KeyCode::Char('+') | KeyCode::Char('=')
+                if self.focus == Focus::RightPanel
+                    && matches!(self.right_panel, RightPanelView::OpenDom { .. }) =>
+            {
+                self.pending_g = false;
+                self.pending_f = false;
+                self.count_buffer.clear();
+                self.adjust_pdf_zoom(PDF_ZOOM_STEP_PCT as i16);
+            }
+            KeyCode::Char('-')
+                if self.focus == Focus::RightPanel
+                    && matches!(self.right_panel, RightPanelView::OpenDom { .. }) =>
+            {
+                self.pending_g = false;
+                self.pending_f = false;
+                self.count_buffer.clear();
+                self.adjust_pdf_zoom(-(PDF_ZOOM_STEP_PCT as i16));
+            }
+            KeyCode::Char('z')
+                if self.focus == Focus::RightPanel
+                    && matches!(self.right_panel, RightPanelView::OpenDom { .. }) =>
+            {
+                self.pending_g = false;
+                self.pending_f = false;
+                self.count_buffer.clear();
+                self.toggle_pdf_fullscreen();
             }
             KeyCode::Char('g') => {
+                self.pending_f = false;
                 if self.pending_g {
                     self.pending_g = false;
                     self.count_buffer.clear();
@@ -1699,11 +2961,13 @@ impl App {
             }
             KeyCode::Char('G') => {
                 self.pending_g = false;
+                self.pending_f = false;
                 self.count_buffer.clear();
                 self.jump_bottom();
             }
             KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter => {
                 self.pending_g = false;
+                self.pending_f = false;
                 self.count_buffer.clear();
                 if self.focus == Focus::Browser {
                     self.expand_or_open_current();
@@ -1715,6 +2979,7 @@ impl App {
             }
             KeyCode::Char('h') | KeyCode::Left => {
                 self.pending_g = false;
+                self.pending_f = false;
                 self.count_buffer.clear();
                 if self.focus == Focus::Browser {
                     self.collapse_current();
@@ -1726,16 +2991,156 @@ impl App {
             }
             KeyCode::Tab => {
                 self.pending_g = false;
+                self.pending_f = false;
                 self.count_buffer.clear();
-                self.focus = self.focus.next();
+                let mut next = self.focus.next();
+                for _ in 0..3 {
+                    let visible = match next {
+                        Focus::Browser => true,
+                        Focus::Preview => self.show_preview,
+                        Focus::RightPanel => self.has_right_panel(),
+                    };
+                    if visible {
+                        break;
+                    }
+                    next = next.next();
+                }
+                self.focus = next;
             }
             KeyCode::Esc => {
+                let had_pending =
+                    self.pending_g || self.pending_f || !self.count_buffer.is_empty();
                 self.pending_g = false;
+                self.pending_f = false;
                 self.count_buffer.clear();
+                if !had_pending {
+                    if self.has_right_panel() {
+                        self.close_right_panel();
+                    } else if self.show_preview {
+                        self.show_preview = false;
+                        if self.focus == Focus::Preview {
+                            self.focus = Focus::Browser;
+                        }
+                    }
+                }
             }
             _ => {
                 self.pending_g = false;
+                self.pending_f = false;
             }
+        }
+    }
+
+    fn handle_fuzzy_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.fuzzy_input.clear();
+                self.fuzzy_cursor = 0;
+                self.fuzzy_selected = 0;
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Tab | KeyCode::Down => {
+                let len = self.fuzzy_matches().len();
+                if len > 0 {
+                    self.fuzzy_selected = (self.fuzzy_selected + 1) % len;
+                }
+            }
+            KeyCode::BackTab | KeyCode::Up => {
+                let len = self.fuzzy_matches().len();
+                if len > 0 {
+                    self.fuzzy_selected = (self.fuzzy_selected + len - 1) % len;
+                }
+            }
+            KeyCode::Enter => {
+                let matches = self.fuzzy_matches();
+                if let Some(selected) = matches.get(self.fuzzy_selected).cloned() {
+                    match &selected.entity {
+                        EntityRef::Project { slug, .. } => {
+                            let _ = self.reload_tree();
+                            self.select_project(slug);
+                        }
+                        EntityRef::Dom {
+                            project_slug, slug, ..
+                        } => {
+                            self.expand_project(project_slug);
+                            let _ = self.reload_tree();
+                            if let Some(idx) = self.nodes.iter().position(|n| {
+                                matches!(
+                                    &n.entity,
+                                    EntityRef::Dom {
+                                        project_slug: p,
+                                        slug: d,
+                                        ..
+                                    } if p == project_slug && d == slug
+                                )
+                            }) {
+                                self.cursor = idx;
+                                self.refresh_preview();
+                            }
+                        }
+                        EntityRef::Pdf {
+                            project_slug,
+                            dom_slug,
+                            ..
+                        } => {
+                            self.expand_dom(project_slug, dom_slug);
+                            let _ = self.reload_tree();
+                            self.select_pdf(project_slug, dom_slug);
+                        }
+                        EntityRef::Chapter {
+                            project_slug,
+                            dom_slug,
+                            rel_path,
+                            ..
+                        } => {
+                            self.expand_dom(project_slug, dom_slug);
+                            let _ = self.reload_tree();
+                            self.select_chapter(project_slug, dom_slug, rel_path);
+                        }
+                    }
+                    self.focus = Focus::Browser;
+                }
+                self.fuzzy_input.clear();
+                self.fuzzy_cursor = 0;
+                self.fuzzy_selected = 0;
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Backspace => {
+                if self.fuzzy_cursor > 0 {
+                    let idx = byte_index_at_char(&self.fuzzy_input, self.fuzzy_cursor - 1);
+                    self.fuzzy_input.remove(idx);
+                    self.fuzzy_cursor -= 1;
+                    self.fuzzy_selected = 0;
+                }
+            }
+            KeyCode::Delete => {
+                let len = self.fuzzy_input.chars().count();
+                if self.fuzzy_cursor < len {
+                    let idx = byte_index_at_char(&self.fuzzy_input, self.fuzzy_cursor);
+                    self.fuzzy_input.remove(idx);
+                    self.fuzzy_selected = 0;
+                }
+            }
+            KeyCode::Left => {
+                self.fuzzy_cursor = self.fuzzy_cursor.saturating_sub(1);
+            }
+            KeyCode::Right => {
+                let len = self.fuzzy_input.chars().count();
+                self.fuzzy_cursor = (self.fuzzy_cursor + 1).min(len);
+            }
+            KeyCode::Home => {
+                self.fuzzy_cursor = 0;
+            }
+            KeyCode::End => {
+                self.fuzzy_cursor = self.fuzzy_input.chars().count();
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let idx = byte_index_at_char(&self.fuzzy_input, self.fuzzy_cursor);
+                self.fuzzy_input.insert(idx, c);
+                self.fuzzy_cursor += 1;
+                self.fuzzy_selected = 0;
+            }
+            _ => {}
         }
     }
 
@@ -1743,12 +3148,23 @@ impl App {
         match key.code {
             KeyCode::Esc => {
                 self.command_input.clear();
+                self.command_cursor = 0;
                 self.history_index = None;
                 self.mode = Mode::Normal;
             }
             KeyCode::Enter => {
+                if let Some(cmd_name) = autocomplete_candidate(&self.command_input) {
+                    self.command_input = if command_takes_args(cmd_name) {
+                        format!("/{cmd_name} ")
+                    } else {
+                        format!("/{cmd_name}")
+                    };
+                    self.command_cursor = self.command_input.chars().count();
+                    return;
+                }
                 let raw = self.command_input.clone();
                 self.command_input.clear();
+                self.command_cursor = 0;
                 self.history_index = None;
                 self.mode = Mode::Normal;
                 if !raw.trim().is_empty() {
@@ -1757,7 +3173,31 @@ impl App {
                 handlers::execute_raw(self, &raw);
             }
             KeyCode::Backspace => {
-                self.command_input.pop();
+                if self.command_cursor > 0 {
+                    let idx = byte_index_at_char(&self.command_input, self.command_cursor - 1);
+                    self.command_input.remove(idx);
+                    self.command_cursor -= 1;
+                }
+            }
+            KeyCode::Delete => {
+                let len = self.command_input.chars().count();
+                if self.command_cursor < len {
+                    let idx = byte_index_at_char(&self.command_input, self.command_cursor);
+                    self.command_input.remove(idx);
+                }
+            }
+            KeyCode::Left => {
+                self.command_cursor = self.command_cursor.saturating_sub(1);
+            }
+            KeyCode::Right => {
+                let len = self.command_input.chars().count();
+                self.command_cursor = (self.command_cursor + 1).min(len);
+            }
+            KeyCode::Home => {
+                self.command_cursor = 0;
+            }
+            KeyCode::End => {
+                self.command_cursor = self.command_input.chars().count();
             }
             KeyCode::Tab => {
                 let suggestions = suggest_commands(&self.command_input);
@@ -1765,10 +3205,11 @@ impl App {
                     let cmd_word = usage.split_whitespace().next().unwrap_or("");
                     if !cmd_word.is_empty() {
                         self.command_input = if usage.contains(' ') {
-                            format!("{cmd_word} ")
+                            format!("/{cmd_word} ")
                         } else {
-                            cmd_word.to_owned()
+                            format!("/{cmd_word}")
                         };
+                        self.command_cursor = self.command_input.chars().count();
                     }
                 }
             }
@@ -1782,6 +3223,7 @@ impl App {
                 };
                 self.history_index = Some(next_idx);
                 self.command_input = self.command_history[next_idx].clone();
+                self.command_cursor = self.command_input.chars().count();
             }
             KeyCode::Down => {
                 let Some(idx) = self.history_index else {
@@ -1794,9 +3236,12 @@ impl App {
                     self.history_index = None;
                     self.command_input.clear();
                 }
+                self.command_cursor = self.command_input.chars().count();
             }
             KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.command_input.push(c);
+                let idx = byte_index_at_char(&self.command_input, self.command_cursor);
+                self.command_input.insert(idx, c);
+                self.command_cursor += 1;
             }
             _ => {}
         }
@@ -1825,7 +3270,9 @@ impl App {
                     proj.dirty = true;
                 }
                 KeyCode::Char('/') if proj.active_field == 0 && proj.name.is_empty() => {
-                    self.command_input.clear();
+                    self.command_input = "/".to_owned();
+                    self.command_cursor = 1;
+                    self.history_index = None;
                     self.mode = Mode::Command;
                 }
                 KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -1839,7 +3286,9 @@ impl App {
                 KeyCode::Tab => dom.editing_title = !dom.editing_title,
                 KeyCode::Esc => self.focus = Focus::Browser,
                 KeyCode::Char('/') if !dom.editing_title => {
-                    self.command_input.clear();
+                    self.command_input = "/".to_owned();
+                    self.command_cursor = 1;
+                    self.history_index = None;
                     self.mode = Mode::Command;
                 }
                 KeyCode::Char('j') | KeyCode::Down if !dom.editing_title => {
@@ -1894,7 +3343,9 @@ impl App {
                     KeyCode::Char('/') => {
                         ch.pending_g = false;
                         ch.count_buffer.clear();
-                        self.command_input.clear();
+                        self.command_input = "/".to_owned();
+                        self.command_cursor = 1;
+                        self.history_index = None;
                         self.mode = Mode::Command;
                     }
                     KeyCode::Tab => {
@@ -1969,6 +3420,9 @@ impl App {
                         viewer.annotate.visual_anchor = None;
                     } else {
                         viewer.annotate.active = false;
+                        if viewer.display_mode == PdfDisplayMode::Image {
+                            viewer.current_bboxes = None;
+                        }
                         self.set_status(StatusLevel::Info, "Exited PDF annotate mode (read-only)");
                     }
                 }
@@ -1977,7 +3431,7 @@ impl App {
             }
             KeyCode::Char('h') | KeyCode::Left => {
                 if let Some(viewer) = self.pdf_viewer.as_mut()
-                    && let Some(page) = viewer.bboxes.get(viewer.current_page.saturating_sub(1))
+                    && let Some(page) = viewer.current_bboxes.as_ref()
                 {
                     viewer.annotate.move_word_left(page);
                 }
@@ -1986,7 +3440,7 @@ impl App {
             }
             KeyCode::Char('l') | KeyCode::Right => {
                 if let Some(viewer) = self.pdf_viewer.as_mut()
-                    && let Some(page) = viewer.bboxes.get(viewer.current_page.saturating_sub(1))
+                    && let Some(page) = viewer.current_bboxes.as_ref()
                 {
                     viewer.annotate.move_word_right(page);
                 }
@@ -1996,7 +3450,7 @@ impl App {
             KeyCode::Char('j') | KeyCode::Down => {
                 let count = self.take_count();
                 if let Some(viewer) = self.pdf_viewer.as_mut()
-                    && let Some(page) = viewer.bboxes.get(viewer.current_page.saturating_sub(1))
+                    && let Some(page) = viewer.current_bboxes.as_ref()
                 {
                     viewer.annotate.move_line_down(page, count);
                 }
@@ -2006,7 +3460,7 @@ impl App {
             KeyCode::Char('k') | KeyCode::Up => {
                 let count = self.take_count();
                 if let Some(viewer) = self.pdf_viewer.as_mut()
-                    && let Some(page) = viewer.bboxes.get(viewer.current_page.saturating_sub(1))
+                    && let Some(page) = viewer.current_bboxes.as_ref()
                 {
                     viewer.annotate.move_line_up(page, count);
                 }

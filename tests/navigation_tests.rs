@@ -135,14 +135,31 @@ fn expand_collapse_and_tab_focus_cycling() {
     app.handle_key_event(key(KeyCode::Char('h')));
     assert_eq!(app.nodes.len(), 2);
 
-    // Tab cycles Browser -> Preview -> RightPanel -> Browser.
+    // Tab skips hidden Preview and hidden RightPanel on startup.
     assert_eq!(app.focus, Focus::Browser);
+    assert!(!app.show_preview);
+    app.handle_key_event(key(KeyCode::Tab));
+    assert_eq!(app.focus, Focus::Browser);
+
+    // Once right panel is open (/edit) and Live Preview is shown, Tab cycles all three panes.
+    app.edit_selected_entity();
+    assert_eq!(app.focus, Focus::RightPanel);
+    app.handle_key_event(key(KeyCode::Esc)); // DOM editor -> Browser (keeps clean panel open)
+    assert_eq!(app.focus, Focus::Browser);
+    assert!(app.has_right_panel());
+    app.handle_key_event(key(KeyCode::Tab));
+    assert_eq!(app.focus, Focus::RightPanel); // Preview still hidden, skipped
+    app.handle_key_event(key(KeyCode::Esc)); // DOM editor -> Browser
+    app.show_preview = true;
     app.handle_key_event(key(KeyCode::Tab));
     assert_eq!(app.focus, Focus::Preview);
     app.handle_key_event(key(KeyCode::Tab));
     assert_eq!(app.focus, Focus::RightPanel);
-    app.handle_key_event(key(KeyCode::Tab));
+    app.handle_key_event(key(KeyCode::Esc)); // DOM editor -> Browser
     assert_eq!(app.focus, Focus::Browser);
+    app.handle_key_event(key(KeyCode::Esc)); // Closes clean right panel and hides preview
+    assert!(!app.has_right_panel());
+    assert!(!app.show_preview);
 
     // Pressing / enters Command mode.
     app.handle_key_event(key(KeyCode::Char('/')));

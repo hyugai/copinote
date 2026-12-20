@@ -1,100 +1,137 @@
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 
-use crate::app::{App, EntityRef, Focus, format_gutter_cell};
+use crate::app::{App, BrowserNode, EntityRef, Focus, Mode, format_gutter_cell};
+
+const ICON_FOLDER_OPEN: &str = "\u{f115}";
+const ICON_FOLDER_CLOSED: &str = "\u{f07b}";
+const ICON_FOLDER_EMPTY: &str = "\u{f114}";
+const ICON_DOM: &str = "\u{f02d}";
+const ICON_PDF: &str = "\u{f1c1}";
+const ICON_CHAPTER: &str = "\u{f15c}";
+
+fn entity_icon_and_color(node: &BrowserNode) -> (&'static str, Color) {
+    match &node.entity {
+        EntityRef::Project { .. } => {
+            let icon = if !node.expandable {
+                ICON_FOLDER_EMPTY
+            } else if node.expanded {
+                ICON_FOLDER_OPEN
+            } else {
+                ICON_FOLDER_CLOSED
+            };
+            (icon, Color::Blue)
+        }
+        EntityRef::Dom { .. } => (ICON_DOM, Color::Yellow),
+        EntityRef::Pdf { .. } => (ICON_PDF, Color::Magenta),
+        EntityRef::Chapter { .. } => (ICON_CHAPTER, Color::Gray),
+    }
+}
 
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
-    let focused = app.focus == Focus::Browser;
-    let border_style = if focused {
+    let active =
+        app.focus == Focus::Browser && matches!(app.mode, Mode::Normal | Mode::FuzzySearch);
+    let border_style = if active {
         Style::default().fg(Color::Cyan)
     } else {
         Style::default().fg(Color::DarkGray)
     };
+    let title = if active {
+        " Browser (Normal) "
+    } else {
+        " Browser "
+    };
 
     let block = Block::default()
-        .title(" Browser ")
+        .title(title)
         .borders(Borders::ALL)
         .border_style(border_style);
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
     if app.nodes.is_empty() {
         let empty = Paragraph::new(Line::from(Span::styled(
-            "  No projects yet. Press / then type: project <name>",
+            "  No projects yet. Press / then type: /project <name>",
             Style::default().fg(Color::DarkGray),
         )));
         frame.render_widget(empty, inner);
         return;
     }
 
-    let visible_height = inner.height as usize;
     let total = app.nodes.len();
-    let scroll_offset = if app.cursor >= visible_height && visible_height > 0 {
-        app.cursor + 1 - visible_height
-    } else {
-        0
-    };
+    let sample_gutter = format_gutter_cell(0, app.cursor, total);
+    let gutter_width = sample_gutter.text.len().min(inner.width as usize) as u16;
+    let [gutter_area, tree_area] = Layout::horizontal([
+        Constraint::Length(gutter_width),
+        Constraint::Min(0),
+    ])
+    .areas(inner);
 
-    let lines: Vec<Line> = app
-        .nodes
-        .iter()
-        .enumerate()
-        .skip(scroll_offset)
-        .take(visible_height)
-        .map(|(idx, node)| {
-            let gutter = format_gutter_cell(idx, app.cursor, total);
-            let gutter_style = if gutter.is_current {
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::DarkGray)
-            };
+    let selected_text_style = Style::default()
+        .fg(Color::White)
+        .add_modifier(Modifier::BOLD);
 
-            let indent = "  ".repeat(node.depth);
-            let marker = if node.expandable {
-                if node.expanded { "▾ " } else { "▸ " }
-            } else {
-                "  "
-            };
-            let label = match &node.entity {
-                EntityRef::Project { name, .. } => name.clone(),
-                EntityRef::Dom { title, .. } => title.clone(),
-                EntityRef::Pdf { filename, .. } => filename.clone(),
-                EntityRef::Chapter { display_name, .. } => display_name.clone(),
-            };
+    let mut gutter_items: Vec<ListItem> = Vec::with_capacity(total);
+    let mut tree_items: Vec<ListItem> = Vec::with_capacity(total);
 
-            let row_style = if gutter.is_current && focused {
-                Style::default()
-                    .bg(Color::Rgb(35, 45, 65))
-                    .add_modifier(Modifier::BOLD)
-            } else if gutter.is_current {
-                Style::default().add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-            };
+    for (idx, node) in app.nodes.iter().enumerate() {
+        let gutter = format_gutter_cell(idx, app.cursor, total);
+        let gutter_style = if gutter.is_current {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        gutter_items.push(ListItem::new(Line::from(Span::styled(
+            gutter.text,
+            gutter_style,
+        ))));
 
-            let entity_color = match &node.entity {
-                EntityRef::Project { .. } => Color::Cyan,
-                EntityRef::Dom { .. } => Color::Green,
-                EntityRef::Pdf { .. } => Color::Magenta,
-                EntityRef::Chapter { .. } => Color::White,
-            };
+        let indent = "  ".repeat(node.depth);
+        let (icon, base_color) = entity_icon_and_color(node);
+        let label = match &node.entity {
+            EntityRef::Project { name, .. } => name.as_str(),
+            EntityRef::Dom { title, .. } => title.as_str(),
+            EntityRef::Pdf { filename, .. } => filename.as_str(),
+            EntityRef::Chapter { display_name, .. } => display_name.as_str(),
+        };
 
-            Line::from(vec![
-                Span::styled(gutter.text, gutter_style),
-                Span::styled(
-                    format!("{indent}{marker}{label}"),
-                    row_style.fg(entity_color),
-                ),
-            ])
-        })
-        .collect();
+        let (icon_style, name_style) = if gutter.is_current {
+            (selected_text_style, selected_text_style)
+        } else {
+            (
+                Style::default().fg(base_color),
+                Style::default().fg(Color::Gray),
+            )
+        };
 
-    let paragraph = Paragraph::new(lines);
-    frame.render_widget(paragraph, inner);
+        tree_items.push(ListItem::new(Line::from(vec![
+            Span::raw(indent),
+            Span::styled(format!("{icon} "), icon_style),
+            Span::styled(label, name_style),
+        ])));
+    }
+
+    let mut list_state = ListState::default();
+    list_state.select(Some(app.cursor));
+
+    let tree_list = List::new(tree_items).highlight_style(
+        Style::default()
+            .bg(Color::DarkGray)
+            .add_modifier(Modifier::BOLD),
+    );
+    frame.render_stateful_widget(tree_list, tree_area, &mut list_state);
+
+    let mut gutter_state = list_state;
+    let gutter_list = List::new(gutter_items);
+    frame.render_stateful_widget(gutter_list, gutter_area, &mut gutter_state);
 }

@@ -116,6 +116,10 @@ impl PdfBackend for PopplerBackend {
             .args([
                 "-png",
                 "-singlefile",
+                "-aa",
+                "yes",
+                "-aaVector",
+                "yes",
                 "-r",
                 &dpi.to_string(),
                 "-f",

@@ -141,6 +141,7 @@ dependencies = [
  "chrono",
  "crossterm",
  "hex",
+ "icy_sixel",
  "image",
  "quick-xml",
  "ratatui",

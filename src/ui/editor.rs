@@ -10,7 +10,7 @@ use crate::editor::{ChapterEditor, DomEditor, ProjectEditor, RightEditor};
 pub fn render(frame: &mut Frame, area: Rect, app: &App, editor: &RightEditor) {
     let focused = app.focus == Focus::RightPanel;
     let border_style = if focused {
-        Style::default().fg(Color::Cyan)
+        Style::default().fg(Color::Magenta)
     } else {
         Style::default().fg(Color::DarkGray)
     };
@@ -28,9 +28,14 @@ fn render_project_editor(
     border_style: Style,
     editor: &ProjectEditor,
 ) {
-    let dirty = if editor.dirty { " *" } else { "" };
+    let dirty = if editor.dirty { "*" } else { "" };
+    let display_name = if editor.name.is_empty() {
+        "Project"
+    } else {
+        editor.name.as_str()
+    };
     let block = Block::default()
-        .title(format!(" EDIT [Project]{dirty} "))
+        .title(format!(" {display_name}{dirty} [EDIT] "))
         .borders(Borders::ALL)
         .border_style(border_style);
     let inner = block.inner(area);
@@ -46,7 +51,7 @@ fn render_project_editor(
             Style::default().fg(Color::Gray)
         };
         let value_style = if active {
-            Style::default().bg(Color::Rgb(35, 45, 65)).fg(Color::White)
+            Style::default().bg(Color::DarkGray).fg(Color::White)
         } else {
             Style::default().fg(Color::White)
         };
@@ -79,9 +84,14 @@ fn render_project_editor(
 }
 
 fn render_dom_editor(frame: &mut Frame, area: Rect, border_style: Style, editor: &DomEditor) {
-    let dirty = if editor.dirty { " *" } else { "" };
+    let dirty = if editor.dirty { "*" } else { "" };
+    let display_title = if editor.title.is_empty() {
+        "DOM"
+    } else {
+        editor.title.as_str()
+    };
     let block = Block::default()
-        .title(format!(" EDIT [DOM]{dirty} "))
+        .title(format!(" {display_title}{dirty} [EDIT] "))
         .borders(Borders::ALL)
         .border_style(border_style);
     let inner = block.inner(area);
@@ -126,7 +136,7 @@ fn render_dom_editor(frame: &mut Frame, area: Rect, border_style: Style, editor:
             };
             let text_style = if idx == editor.selected_chapter && !editor.editing_title {
                 Style::default()
-                    .bg(Color::Rgb(35, 45, 65))
+                    .bg(Color::DarkGray)
                     .fg(Color::White)
                     .add_modifier(Modifier::BOLD)
             } else {
@@ -156,16 +166,13 @@ fn render_chapter_editor(
     focused: bool,
 ) {
     let submode = if editor.insert_mode {
-        "INSERT"
+        "VIM INSERT"
     } else {
-        "NORMAL"
+        "VIM NORMAL"
     };
-    let dirty = if editor.dirty { " *" } else { "" };
+    let dirty = if editor.dirty { "*" } else { "" };
     let block = Block::default()
-        .title(format!(
-            " EDIT [Chapter: {} | {submode}]{dirty} ",
-            editor.rel_path
-        ))
+        .title(format!(" {}{dirty} [{submode}] ", editor.rel_path))
         .borders(Borders::ALL)
         .border_style(border_style);
     let inner = block.inner(area);
@@ -202,9 +209,7 @@ fn render_chapter_editor(
                 Style::default().fg(Color::DarkGray)
             };
             let t_style = if gutter.is_current && focused {
-                Style::default()
-                    .bg(Color::Rgb(30, 35, 50))
-                    .fg(Color::White)
+                Style::default().bg(Color::DarkGray).fg(Color::White)
             } else {
                 Style::default().fg(Color::White)
             };
@@ -218,7 +223,7 @@ fn render_chapter_editor(
     frame.render_widget(Paragraph::new(rendered_lines), sections[0]);
 
     let hint = if editor.insert_mode {
-        "INSERT | Esc: Normal | Ctrl-s: save"
+        "VIM INSERT | Esc: Vim normal | Ctrl-s: save"
     } else {
         "h/j/k/l, <n>j/k, gg/G | i/a/o/O: insert | Enter: follow link | Ctrl-s or /w: save"
     };

@@ -132,7 +132,7 @@ fn command_mode_project_chapter_edit_del_and_quit() {
     // Create project via / command mode.
     type_command(&mut app, "project Systems");
     assert_eq!(app.nodes.len(), 1);
-    assert_eq!(app.command_history, vec!["project Systems".to_owned()]);
+    assert_eq!(app.command_history, vec!["/project Systems".to_owned()]);
 
     // Universal /edit targets Project in right panel; Esc returns focus to Browser.
     execute_raw(&mut app, "/edit");
@@ -194,11 +194,11 @@ fn command_history_recall_with_up_and_down() {
 
     app.handle_key_event(key(KeyCode::Char('/')));
     app.handle_key_event(key(KeyCode::Up));
-    assert_eq!(app.command_input, "project Beta");
+    assert_eq!(app.command_input, "/project Beta");
     app.handle_key_event(key(KeyCode::Up));
-    assert_eq!(app.command_input, "project Alpha");
+    assert_eq!(app.command_input, "/project Alpha");
     app.handle_key_event(key(KeyCode::Down));
-    assert_eq!(app.command_input, "project Beta");
+    assert_eq!(app.command_input, "/project Beta");
     app.handle_key_event(key(KeyCode::Down));
     assert!(app.command_input.is_empty());
 }
@@ -214,7 +214,7 @@ fn command_suggestions_and_tab_completion() {
     app.handle_key_event(key(KeyCode::Char('p')));
     app.handle_key_event(key(KeyCode::Char('r')));
     app.handle_key_event(key(KeyCode::Tab));
-    assert_eq!(app.command_input, "project ");
+    assert_eq!(app.command_input, "/project ");
 }
 
 #[test]

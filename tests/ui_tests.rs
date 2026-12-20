@@ -1,4 +1,5 @@
-use copinote::app::App;
+use copinote::app::{App, EntityRef, Mode, RightPanelView};
+use copinote::command::{autocomplete_candidate, suggest_commands};
 use copinote::config::Config;
 use copinote::storage::Repository;
 use copinote::ui;
@@ -21,7 +22,7 @@ fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
 }
 
 #[test]
-fn renders_split_layout_and_left_indented_highlighted_current_line() {
+fn renders_collapsible_layout_gutter_split_and_icons() {
     let dir = TempDir::new().unwrap();
     let repo = Repository::init(Config::for_repo_root(dir.path())).unwrap();
     repo.create_project("Alpha", "").unwrap();
@@ -37,18 +38,40 @@ fn renders_split_layout_and_left_indented_highlighted_current_line() {
     terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
 
     let screen = buffer_text(&terminal);
-    assert!(screen.contains("Browser"));
-    assert!(screen.contains("Live Preview"));
+    assert_eq!(app.right_panel, RightPanelView::Hidden);
+    assert!(!app.show_preview);
+    assert!(screen.contains("Browser (Normal)"));
+    assert!(!screen.contains("Live Preview"));
     assert!(screen.contains("Alpha"));
     assert!(screen.contains("Beta"));
     assert!(screen.contains("Gamma"));
-    assert!(screen.contains("NORMAL | Browser"));
+    assert!(screen.contains(" NORMAL "));
+    assert!(screen.contains(" Command "));
+    // Full width and full workspace height when right panel and Live Preview are hidden.
+    let first_line: String = screen.lines().next().unwrap().chars().collect();
+    assert_eq!(first_line.chars().nth(99), Some('┐'));
+    let browser_bottom_line: String = screen.lines().nth(19).unwrap().chars().collect();
+    assert_eq!(browser_bottom_line.chars().next(), Some('└'));
+    assert_eq!(browser_bottom_line.chars().nth(99), Some('┘'));
+
+    // Showing Live Preview splits the left column vertically.
+    app.show_preview = true;
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    assert!(buffer_text(&terminal).contains("Live Preview"));
+
+    // Restore hidden preview for subsequent buffer cell checks.
+    app.show_preview = false;
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+
+    // Nerd Font empty-folder icon, no fold triangles.
+    assert!(screen.contains('\u{f114}'));
+    assert!(!screen.contains('▾'));
+    assert!(!screen.contains('▸'));
 
     let buf = terminal.backend().buffer();
-    // Inside Browser block (border is at x=0, y=0): inner rows start at x=1, y=1.
+    // Inside Browser block (border at x=0, y=0): inner rows start at x=1, y=1.
     // Row 0 (y=1): relative "  1 " -> digit '1' at x=3.
-    // Row 1 (y=2): current "2   " -> digit '2' left-indented at x=1 and highlighted yellow+bold.
-    // Row 2 (y=3): relative "  1 " -> digit '1' at x=3.
+    // Row 1 (y=2): current "2   " -> digit '2' left-indented at x=1, yellow+bold, no DarkGray bg.
     assert_eq!(buf[(1, 1)].symbol(), " ");
     assert_eq!(buf[(3, 1)].symbol(), "1");
 
@@ -56,38 +79,131 @@ fn renders_split_layout_and_left_indented_highlighted_current_line() {
     assert_eq!(cur_cell.symbol(), "2");
     assert_eq!(cur_cell.fg, Color::Yellow);
     assert!(cur_cell.modifier.contains(Modifier::BOLD));
+    assert_ne!(cur_cell.bg, Color::DarkGray);
+
+    // Highlight background starts after the 4-column gutter (at x=5).
+    assert_eq!(buf[(5, 2)].bg, Color::DarkGray);
 
     assert_eq!(buf[(1, 3)].symbol(), " ");
     assert_eq!(buf[(3, 3)].symbol(), "1");
 }
 
 #[test]
-fn renders_command_mode_bottom_input_box() {
+fn renders_command_box_autocomplete_and_inline_delete() {
     let dir = TempDir::new().unwrap();
     let repo = Repository::init(Config::for_repo_root(dir.path())).unwrap();
+    repo.create_project("Notes", "").unwrap();
     let mut app = App::new(repo).unwrap();
 
+    // Longest-match-first autocomplete requires leading '/'.
+    assert_eq!(autocomplete_candidate("/pr"), Some("project"));
+    assert_eq!(autocomplete_candidate("/p"), Some("project"));
+    assert_eq!(autocomplete_candidate("pr"), None);
+    assert_eq!(autocomplete_candidate("/q"), None);
+    let p_matches: Vec<&str> = suggest_commands("/p")
+        .into_iter()
+        .map(|(u, _)| u.split_whitespace().next().unwrap())
+        .collect();
+    assert_eq!(p_matches, vec!["project", "pdf"]);
+
     app.handle_key_event(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
-    for ch in "project Notes".chars() {
+    assert_eq!(app.command_input, "/");
+    assert_eq!(app.command_cursor, 1);
+
+    let backend = TestBackend::new(90, 20);
+    let mut terminal = Terminal::new(backend).unwrap();
+    // Leading '/' renders with White foreground and can be deleted with Backspace.
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    let slash_cell = &terminal.backend().buffer()[(1, 18)];
+    assert_eq!(slash_cell.symbol(), "/");
+    assert_eq!(slash_cell.fg, Color::White);
+    app.handle_key_event(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    assert_eq!(app.command_input, "");
+    assert_eq!(app.command_cursor, 0);
+    assert_eq!(app.mode, Mode::Command);
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+    for ch in "pr".chars() {
         app.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
     }
 
-    let backend = TestBackend::new(80, 20);
-    let mut terminal = Terminal::new(backend).unwrap();
     terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
 
-    let buf = terminal.backend().buffer();
-    let bottom_row: String = (0..buf.area.width)
-        .map(|x| buf[(x, buf.area.height - 1)].symbol())
-        .collect();
-    assert!(bottom_row.starts_with("/project Notes"));
-
     let screen = buffer_text(&terminal);
-    assert!(screen.contains("Commands (Tab to complete)"));
+    assert!(screen.contains("Commands"));
+    assert!(screen.contains("> /project"));
+    assert!(screen.contains("/project"));
+
+    // Enter completes the incomplete prefix instead of failing.
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.mode, Mode::Command);
+    assert_eq!(app.command_input, "/project ");
+    assert_eq!(app.command_cursor, "/project ".len());
+
+    // Cancel and trigger inline delete confirmation inside bottom Command box.
+    app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+    for ch in "del".chars() {
+        app.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.mode, Mode::ConfirmDelete);
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    let del_screen = buffer_text(&terminal);
+    assert!(del_screen.contains(" DELETE "));
+    assert!(del_screen.contains("Confirm Delete"));
+    assert!(del_screen.contains("Delete project 'Notes'"));
 }
 
 #[test]
-fn renders_chapter_editor_gutter_and_quit_confirm() {
+fn renders_fuzzy_search_and_jumps_into_collapsed_nodes() {
+    let dir = TempDir::new().unwrap();
+    let repo = Repository::init(Config::for_repo_root(dir.path())).unwrap();
+    repo.create_project("Systems", "").unwrap();
+    let pdf_path = dir.path().join("raft.pdf");
+    std::fs::write(&pdf_path, b"%PDF-1.4 stub").unwrap();
+    let dom = repo
+        .create_dom_from_pdf("systems", "Raft Paper", &pdf_path, 1)
+        .unwrap();
+    repo.create_chapter("systems", &dom.slug, "Leader Election")
+        .unwrap();
+
+    let mut app = App::new(repo).unwrap();
+    // Collapsed by default: only project row is visible.
+    assert_eq!(app.nodes.len(), 1);
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    assert_eq!(app.mode, Mode::FuzzySearch);
+
+    let backend = TestBackend::new(90, 22);
+    let mut terminal = Terminal::new(backend).unwrap();
+    // Popup stays hidden while input is empty, keeping the FUZZY status badge visible.
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    let empty_fuzzy_screen = buffer_text(&terminal);
+    assert!(empty_fuzzy_screen.contains(" FUZZY "));
+    assert!(!empty_fuzzy_screen.contains("Results ("));
+
+    for ch in "leader".chars() {
+        app.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    let fuzzy_screen = buffer_text(&terminal);
+    assert!(fuzzy_screen.contains("Results (1/1)"));
+    assert!(fuzzy_screen.contains("01-leader-election"));
+    assert!(fuzzy_screen.contains("Systems > Raft Paper"));
+
+    // Enter jumps to chapter and auto-expands parent Project and DOM.
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.mode, Mode::Normal);
+    assert!(matches!(
+        app.selected_entity(),
+        Some(EntityRef::Chapter { rel_path, .. }) if rel_path == "chapters/01-leader-election.md"
+    ));
+}
+
+#[test]
+fn renders_chapter_editor_vim_badge_and_quit_confirm() {
     let dir = TempDir::new().unwrap();
     let repo = Repository::init(Config::for_repo_root(dir.path())).unwrap();
     repo.create_project("Notes", "").unwrap();
@@ -113,6 +229,23 @@ fn renders_chapter_editor_gutter_and_quit_confirm() {
     terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
 
     let screen = buffer_text(&terminal);
-    assert!(screen.contains("EDIT [Chapter: chapters/01-intro.md | NORMAL] *"));
+    assert!(screen.contains("chapters/01-intro.md* [VIM NORMAL]"));
     assert!(screen.contains("Unsaved Changes"));
+}
+
+#[test]
+fn renders_styled_markdown_in_live_preview() {
+    let text = ui::preview::render_markdown_text("# Title\n## Section\n- item with `code` and **bold**");
+    assert_eq!(text.lines.len(), 3);
+    assert_eq!(text.lines[0].spans[0].style.fg, Some(Color::Cyan));
+    assert_eq!(text.lines[1].spans[0].style.fg, Some(Color::Green));
+    assert_eq!(text.lines[2].spans[1].content, "• ");
+    assert_eq!(text.lines[2].spans[1].style.fg, Some(Color::Yellow));
+    assert_eq!(text.lines[2].spans[3].style.fg, Some(Color::LightCyan));
+    assert!(
+        text.lines[2].spans[5]
+            .style
+            .add_modifier
+            .contains(Modifier::BOLD)
+    );
 }

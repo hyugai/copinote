@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use crate::error::PdfError;
 use crate::pdf::{PageBBoxes, PdfBackend, PdfResult};
 
-pub const DEFAULT_RENDER_DPI: u16 = 150;
+pub const DEFAULT_RENDER_DPI: u16 = 200;
 
 pub fn page_png_path(cache_dir: &Path, page: usize, dpi: u16) -> PathBuf {
     cache_dir.join(format!("page-{page}-{dpi}.png"))
@@ -12,6 +12,78 @@ pub fn page_png_path(cache_dir: &Path, page: usize, dpi: u16) -> PathBuf {
 
 pub fn bboxes_json_path(cache_dir: &Path) -> PathBuf {
     cache_dir.join("bboxes.json")
+}
+
+pub fn bboxes_dir(cache_dir: &Path) -> PathBuf {
+    cache_dir.join("bboxes")
+}
+
+pub fn page_bboxes_json_path(cache_dir: &Path, page: usize) -> PathBuf {
+    bboxes_dir(cache_dir).join(format!("page-{page}.json"))
+}
+
+fn write_per_page_bboxes(cache_dir: &Path, pages: &[PageBBoxes]) -> PdfResult<()> {
+    let dir = bboxes_dir(cache_dir);
+    fs::create_dir_all(&dir).map_err(|source| PdfError::Io {
+        path: dir.clone(),
+        source,
+    })?;
+    for page in pages {
+        let path = page_bboxes_json_path(cache_dir, page.page);
+        let encoded = serde_json::to_string(page)?;
+        fs::write(&path, encoded).map_err(|source| PdfError::Io { path, source })?;
+    }
+    Ok(())
+}
+
+fn read_page_bboxes_file(path: &Path) -> PdfResult<Option<PageBBoxes>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let content = fs::read_to_string(path).map_err(|source| PdfError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(serde_json::from_str::<PageBBoxes>(&content).ok())
+}
+
+/// Loads bounding boxes for a single `page` lazily from `.cache/bboxes/page-{page}.json`.
+///
+/// - Fast path: reads and parses only that single page file (~32 KB avg).
+/// - Migration path: if legacy `.cache/bboxes.json` exists, splits it once into per-page files.
+/// - Extract path: runs `backend.extract_bboxes`, writes per-page files, and returns only `page`.
+pub fn get_or_extract_page_bboxes(
+    backend: &dyn PdfBackend,
+    pdf_path: &Path,
+    cache_dir: &Path,
+    page: usize,
+) -> PdfResult<Option<PageBBoxes>> {
+    if page == 0 {
+        return Ok(None);
+    }
+
+    let page_path = page_bboxes_json_path(cache_dir, page);
+    if let Some(parsed) = read_page_bboxes_file(&page_path)? {
+        return Ok(Some(parsed));
+    }
+
+    let legacy_path = bboxes_json_path(cache_dir);
+    if legacy_path.exists() {
+        let content = fs::read_to_string(&legacy_path).map_err(|source| PdfError::Io {
+            path: legacy_path.clone(),
+            source,
+        })?;
+        if let Ok(pages) = serde_json::from_str::<Vec<PageBBoxes>>(&content) {
+            write_per_page_bboxes(cache_dir, &pages)?;
+            return Ok(pages.into_iter().find(|p| p.page == page));
+        }
+    }
+
+    let pages = backend.extract_bboxes(pdf_path)?;
+    if !pages.is_empty() {
+        write_per_page_bboxes(cache_dir, &pages)?;
+    }
+    Ok(pages.into_iter().find(|p| p.page == page))
 }
 
 /// Returns the cached PNG path for `(page, dpi)`, rendering via `backend` if missing.

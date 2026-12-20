@@ -188,7 +188,7 @@ fn poppler_smoke_test_and_app_open_flow() {
     let viewer = app.pdf_viewer.as_ref().expect("pdf viewer initialized");
     assert_eq!(viewer.page_count, 2);
     assert_eq!(viewer.current_page, 1);
-    assert!(viewer.protocol.is_some());
+    assert!(viewer.protocol.is_some() || viewer.composited_image.is_some());
     assert!(viewer.last_error.is_none());
 
     // Advance to page 2 with j.
@@ -207,4 +207,261 @@ fn poppler_smoke_test_and_app_open_flow() {
     // Re-opening the same PDF reuses existing DOM (no duplicate created).
     execute_raw(&mut app, &format!("/open {}", pdf_path.display()));
     assert_eq!(app.repo().list_doms("reading").unwrap().len(), 1);
+}
+
+#[test]
+fn protocol_override_crop_math_and_text_fallback_guard() {
+    use copinote::app::{
+        PdfDisplayMode, PdfViewMode, crop_fit_width_slice, parse_font_size, parse_image_protocol,
+    };
+    use copinote::pdf::cache::DEFAULT_RENDER_DPI;
+    use copinote::ui;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui_image::picker::{Picker, ProtocolType};
+
+    assert_eq!(DEFAULT_RENDER_DPI, 200);
+    assert_eq!(parse_image_protocol("sixel"), Some(ProtocolType::Sixel));
+    assert_eq!(parse_image_protocol("KITTY"), Some(ProtocolType::Kitty));
+    assert_eq!(parse_image_protocol("iterm2"), Some(ProtocolType::Iterm2));
+    assert_eq!(
+        parse_image_protocol("halfblocks"),
+        Some(ProtocolType::Halfblocks)
+    );
+    assert_eq!(parse_image_protocol("unknown"), None);
+    assert_eq!(parse_font_size("10x20"), Some((10, 20)));
+    assert_eq!(parse_font_size("0x16"), None);
+
+    // Fit-Width 100% keeps full image width and computes scrollable vertical slice.
+    let (cx, cy, cw, ch, max_y) = crop_fit_width_slice(1600, 2200, 800, 600, 100, 9999);
+    assert_eq!((cx, cw, ch, max_y, cy), (0, 1600, 1200, 1000, 1000));
+
+    // Zoom 200% centers a half-width crop.
+    let (zx, _zy, zw, zh, _zmax) = crop_fit_width_slice(1600, 2200, 800, 600, 200, 0);
+    assert_eq!((zx, zw, zh), (400, 800, 600));
+
+    let poppler = PopplerBackend::probe_tools();
+    if !poppler.all_present() {
+        return;
+    }
+
+    let dir = TempDir::new().unwrap();
+    let pdf_path = dir.path().join("readable.pdf");
+    fs::write(&pdf_path, build_minimal_two_page_pdf()).unwrap();
+
+    // B+guard: Halfblocks + text page auto-switches to Text fallback.
+    let repo_hb = Repository::init(Config::for_repo_root(dir.path().join("hb"))).unwrap();
+    repo_hb.create_project("Notes", "").unwrap();
+    let mut app_hb = App::new(repo_hb).unwrap();
+    let mut hb_picker = Picker::from_fontsize((8, 16));
+    hb_picker.set_protocol_type(ProtocolType::Halfblocks);
+    app_hb.set_picker(hb_picker);
+    execute_raw(&mut app_hb, &format!("/open {}", pdf_path.display()));
+    {
+        let viewer = app_hb.pdf_viewer.as_ref().unwrap();
+        assert_eq!(viewer.view_mode, PdfViewMode::FitWidth);
+        assert_eq!(viewer.display_mode, PdfDisplayMode::Text);
+    }
+
+    let mut terminal = Terminal::new(TestBackend::new(110, 26)).unwrap();
+    terminal.draw(|frame| ui::render(frame, &mut app_hb)).unwrap();
+    let buf = terminal.backend().buffer();
+    let mut screen = String::new();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            screen.push_str(buf[(x, y)].symbol());
+        }
+        screen.push('\n');
+    }
+    assert!(screen.contains("[TEXT]"));
+    assert!(screen.contains("Copinote"));
+    assert!(screen.contains("COPINOTE_IMAGE_PROTOCOL=sixel"));
+
+    // t toggles between Text and Image; w toggles Fit-Width / Fit-Page; + adjusts zoom.
+    app_hb.handle_key_event(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+    assert_eq!(
+        app_hb.pdf_viewer.as_ref().unwrap().display_mode,
+        PdfDisplayMode::Image
+    );
+    app_hb.handle_key_event(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+    assert_eq!(
+        app_hb.pdf_viewer.as_ref().unwrap().view_mode,
+        PdfViewMode::FitPage
+    );
+    app_hb.handle_key_event(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE));
+    assert_eq!(app_hb.pdf_viewer.as_ref().unwrap().zoom_pct, 125);
+    assert_eq!(
+        app_hb.pdf_viewer.as_ref().unwrap().view_mode,
+        PdfViewMode::FitWidth
+    );
+
+    // Sixel protocol opens in Image Fit-Width mode using our fast zero-dep RLE Sixel encoder.
+    let repo_sx = Repository::init(Config::for_repo_root(dir.path().join("sx"))).unwrap();
+    repo_sx.create_project("Notes", "").unwrap();
+    let mut app_sx = App::new(repo_sx).unwrap();
+    let mut sx_picker = Picker::from_fontsize((8, 16));
+    sx_picker.set_protocol_type(ProtocolType::Sixel);
+    app_sx.set_picker(sx_picker);
+    execute_raw(&mut app_sx, &format!("/open {}", pdf_path.display()));
+    assert_eq!(
+        app_sx.pdf_viewer.as_ref().unwrap().display_mode,
+        PdfDisplayMode::Image
+    );
+    assert_eq!(
+        app_sx.pdf_viewer.as_ref().unwrap().view_mode,
+        PdfViewMode::FitWidth
+    );
+    assert_eq!(app_sx.cached_breadcrumb, app_sx.target_breadcrumb());
+    terminal.draw(|frame| ui::render(frame, &mut app_sx)).unwrap();
+    {
+        let viewer = app_sx.pdf_viewer.as_ref().unwrap();
+        assert!(matches!(
+            viewer.protocol,
+            Some(copinote::app::RenderedPageImage::FastSixel(_))
+        ));
+    }
+    let buf_sx = terminal.backend().buffer();
+    let mut screen_sx = String::new();
+    for y in 0..buf_sx.area.height {
+        for x in 0..buf_sx.area.width {
+            screen_sx.push_str(buf_sx[(x, y)].symbol());
+        }
+        screen_sx.push('\n');
+    }
+    assert!(screen_sx.contains("Proto: Sixel 8x16 raw"));
+    assert!(screen_sx.contains("Fit-Width 100%"));
+
+    // z toggles fullscreen PDF mode (expands across full terminal width).
+    app_sx.handle_key_event(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+    assert!(app_sx.pdf_fullscreen);
+    terminal.draw(|frame| ui::render(frame, &mut app_sx)).unwrap();
+    let full_first: String = (0..110)
+        .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
+        .collect();
+    assert_eq!(full_first.chars().next(), Some('┌'));
+    assert_eq!(full_first.chars().nth(109), Some('┐'));
+    assert!(!full_first.contains("Browser"));
+    app_sx.handle_key_event(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+    assert!(!app_sx.pdf_fullscreen);
+
+    // Switching to Fit-Page drops idle decoded bitmap and caches encoded FastSixel across flips.
+    app_sx.handle_key_event(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+    assert_eq!(
+        app_sx.pdf_viewer.as_ref().unwrap().view_mode,
+        PdfViewMode::FitPage
+    );
+    terminal.draw(|frame| ui::render(frame, &mut app_sx)).unwrap();
+    assert!(app_sx.pdf_viewer.as_ref().unwrap().composited_image.is_none());
+    app_sx.pdf_viewer.as_mut().unwrap().invalidate_protocol_cache();
+    assert!(app_sx.pdf_viewer.as_ref().unwrap().protocol_cache.is_empty());
+}
+
+#[test]
+fn fast_sixel_encoder_preserves_colors_and_tmux_passthrough() {
+    use copinote::pdf::sixel::{FastSixel, encode_rgb8_fast_sixel, parse_tmux_passthrough};
+    use image::{DynamicImage, Rgb, RgbImage};
+    use ratatui::layout::Rect;
+
+    // 100x6 solid navy blue block preserves true adaptive color (not snapped to neon accents).
+    let mut navy = Vec::with_capacity(100 * 6 * 3);
+    for _ in 0..(100 * 6) {
+        navy.extend_from_slice(&[20u8, 40u8, 100u8]);
+    }
+    let raw = encode_rgb8_fast_sixel(&navy, 100, 6, false);
+    assert!(raw.starts_with("\x1bP"));
+    assert!(raw.ends_with("\x1b\\"));
+    // Verify `icy_sixel` emits navy percentages (~6-8, ~15-16, ~38-39) rather than neon accents.
+    let palette_part = raw
+        .split_once("#0;2;")
+        .and_then(|(_, rest)| rest.split_once('#'))
+        .map(|(rgb, _)| rgb)
+        .expect("expected palette definition #0;2;r;g;b");
+    let comps: Vec<u32> = palette_part
+        .split(';')
+        .map(|s| s.parse::<u32>().unwrap())
+        .collect();
+    assert_eq!(comps.len(), 3, "unexpected palette: {palette_part}");
+    assert!(comps[0] <= 12 && comps[1] <= 22 && (34..=44).contains(&comps[2]), "got {comps:?}");
+
+    let wrapped = encode_rgb8_fast_sixel(&navy, 100, 6, true);
+    assert!(wrapped.starts_with("\x1bPtmux;\x1b\x1bP"));
+    assert!(wrapped.ends_with("\x1b\x1b\\\x1b\\"));
+
+    assert!(!parse_tmux_passthrough("0"));
+    assert!(!parse_tmux_passthrough("false"));
+    assert!(parse_tmux_passthrough("1"));
+    assert!(parse_tmux_passthrough("true"));
+
+    // Band height is clamped to a multiple of 6 pixels so Sixel never overflows pane bounds.
+    let img = DynamicImage::ImageRgb8(RgbImage::from_pixel(80, 100, Rgb([255, 255, 255])));
+    let sixel = FastSixel::from_image(&img, Rect::new(0, 0, 10, 5), (8, 16), false);
+    assert!(sixel.area.height <= 5);
+    assert!(sixel.data.starts_with("\x1bP"));
+    assert!(sixel.data.ends_with("\x1b\\"));
+}
+
+#[test]
+fn lazy_per_page_bboxes_cache_and_legacy_migration() {
+    use copinote::pdf::cache::{
+        get_or_extract_page_bboxes, page_bboxes_json_path,
+    };
+
+    let poppler = PopplerBackend::probe_tools();
+    if !poppler.all_present() {
+        return;
+    }
+
+    let dir = TempDir::new().unwrap();
+    let pdf_path = dir.path().join("lazy.pdf");
+    fs::write(&pdf_path, build_minimal_two_page_pdf()).unwrap();
+
+    // Extracting page 1 writes per-page JSON files and returns only page 1.
+    let cache_dir = dir.path().join("cache_new");
+    let backend = PopplerBackend::new();
+    let p1 = get_or_extract_page_bboxes(&backend, &pdf_path, &cache_dir, 1)
+        .unwrap()
+        .expect("page 1 bboxes");
+    assert_eq!(p1.page, 1);
+    assert!(page_bboxes_json_path(&cache_dir, 1).exists());
+    assert!(page_bboxes_json_path(&cache_dir, 2).exists());
+    assert!(!cache_dir.join("bboxes.json").exists());
+
+    // Legacy monolithic bboxes.json migrates automatically into per-page files.
+    let legacy_cache = dir.path().join("cache_legacy");
+    let all = get_or_extract_bboxes(&backend, &pdf_path, &legacy_cache).unwrap();
+    assert_eq!(all.len(), 2);
+    assert!(legacy_cache.join("bboxes.json").exists());
+    assert!(!page_bboxes_json_path(&legacy_cache, 2).exists());
+    let p2 = get_or_extract_page_bboxes(&backend, &pdf_path, &legacy_cache, 2)
+        .unwrap()
+        .expect("page 2 migrated");
+    assert_eq!(p2.page, 2);
+    assert!(page_bboxes_json_path(&legacy_cache, 2).exists());
+
+    // In Sixel Image mode, /open leaves current_bboxes None; t loads lazily and frees on return.
+    let repo = Repository::init(Config::for_repo_root(dir.path().join("repo"))).unwrap();
+    repo.create_project("Books", "").unwrap();
+    let mut app = App::new(repo).unwrap();
+    let mut sx = ratatui_image::picker::Picker::from_fontsize((8, 16));
+    sx.set_protocol_type(ratatui_image::picker::ProtocolType::Sixel);
+    app.set_picker(sx);
+
+    execute_raw(&mut app, &format!("/open {}", pdf_path.display()));
+    assert!(app.pdf_viewer.as_ref().unwrap().current_bboxes.is_none());
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+    assert!(app.pdf_viewer.as_ref().unwrap().current_bboxes.is_some());
+    assert_eq!(
+        app.pdf_viewer
+            .as_ref()
+            .unwrap()
+            .current_bboxes
+            .as_ref()
+            .unwrap()
+            .page,
+        1
+    );
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+    assert!(app.pdf_viewer.as_ref().unwrap().current_bboxes.is_none());
 }

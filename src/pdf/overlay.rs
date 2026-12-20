@@ -76,6 +76,22 @@ pub fn draw_highlight_rect(img: &mut RgbaImage, rect: NormalizedRect, color: Rgb
     }
 }
 
+/// Consumes `base`, drawing `underlines` directly onto it without cloning when possible.
+/// If `active_id` matches an underline, it is drawn thicker and brighter.
+pub fn apply_underlines_into(
+    base: DynamicImage,
+    underlines: &[&Underline],
+    active_id: Option<&str>,
+) -> DynamicImage {
+    if underlines.is_empty() {
+        return base;
+    }
+
+    let mut rgba = base.into_rgba8();
+    paint_underlines(&mut rgba, underlines, active_id);
+    DynamicImage::ImageRgba8(rgba)
+}
+
 /// Returns a new image with all `underlines` composited onto `base`.
 /// If `active_id` matches an underline, it is drawn thicker and brighter.
 pub fn apply_underlines(
@@ -88,6 +104,11 @@ pub fn apply_underlines(
     }
 
     let mut rgba = base.to_rgba8();
+    paint_underlines(&mut rgba, underlines, active_id);
+    DynamicImage::ImageRgba8(rgba)
+}
+
+fn paint_underlines(rgba: &mut RgbaImage, underlines: &[&Underline], active_id: Option<&str>) {
     for ul in underlines {
         let is_active = active_id == Some(ul.id.as_str());
         let color = if is_active {
@@ -101,9 +122,7 @@ pub fn apply_underlines(
             DEFAULT_UNDERLINE_THICKNESS
         };
         for rect in &ul.rects {
-            draw_underline_rect(&mut rgba, *rect, color, thickness);
+            draw_underline_rect(rgba, *rect, color, thickness);
         }
     }
-
-    DynamicImage::ImageRgba8(rgba)
 }
