@@ -21,6 +21,14 @@ Initialized the Git repository at `/home/cookies/repos/copinote` with a Rust `.g
 1. Staged `.gitignore`, `LICENSE`, `plan.md`, and `implementation.md`.
 2. Committed on `main` with message `chore: initial commit`.
 
+## Remote Setup and Push
+
+1. Added remote `origin` pointing to `https://github.com/hyugai/copinote.git`.
+2. Initial HTTPS `git push -u origin main` was blocked waiting for interactive credentials (`Username for 'https://github.com':`). No `credential.helper` was configured and `gh` was not installed.
+3. Switched `origin` to SSH: `git remote set-url origin git@github.com:hyugai/copinote.git`.
+4. Ran `git push -u origin main`; pushed `main` (`d86a199`) to `github.com:hyugai/copinote.git` and set `main` to track `origin/main`.
+5. Committed this update to `main` and pushed to `origin/main`.
+
 ### Notes
 
 - Update the copyright holder name in `LICENSE` if you want something other than `asus-tuf-a15`.
