@@ -60,6 +60,11 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     match app.mode {
         Mode::ConfirmQuit => confirm::render_quit_confirm(frame),
         Mode::Help => confirm::render_help_popup(frame),
-        Mode::Normal | Mode::Command | Mode::FuzzySearch | Mode::ConfirmDelete => {}
+        Mode::Normal
+        | Mode::Command
+        | Mode::FuzzySearch
+        | Mode::Visual
+        | Mode::VisualBlock
+        | Mode::ConfirmDelete => {}
     }
 }

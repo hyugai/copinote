@@ -9,7 +9,6 @@ pub const COMMAND_SPECS: &[(&str, &str)] = &[
     ("edit", "Edit selected entity in right panel"),
     ("chapter <title>", "Add a new chapter markdown file"),
     ("del", "Delete selected entity (or active underline)"),
-    ("w", "Save active right-panel editor"),
     ("help", "Toggle keybindings & command help"),
     ("q", "Quit copinote"),
 ];
@@ -80,7 +79,6 @@ pub enum Command {
     Edit,
     Chapter { title: String },
     Del,
-    Write,
     Quit,
     Help,
 }
@@ -169,15 +167,6 @@ pub fn parse_command(input: &str) -> Result<Command, CommandError> {
                 });
             }
             Ok(Command::Del)
-        }
-        "w" | "write" => {
-            if !rest.is_empty() {
-                return Err(CommandError::UnexpectedArg {
-                    command: "w",
-                    arg: rest.to_owned(),
-                });
-            }
-            Ok(Command::Write)
         }
         "q" | "quit" => {
             if !rest.is_empty() {

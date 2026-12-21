@@ -39,6 +39,7 @@ impl CursorShape {
 fn desired_cursor_shape(app: &App) -> CursorShape {
     match app.mode {
         Mode::Command | Mode::FuzzySearch => CursorShape::Bar,
+        Mode::Visual | Mode::VisualBlock => CursorShape::Block,
         Mode::Normal
             if app.focus == Focus::RightPanel
                 && matches!(app.right_panel, RightPanelView::Edit) =>

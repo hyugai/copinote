@@ -97,6 +97,19 @@ impl DomEditor {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorVisualKind {
+    Char,
+    Block,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditorVisual {
+    pub kind: EditorVisualKind,
+    pub anchor_row: usize,
+    pub anchor_col: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChapterEditor {
     pub project_slug: String,
@@ -106,6 +119,8 @@ pub struct ChapterEditor {
     pub row: usize,
     pub col: usize,
     pub insert_mode: bool,
+    pub visual: Option<EditorVisual>,
+    pub yank_register: Option<(EditorVisualKind, Vec<String>)>,
     pub dirty: bool,
     pub pending_g: bool,
     pub count_buffer: String,
@@ -125,6 +140,8 @@ impl ChapterEditor {
             row: 0,
             col: 0,
             insert_mode: false,
+            visual: None,
+            yank_register: None,
             dirty: false,
             pending_g: false,
             count_buffer: String::new(),
@@ -180,6 +197,266 @@ impl ChapterEditor {
     pub fn move_right(&mut self) {
         self.col = self.col.saturating_add(1);
         self.clamp_col();
+    }
+
+    pub fn move_line_start(&mut self) {
+        self.col = 0;
+    }
+
+    pub fn move_line_end(&mut self) {
+        self.col = self.current_line_len().saturating_sub(1);
+    }
+
+    pub fn enter_visual(&mut self, kind: EditorVisualKind) {
+        self.insert_mode = false;
+        self.visual = Some(EditorVisual {
+            kind,
+            anchor_row: self.row,
+            anchor_col: self.col,
+        });
+    }
+
+    pub fn exit_visual(&mut self) {
+        self.visual = None;
+    }
+
+    pub fn swap_visual_anchor(&mut self) {
+        if let Some(vis) = self.visual.as_mut() {
+            std::mem::swap(&mut self.row, &mut vis.anchor_row);
+            std::mem::swap(&mut self.col, &mut vis.anchor_col);
+        }
+    }
+
+    /// Returns `(start_col, end_col_excl)` highlighted on `row_idx` for active Visual selection.
+    pub fn visual_span_for_row(&self, row_idx: usize) -> Option<(usize, usize)> {
+        let vis = self.visual.as_ref()?;
+        let line = self.lines.get(row_idx)?;
+        let len = line.chars().count();
+        let (sr, sc, er, ec) = if (vis.anchor_row, vis.anchor_col) <= (self.row, self.col) {
+            (vis.anchor_row, vis.anchor_col, self.row, self.col)
+        } else {
+            (self.row, self.col, vis.anchor_row, vis.anchor_col)
+        };
+        match vis.kind {
+            EditorVisualKind::Char => {
+                if row_idx < sr || row_idx > er {
+                    return None;
+                }
+                if len == 0 {
+                    return Some((0, 0));
+                }
+                let start = if row_idx == sr { sc.min(len) } else { 0 };
+                let end = if row_idx == er {
+                    ec.saturating_add(1).min(len)
+                } else {
+                    len
+                };
+                Some((start, end.max(start)))
+            }
+            EditorVisualKind::Block => {
+                let r_min = vis.anchor_row.min(self.row);
+                let r_max = vis.anchor_row.max(self.row);
+                if row_idx < r_min || row_idx > r_max {
+                    return None;
+                }
+                let c_min = vis.anchor_col.min(self.col);
+                let c_max = vis.anchor_col.max(self.col).saturating_add(1);
+                Some((c_min.min(len), c_max.min(len)))
+            }
+        }
+    }
+
+    /// Yanks active Visual or Visual-Block selection into `yank_register` and exits Visual mode.
+    pub fn yank_visual(&mut self) -> bool {
+        let Some(vis) = self.visual.take() else {
+            return false;
+        };
+        match vis.kind {
+            EditorVisualKind::Char => {
+                let ((sr, sc), (er, ec)) =
+                    if (vis.anchor_row, vis.anchor_col) <= (self.row, self.col) {
+                        ((vis.anchor_row, vis.anchor_col), (self.row, self.col))
+                    } else {
+                        ((self.row, self.col), (vis.anchor_row, vis.anchor_col))
+                    };
+                let mut chunks = Vec::new();
+                for r in sr..=er {
+                    let Some(line) = self.lines.get(r) else {
+                        continue;
+                    };
+                    let len = line.chars().count();
+                    let s = if r == sr { sc.min(len) } else { 0 };
+                    let e = if r == er {
+                        ec.saturating_add(1).min(len)
+                    } else {
+                        len
+                    };
+                    let sb = Self::byte_index(line, s);
+                    let eb = Self::byte_index(line, e.max(s));
+                    chunks.push(line[sb..eb].to_owned());
+                }
+                self.yank_register = Some((EditorVisualKind::Char, chunks));
+                self.row = sr;
+                self.col = sc;
+                self.clamp_col();
+            }
+            EditorVisualKind::Block => {
+                let r_min = vis.anchor_row.min(self.row);
+                let r_max = vis.anchor_row.max(self.row);
+                let c_min = vis.anchor_col.min(self.col);
+                let c_max = vis.anchor_col.max(self.col).saturating_add(1);
+                let mut chunks = Vec::new();
+                for r in r_min..=r_max {
+                    let Some(line) = self.lines.get(r) else {
+                        continue;
+                    };
+                    let len = line.chars().count();
+                    let sb = Self::byte_index(line, c_min.min(len));
+                    let eb = Self::byte_index(line, c_max.min(len));
+                    chunks.push(line[sb..eb].to_owned());
+                }
+                self.yank_register = Some((EditorVisualKind::Block, chunks));
+                self.row = r_min;
+                self.col = c_min;
+                self.clamp_col();
+            }
+        }
+        true
+    }
+
+    /// Deletes active Visual or Visual-Block selection, stores it in `yank_register`,
+    /// marks the buffer dirty, and exits Visual mode.
+    pub fn delete_visual(&mut self) -> bool {
+        let Some(vis) = self.visual.take() else {
+            return false;
+        };
+        match vis.kind {
+            EditorVisualKind::Char => {
+                let ((sr, sc), (er, ec)) =
+                    if (vis.anchor_row, vis.anchor_col) <= (self.row, self.col) {
+                        ((vis.anchor_row, vis.anchor_col), (self.row, self.col))
+                    } else {
+                        ((self.row, self.col), (vis.anchor_row, vis.anchor_col))
+                    };
+                let mut yanked = Vec::new();
+                if sr == er {
+                    let line = &mut self.lines[sr];
+                    let len = line.chars().count();
+                    let s = sc.min(len);
+                    let e = ec.saturating_add(1).min(len);
+                    let sb = Self::byte_index(line, s);
+                    let eb = Self::byte_index(line, e.max(s));
+                    yanked.push(line[sb..eb].to_owned());
+                    line.replace_range(sb..eb, "");
+                } else {
+                    let first = &self.lines[sr];
+                    let first_sb = Self::byte_index(first, sc.min(first.chars().count()));
+                    let prefix = first[..first_sb].to_owned();
+                    yanked.push(first[first_sb..].to_owned());
+
+                    for r in (sr + 1)..er {
+                        yanked.push(self.lines[r].clone());
+                    }
+
+                    let last = &self.lines[er];
+                    let last_eb =
+                        Self::byte_index(last, ec.saturating_add(1).min(last.chars().count()));
+                    yanked.push(last[..last_eb].to_owned());
+                    let suffix = last[last_eb..].to_owned();
+
+                    self.lines[sr] = format!("{prefix}{suffix}");
+                    self.lines.drain((sr + 1)..=er);
+                }
+                self.yank_register = Some((EditorVisualKind::Char, yanked));
+                self.row = sr.min(self.lines.len().saturating_sub(1));
+                self.col = sc;
+                self.clamp_col();
+            }
+            EditorVisualKind::Block => {
+                let r_min = vis.anchor_row.min(self.row);
+                let r_max = vis.anchor_row.max(self.row).min(self.lines.len().saturating_sub(1));
+                let c_min = vis.anchor_col.min(self.col);
+                let c_max = vis.anchor_col.max(self.col).saturating_add(1);
+                let mut yanked = Vec::new();
+                for r in r_min..=r_max {
+                    let line = &mut self.lines[r];
+                    let len = line.chars().count();
+                    let sb = Self::byte_index(line, c_min.min(len));
+                    let eb = Self::byte_index(line, c_max.min(len));
+                    yanked.push(line[sb..eb].to_owned());
+                    line.replace_range(sb..eb, "");
+                }
+                self.yank_register = Some((EditorVisualKind::Block, yanked));
+                self.row = r_min;
+                self.col = c_min;
+                self.clamp_col();
+            }
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// Pastes `yank_register` after (or before if `before` is true) the cursor.
+    pub fn paste_register(&mut self, before: bool) -> bool {
+        let Some((kind, chunks)) = self.yank_register.clone() else {
+            return false;
+        };
+        if chunks.is_empty() {
+            return false;
+        }
+        match kind {
+            EditorVisualKind::Char => {
+                let insert_col = if before {
+                    self.col
+                } else {
+                    (self.col + 1).min(self.current_line_len())
+                };
+                if chunks.len() == 1 {
+                    let line = &mut self.lines[self.row];
+                    let idx = Self::byte_index(line, insert_col);
+                    line.insert_str(idx, &chunks[0]);
+                    self.col = insert_col + chunks[0].chars().count().saturating_sub(1);
+                } else {
+                    let line = &mut self.lines[self.row];
+                    let idx = Self::byte_index(line, insert_col);
+                    let tail = line.split_off(idx);
+                    line.push_str(&chunks[0]);
+                    let mut insert_at = self.row + 1;
+                    for mid in &chunks[1..chunks.len() - 1] {
+                        self.lines.insert(insert_at, mid.clone());
+                        insert_at += 1;
+                    }
+                    let last = format!("{}{}", chunks[chunks.len() - 1], tail);
+                    self.lines.insert(insert_at, last);
+                    self.row = insert_at;
+                    self.col = chunks[chunks.len() - 1].chars().count().saturating_sub(1);
+                }
+            }
+            EditorVisualKind::Block => {
+                let insert_col = if before {
+                    self.col
+                } else {
+                    (self.col + 1).min(self.current_line_len())
+                };
+                for (offset, piece) in chunks.iter().enumerate() {
+                    let r = self.row + offset;
+                    if r >= self.lines.len() {
+                        self.lines.push(String::new());
+                    }
+                    let line = &mut self.lines[r];
+                    let cur_len = line.chars().count();
+                    if cur_len < insert_col {
+                        line.push_str(&" ".repeat(insert_col - cur_len));
+                    }
+                    let idx = Self::byte_index(line, insert_col);
+                    line.insert_str(idx, piece);
+                }
+                self.col = insert_col;
+            }
+        }
+        self.clamp_col();
+        self.dirty = true;
+        true
     }
 
     pub fn jump_top(&mut self) {

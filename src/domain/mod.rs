@@ -4,7 +4,10 @@ pub mod dom;
 pub mod project;
 
 pub use annotation::{AnnotationsFile, NormalizedRect, Underline};
-pub use chapter::{Chapter, UnderlineLink, extract_underline_links, format_underline_quote};
+pub use chapter::{
+    Chapter, UnderlineLink, extract_underline_links, format_underline_quote,
+    parse_chapter_frontmatter_page, resolve_chapter_page,
+};
 pub use dom::Dom;
 pub use project::Project;
 

@@ -6,7 +6,7 @@ use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use ratatui_image::Image;
 use ratatui_image::picker::ProtocolType;
 
-use crate::app::{App, Focus, PdfDisplayMode, PdfViewMode, RenderedPageImage};
+use crate::app::{App, Focus, PdfDisplayMode, RenderedPageImage};
 use crate::pdf::sixel::FastSixelWidget;
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -73,15 +73,12 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                     format!("Text [{proto_label}] | j/k:scroll [/]:page t:image /edit:ul")
                 }
             } else {
-                let view_label = match viewer.view_mode {
-                    PdfViewMode::FitWidth => format!("Fit-Width {}%", viewer.zoom_pct),
-                    PdfViewMode::FitPage => "Fit-Page".to_owned(),
-                };
+                let view_label = format!("Fit-Width {}%", viewer.zoom_pct);
                 if is_halfblocks {
                     "Halfblocks (low-res) | t: text | COPINOTE_IMAGE_PROTOCOL=sixel".to_owned()
                 } else {
                     format!(
-                        "Proto: {proto_label} {font_w}x{font_h} {tmux_mode} | {view_label} | w:fit z:full +/-:zoom t:text"
+                        "Proto: {proto_label} {font_w}x{font_h} {tmux_mode} | {view_label} | Up/Dn:pg z:full +/-"
                     )
                 }
             };

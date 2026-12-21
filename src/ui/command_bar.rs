@@ -6,9 +6,13 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 
 use crate::app::{App, Focus, Mode, RightPanelView, StatusLevel};
 use crate::command::{autocomplete_candidate, command_takes_args, suggest_commands};
-use crate::editor::RightEditor;
+use crate::editor::{EditorVisualKind, RightEditor};
 
 pub fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
+    let chapter_visual = match &app.active_editor {
+        Some(RightEditor::Chapter(ch)) => ch.visual.as_ref().map(|v| v.kind),
+        _ => None,
+    };
     let is_chapter_insert = matches!(
         app.active_editor,
         Some(RightEditor::Chapter(ref ch)) if ch.insert_mode
@@ -19,15 +23,29 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
     let is_annotating = app.focus == Focus::RightPanel
         && matches!(app.right_panel, RightPanelView::OpenDom { .. })
         && app.pdf_viewer.as_ref().is_some_and(|v| v.annotate.active);
+    let is_annotate_visual = is_annotating
+        && app
+            .pdf_viewer
+            .as_ref()
+            .is_some_and(|v| v.annotate.visual_anchor.is_some());
 
     let (mode_label, mode_color) = match app.mode {
         Mode::Command => (" COMMAND ", Color::Yellow),
         Mode::FuzzySearch => (" FUZZY ", Color::Cyan),
+        Mode::Visual => (" VIM VISUAL ", Color::LightMagenta),
+        Mode::VisualBlock => (" VIM V-BLOCK ", Color::LightMagenta),
         Mode::ConfirmDelete => (" DELETE ", Color::Red),
         Mode::ConfirmQuit => (" CONFIRM ", Color::Yellow),
         Mode::Help => (" HELP ", Color::Yellow),
         Mode::Normal if is_editing && is_chapter_insert => (" VIM INSERT ", Color::Green),
+        Mode::Normal if is_editing && chapter_visual == Some(EditorVisualKind::Block) => {
+            (" VIM V-BLOCK ", Color::LightMagenta)
+        }
+        Mode::Normal if is_editing && chapter_visual == Some(EditorVisualKind::Char) => {
+            (" VIM VISUAL ", Color::LightMagenta)
+        }
         Mode::Normal if is_editing => (" VIM NORMAL ", Color::Magenta),
+        Mode::Normal if is_annotate_visual => (" VIM VISUAL ", Color::LightMagenta),
         Mode::Normal if is_annotating => (" ANNOTATE ", Color::Magenta),
         Mode::Normal if app.focus == Focus::RightPanel => (" PANEL ", Color::Cyan),
         Mode::Normal if app.focus == Focus::Preview => (" PREVIEW ", Color::Cyan),
@@ -80,18 +98,26 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
         let hints = match app.mode {
             Mode::Command => "  |  Enter: complete/run  Tab: complete  Esc: cancel",
             Mode::FuzzySearch => "  |  type to filter  Tab/S-Tab: move  Enter: jump  Esc: cancel",
+            Mode::Visual | Mode::VisualBlock => {
+                "  |  j/k gg/G: select  o: swap  d/x: del  Esc: cancel"
+            }
             Mode::ConfirmDelete => "  |  y: confirm  n/Esc: cancel",
             Mode::ConfirmQuit => "  |  s: save & quit  y: discard  n/Esc: cancel",
             Mode::Help => "  |  Esc/q/Enter: close",
-            Mode::Normal if is_editing && is_chapter_insert => "  |  Esc: Vim normal  Ctrl+S: save",
-            Mode::Normal if is_editing => "  |  i/a/o: insert  Ctrl+S or /w: save  Esc: browser",
+            Mode::Normal if is_editing && is_chapter_insert => "  |  Esc: Vim normal",
+            Mode::Normal if is_editing && chapter_visual.is_some() => {
+                "  |  h/j/k/l 0/$ gg/G  y: yank  d/x: del  o: swap  Esc: normal"
+            }
+            Mode::Normal if is_editing => {
+                "  |  i/a/o: insert  v/Ctrl+Q: visual  :w/:q/:wq  Esc: browser"
+            }
             Mode::Normal if is_annotating => {
                 "  |  h/j/k/l: span  v: visual  u: underline  c: cite  Esc: read-only"
             }
             Mode::Normal if app.has_right_panel() => {
-                "  |  j/k: move  h/l: fold  Tab: panel  Esc: close  ff: fuzzy  /: cmd"
+                "  |  j/k: move  h/l: fold  v/Ctrl+Q: visual  Tab: panel  Esc: close  /: cmd"
             }
-            Mode::Normal => "  |  j/k: move  h/l: fold  ff: fuzzy  /: cmd  /help",
+            Mode::Normal => "  |  j/k: move  h/l: fold  v/Ctrl+Q: visual  ff: fuzzy  /: cmd  /help",
         };
         spans.push(Span::styled(hints, Style::default().fg(Color::DarkGray)));
     }
@@ -125,11 +151,12 @@ pub fn render_command_box(frame: &mut Frame, area: Rect, app: &App) {
                     spans.push(Span::styled(tail, Style::default().fg(Color::DarkGray)));
                 }
             }
-            (
-                Style::default().fg(Color::Yellow),
-                " Command (Enter: complete/run | Tab: complete | Esc: cancel) ",
-                Line::from(spans),
-            )
+            let title = if app.command_input.trim_start().starts_with(':') {
+                " Ex Command (:w, :q, :q!, :wq | Esc: cancel) "
+            } else {
+                " Command (Enter: complete/run | Tab: complete | Esc: cancel) "
+            };
+            (Style::default().fg(Color::Yellow), title, Line::from(spans))
         }
         Mode::FuzzySearch => (
             Style::default().fg(Color::Cyan),
@@ -163,7 +190,7 @@ pub fn render_command_box(frame: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(Color::DarkGray),
             " Command ",
             Line::from(Span::styled(
-                "Press / to enter Command mode (/project, /pdf, /open, /edit, /chapter, /del, /w, /help, /q)",
+                "Press / for commands (/project, /pdf, /open, /edit, /chapter, /del, /help, /q) or :w/:q/:wq",
                 Style::default().fg(Color::DarkGray),
             )),
         ),
@@ -209,7 +236,7 @@ pub fn dim_background(frame: &mut Frame, area: Rect) {
 
 /// Renders the autocomplete popup directly above the bottom Command box when typing `/...`.
 pub fn render_suggestions_popup(frame: &mut Frame, command_area: Rect, app: &App) {
-    if !matches!(app.mode, Mode::Command) {
+    if !matches!(app.mode, Mode::Command) || app.command_input.trim_start().starts_with(':') {
         return;
     }
 

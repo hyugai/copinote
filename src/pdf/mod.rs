@@ -48,6 +48,13 @@ impl PageBBoxes {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutlineEntry {
+    pub title: String,
+    pub page: usize,
+    pub children: Vec<OutlineEntry>,
+}
+
 /// Pluggable PDF rendering & text-layout backend.
 /// Currently implemented via Poppler CLI tools; can be swapped for `pdfium-render` later.
 pub trait PdfBackend: Send + Sync {
@@ -55,4 +62,7 @@ pub trait PdfBackend: Send + Sync {
     fn render_page(&self, pdf_path: &Path, page: usize, dpi: u16, out_png: &Path)
         -> PdfResult<PathBuf>;
     fn extract_bboxes(&self, pdf_path: &Path) -> PdfResult<Vec<PageBBoxes>>;
+    fn extract_outline(&self, _pdf_path: &Path) -> PdfResult<Vec<OutlineEntry>> {
+        Ok(Vec::new())
+    }
 }

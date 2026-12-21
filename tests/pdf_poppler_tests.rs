@@ -212,7 +212,7 @@ fn poppler_smoke_test_and_app_open_flow() {
 #[test]
 fn protocol_override_crop_math_and_text_fallback_guard() {
     use copinote::app::{
-        PdfDisplayMode, PdfViewMode, crop_fit_width_slice, parse_font_size, parse_image_protocol,
+        PdfDisplayMode, crop_fit_width_slice, parse_font_size, parse_image_protocol,
     };
     use copinote::pdf::cache::DEFAULT_RENDER_DPI;
     use copinote::ui;
@@ -259,7 +259,6 @@ fn protocol_override_crop_math_and_text_fallback_guard() {
     execute_raw(&mut app_hb, &format!("/open {}", pdf_path.display()));
     {
         let viewer = app_hb.pdf_viewer.as_ref().unwrap();
-        assert_eq!(viewer.view_mode, PdfViewMode::FitWidth);
         assert_eq!(viewer.display_mode, PdfDisplayMode::Text);
     }
 
@@ -277,25 +276,26 @@ fn protocol_override_crop_math_and_text_fallback_guard() {
     assert!(screen.contains("Copinote"));
     assert!(screen.contains("COPINOTE_IMAGE_PROTOCOL=sixel"));
 
-    // t toggles between Text and Image; w toggles Fit-Width / Fit-Page; + adjusts zoom.
+    // t toggles between Text and Image; + adjusts zoom; Up/Down switches pages.
     app_hb.handle_key_event(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
     assert_eq!(
         app_hb.pdf_viewer.as_ref().unwrap().display_mode,
         PdfDisplayMode::Image
     );
-    app_hb.handle_key_event(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
-    assert_eq!(
-        app_hb.pdf_viewer.as_ref().unwrap().view_mode,
-        PdfViewMode::FitPage
-    );
     app_hb.handle_key_event(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE));
     assert_eq!(app_hb.pdf_viewer.as_ref().unwrap().zoom_pct, 125);
-    assert_eq!(
-        app_hb.pdf_viewer.as_ref().unwrap().view_mode,
-        PdfViewMode::FitWidth
-    );
+    app_hb.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(app_hb.pdf_viewer.as_ref().unwrap().current_page, 2);
+    app_hb.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(app_hb.pdf_viewer.as_ref().unwrap().current_page, 1);
 
-    // Sixel protocol opens in Image Fit-Width mode using our fast zero-dep RLE Sixel encoder.
+    // w/b is a no-op in read-only PDF viewer mode and does not lazily load bboxes.
+    app_hb.handle_key_event(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+    assert_eq!(app_hb.pdf_viewer.as_ref().unwrap().annotate.word_idx, 0);
+    app_hb.handle_key_event(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+    assert_eq!(app_hb.pdf_viewer.as_ref().unwrap().annotate.word_idx, 0);
+
+    // Sixel protocol opens in Image Fit-Width mode using icy_sixel.
     let repo_sx = Repository::init(Config::for_repo_root(dir.path().join("sx"))).unwrap();
     repo_sx.create_project("Notes", "").unwrap();
     let mut app_sx = App::new(repo_sx).unwrap();
@@ -306,10 +306,6 @@ fn protocol_override_crop_math_and_text_fallback_guard() {
     assert_eq!(
         app_sx.pdf_viewer.as_ref().unwrap().display_mode,
         PdfDisplayMode::Image
-    );
-    assert_eq!(
-        app_sx.pdf_viewer.as_ref().unwrap().view_mode,
-        PdfViewMode::FitWidth
     );
     assert_eq!(app_sx.cached_breadcrumb, app_sx.target_breadcrumb());
     terminal.draw(|frame| ui::render(frame, &mut app_sx)).unwrap();
@@ -330,6 +326,12 @@ fn protocol_override_crop_math_and_text_fallback_guard() {
     }
     assert!(screen_sx.contains("Proto: Sixel 8x16 raw"));
     assert!(screen_sx.contains("Fit-Width 100%"));
+    assert!(screen_sx.contains("Up/Dn:pg z:full +/-"));
+
+    // w/b in read-only Sixel mode leaves current_bboxes unloaded and word_idx unchanged.
+    app_sx.handle_key_event(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+    assert!(app_sx.pdf_viewer.as_ref().unwrap().current_bboxes.is_none());
+    assert_eq!(app_sx.pdf_viewer.as_ref().unwrap().annotate.word_idx, 0);
 
     // z toggles fullscreen PDF mode (expands across full terminal width).
     app_sx.handle_key_event(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
@@ -344,14 +346,6 @@ fn protocol_override_crop_math_and_text_fallback_guard() {
     app_sx.handle_key_event(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
     assert!(!app_sx.pdf_fullscreen);
 
-    // Switching to Fit-Page drops idle decoded bitmap and caches encoded FastSixel across flips.
-    app_sx.handle_key_event(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
-    assert_eq!(
-        app_sx.pdf_viewer.as_ref().unwrap().view_mode,
-        PdfViewMode::FitPage
-    );
-    terminal.draw(|frame| ui::render(frame, &mut app_sx)).unwrap();
-    assert!(app_sx.pdf_viewer.as_ref().unwrap().composited_image.is_none());
     app_sx.pdf_viewer.as_mut().unwrap().invalidate_protocol_cache();
     assert!(app_sx.pdf_viewer.as_ref().unwrap().protocol_cache.is_empty());
 }
@@ -464,4 +458,78 @@ fn lazy_per_page_bboxes_cache_and_legacy_migration() {
 
     app.handle_key_event(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
     assert!(app.pdf_viewer.as_ref().unwrap().current_bboxes.is_none());
+}
+
+#[test]
+fn outline_extraction_and_enter_on_chapter_jumps_to_pdf_page() {
+    use copinote::domain::{parse_chapter_frontmatter_page, resolve_chapter_page};
+    use copinote::pdf::poppler::parse_pdftohtml_outline_xml;
+
+    let xml = r#"<pdf2xml>
+<outline>
+<item page="4">Table of Contents</item>
+<item page="13">Part 1: Foundations</item>
+<outline>
+<item page="14">1: Intro</item>
+<item page="20">2: Architecture</item>
+</outline>
+</outline>
+</pdf2xml>"#;
+
+    let entries = parse_pdftohtml_outline_xml(xml);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].title, "Table of Contents");
+    assert_eq!(entries[0].page, 4);
+    assert_eq!(entries[1].title, "Part 1: Foundations");
+    assert_eq!(entries[1].page, 13);
+    assert_eq!(entries[1].children.len(), 2);
+    assert_eq!(entries[1].children[1].title, "2: Architecture");
+    assert_eq!(entries[1].children[1].page, 20);
+
+    // Chapter page resolution prefers YAML frontmatter, then underline citation link.
+    let with_fm = "---\npage: 14\n---\n\n# 1: Intro\n";
+    assert_eq!(parse_chapter_frontmatter_page(with_fm), Some(14));
+    assert_eq!(resolve_chapter_page(with_fm, None), Some(14));
+    let with_link = "# Notes\n> quote\n> — [p.2](copinote://ul/ul_abc)\n";
+    assert_eq!(parse_chapter_frontmatter_page(with_link), None);
+    assert_eq!(resolve_chapter_page(with_link, None), Some(2));
+
+    let poppler = PopplerBackend::probe_tools();
+    if !poppler.all_present() {
+        return;
+    }
+
+    let dir = TempDir::new().unwrap();
+    let pdf_path = dir.path().join("book.pdf");
+    fs::write(&pdf_path, build_minimal_two_page_pdf()).unwrap();
+
+    let repo = Repository::init(Config::for_repo_root(dir.path().join("repo"))).unwrap();
+    repo.create_project("Study", "").unwrap();
+    let dom = repo
+        .create_dom_from_pdf("study", "Book", &pdf_path, 2)
+        .unwrap();
+    let ch = repo
+        .create_chapter_with_outline(
+            "study",
+            &dom.slug,
+            "Chapter Two",
+            Some(2),
+            &["Sub A".to_owned()],
+        )
+        .unwrap();
+    let saved_md = repo.load_chapter("study", &dom.slug, &ch.rel_path).unwrap();
+    assert!(saved_md.contains("page: 2"));
+    assert!(saved_md.contains("## Sub A"));
+
+    let mut app = App::new(repo).unwrap();
+    app.expand_dom("study", &dom.slug);
+    app.reload_tree().unwrap();
+    app.select_chapter("study", &dom.slug, &ch.rel_path);
+    assert_eq!(app.right_panel, RightPanelView::Hidden);
+
+    // Enter on chapter opens the PDF and jumps straight to page 2.
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(app.right_panel, RightPanelView::OpenDom { .. }));
+    assert_eq!(app.focus, Focus::RightPanel);
+    assert_eq!(app.pdf_viewer.as_ref().unwrap().current_page, 2);
 }

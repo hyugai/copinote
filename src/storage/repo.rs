@@ -298,6 +298,25 @@ impl Repository {
         Ok(chapter)
     }
 
+    pub fn create_chapter_with_outline(
+        &self,
+        project_slug: &str,
+        dom_slug: &str,
+        title: &str,
+        page: Option<usize>,
+        subsections: &[String],
+    ) -> Result<Chapter> {
+        let mut dom = self.load_dom(project_slug, dom_slug)?;
+        let next_index = self.next_chapter_index(&dom);
+        let chapter = Chapter::new_with_outline(next_index, title, page, subsections)?;
+        let path = self.chapter_path(project_slug, dom_slug, &chapter.rel_path);
+
+        fs::atomic_write_string(&path, &chapter.content)?;
+        dom.add_chapter_ref(&chapter.rel_path);
+        fs::write_toml(&self.dom_manifest_path(project_slug, dom_slug), &dom)?;
+        Ok(chapter)
+    }
+
     fn next_chapter_index(&self, dom: &Dom) -> usize {
         let max_existing = dom
             .chapters

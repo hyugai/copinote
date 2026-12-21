@@ -249,3 +249,80 @@ fn renders_styled_markdown_in_live_preview() {
             .contains(Modifier::BOLD)
     );
 }
+
+#[test]
+fn browser_visual_and_ctrl_q_block_select_and_delete() {
+    let dir = TempDir::new().unwrap();
+    let repo = Repository::init(Config::for_repo_root(dir.path())).unwrap();
+    repo.create_project("One", "").unwrap();
+    repo.create_project("Two", "").unwrap();
+    repo.create_project("Three", "").unwrap();
+    let mut app = App::new(repo).unwrap();
+
+    // v enters Visual mode, selects rows 0..=1, renders VIM VISUAL + Blue background.
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+    assert_eq!(app.mode, Mode::Visual);
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+    assert_eq!(app.browser_visual_range(), Some((0, 1)));
+
+    let mut terminal = Terminal::new(TestBackend::new(90, 20)).unwrap();
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    let screen = buffer_text(&terminal);
+    assert!(screen.contains("VIM VISUAL"));
+    assert!(screen.contains("Browser (Visual)"));
+    assert_eq!(terminal.backend().buffer()[(5, 1)].bg, Color::Blue);
+    assert_eq!(terminal.backend().buffer()[(5, 2)].bg, Color::Blue);
+    assert_ne!(terminal.backend().buffer()[(5, 3)].bg, Color::Blue);
+
+    // Ctrl+q toggles to Visual Block mode, d deletes both selected projects after confirm.
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
+    assert_eq!(app.mode, Mode::VisualBlock);
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    assert!(buffer_text(&terminal).contains("VIM V-BLOCK"));
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert_eq!(app.mode, Mode::ConfirmDelete);
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+    assert_eq!(app.mode, Mode::Normal);
+    assert_eq!(app.repo().list_projects().unwrap().len(), 1);
+    assert_eq!(app.repo().list_projects().unwrap()[0].name, "Two");
+}
+
+#[test]
+fn chapter_editor_visual_and_ctrl_q_block_yank_delete_paste() {
+    use copinote::editor::{ChapterEditor, EditorVisualKind};
+
+    let mut ed = ChapterEditor::new(
+        "p".to_owned(),
+        "d".to_owned(),
+        "chapters/01.md".to_owned(),
+        "abcdef\nghijkl\nmnopqr\n",
+    );
+
+    // Ctrl+q visual block deletes columns 1..=2 across lines 0..=2.
+    ed.row = 0;
+    ed.col = 1;
+    ed.enter_visual(EditorVisualKind::Block);
+    ed.move_down(2);
+    ed.move_right();
+    assert_eq!(ed.visual_span_for_row(0), Some((1, 3)));
+    assert_eq!(ed.visual_span_for_row(2), Some((1, 3)));
+    assert!(ed.delete_visual());
+    assert_eq!(ed.lines, vec!["adef", "gjkl", "mpqr"]);
+    assert!(ed.dirty);
+
+    // Paste block back at column 1.
+    ed.row = 0;
+    ed.col = 1;
+    assert!(ed.paste_register(true));
+    assert_eq!(ed.lines, vec!["abcdef", "ghijkl", "mnopqr"]);
+
+    // Character-wise Visual delete across line boundary.
+    ed.row = 0;
+    ed.col = 4;
+    ed.enter_visual(EditorVisualKind::Char);
+    ed.move_down(1);
+    ed.col = 1;
+    assert!(ed.delete_visual());
+    assert_eq!(ed.lines, vec!["abcdijkl", "mnopqr"]);
+}

@@ -28,6 +28,86 @@ impl Chapter {
             content,
         })
     }
+
+    /// Creates a chapter Markdown file with optional YAML `page:` frontmatter
+    /// and subsection `##` headings extracted from a PDF outline.
+    pub fn new_with_outline(
+        index: usize,
+        title: impl Into<String>,
+        page: Option<usize>,
+        subsections: &[String],
+    ) -> Result<Self, DomainError> {
+        let title = title.into();
+        let trimmed = title.trim().to_owned();
+        let slug = slugify(&trimmed)?;
+        let rel_path = format!("{CHAPTERS_DIR_NAME}/{index:02}-{slug}.md");
+
+        let mut content = String::new();
+        if let Some(p) = page.filter(|&p| p > 0) {
+            content.push_str(&format!("---\npage: {p}\n---\n\n"));
+        }
+        content.push_str(&format!("# {trimmed}\n"));
+        if subsections.is_empty() {
+            content.push_str("\n## Section\n\n### Subsection\n\nParagraph annotation.\n");
+        } else {
+            for sub in subsections {
+                let s = sub.trim();
+                if !s.is_empty() {
+                    content.push_str(&format!("\n## {s}\n"));
+                }
+            }
+        }
+
+        Ok(Self {
+            rel_path,
+            title: trimmed,
+            content,
+        })
+    }
+}
+
+/// Parses an explicit `page: <N>` value from YAML frontmatter at the top of a chapter file.
+pub fn parse_chapter_frontmatter_page(markdown: &str) -> Option<usize> {
+    let rest = markdown.strip_prefix("---\n")?;
+    let end = rest.find("\n---")?;
+    for line in rest[..end].lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("page:") {
+            let page = val.trim().parse::<usize>().ok()?;
+            if page > 0 {
+                return Some(page);
+            }
+        }
+    }
+    None
+}
+
+/// Resolves a chapter's starting PDF page using:
+/// 1. YAML frontmatter `page: <N>`
+/// 2. First underline citation link (`copinote://ul/<id>` matched in `annotations` or `[p.<N>]`)
+/// 3. Fallback `None` (caller defaults to page `1`).
+pub fn resolve_chapter_page(
+    markdown: &str,
+    annotations: Option<&crate::domain::AnnotationsFile>,
+) -> Option<usize> {
+    if let Some(page) = parse_chapter_frontmatter_page(markdown) {
+        return Some(page);
+    }
+    for link in extract_underline_links(markdown) {
+        if let Some(ann) = annotations
+            && let Some(ul) = ann.find(&link.underline_id)
+            && ul.page > 0
+        {
+            return Some(ul.page);
+        }
+        if let Some(num) = link.label.trim().strip_prefix("p.")
+            && let Ok(page) = num.trim().parse::<usize>()
+            && page > 0
+        {
+            return Some(page);
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

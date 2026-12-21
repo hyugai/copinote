@@ -10,6 +10,7 @@
         - metadata as a directory:
             - pdf file itself
             - chapters as separate markdown files
+                - press <Enter> on chapter md file help go to that chapter in pdf file
                 - annotation 
                     - clear separation (sections, subsections, paragraph)
 
@@ -17,11 +18,11 @@
     - create
         - /project
         - /pdf 
-            - open a external file explorer (like dolphin, or default of system)
+            - open a external file explorer (like dolphin, or default one of system)
+            - extract pdf file to DOM
     - read
         - /open
-            - turn a pdf file to DOM object (use new if it's not existing) 
-            - effective for pdf files
+            - effective for pdf files only
             - read-only mode
             - split into 2 panels
                 - left: 
@@ -45,12 +46,25 @@
 
 # expected UI/UX
 - Vim style
-    - Normal mode
-        - browsing with j/k movement
-        - relative line number with <number>j/k movement
-            - the current line number should be highlighted, left-indented (not in the same line number column of the other lines)
-    - Command mode
-        - bottom input box
+    - apply both app, left and right panel
+    - mode
+        - Normal
+            - browsing with j/k movement
+            - relative line number with <number>j/k movement
+                - the current line number should be highlighted, left-indented (not in the same line number column of the other lines)
+
+            - use :w to save
+
+            - w/b movement
+                - only for pdf viewer
+
+        - Command
+            - bottom input box
+
+        - Visual
+            - select
+            - block
+            - delete
 
 # expected techstack
 - TUI

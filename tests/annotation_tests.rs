@@ -125,7 +125,7 @@ fn universal_edit_project_dom_and_chapter_editors() {
     let (dir, mut app) = setup_mock_app();
     execute_raw(&mut app, "/project Systems");
 
-    // 1) Edit Project: change description and tags, save with Ctrl-s.
+    // 1) Edit Project: change description and tags, Esc to Browser, save with :w.
     execute_raw(&mut app, "/edit");
     assert!(matches!(app.active_editor, Some(RightEditor::Project(_))));
     app.handle_key_event(key(KeyCode::Down)); // Description field.
@@ -137,7 +137,10 @@ fn universal_edit_project_dom_and_chapter_editors() {
         app.handle_key_event(key(KeyCode::Char(ch)));
     }
     assert!(app.is_dirty());
-    app.handle_key_event(ctrl('s'));
+    app.handle_key_event(key(KeyCode::Esc));
+    app.handle_key_event(key(KeyCode::Char(':')));
+    app.handle_key_event(key(KeyCode::Char('w')));
+    app.handle_key_event(key(KeyCode::Enter));
     assert!(!app.is_dirty());
 
     let proj = app.repo().load_project("systems").unwrap();
@@ -158,7 +161,9 @@ fn universal_edit_project_dom_and_chapter_editors() {
     assert!(matches!(app.active_editor, Some(RightEditor::Dom(_))));
     app.handle_key_event(key(KeyCode::Tab)); // Switch to chapter list.
     app.handle_key_event(key(KeyCode::Char('J'))); // Swap Intro & Methods.
-    app.handle_key_event(ctrl('s'));
+    app.handle_key_event(key(KeyCode::Char(':')));
+    app.handle_key_event(key(KeyCode::Char('w')));
+    app.handle_key_event(key(KeyCode::Enter));
 
     let dom = app.repo().load_dom("systems", "raft").unwrap();
     assert_eq!(
@@ -166,7 +171,7 @@ fn universal_edit_project_dom_and_chapter_editors() {
         vec!["chapters/02-methods.md", "chapters/01-intro.md"]
     );
 
-    // 3) Edit Chapter: inline Vim editor (o + insert + Esc + Ctrl-s).
+    // 3) Edit Chapter: inline Vim editor (o + insert + Esc + :w; ':' in insert writes literal ':').
     app.focus = Focus::Browser;
     app.select_chapter("systems", "raft", "chapters/01-intro.md");
     execute_raw(&mut app, "/edit");
@@ -177,7 +182,13 @@ fn universal_edit_project_dom_and_chapter_editors() {
     }
     app.handle_key_event(key(KeyCode::Esc));
     assert!(app.is_dirty());
+    // Ctrl-s no longer saves.
     app.handle_key_event(ctrl('s'));
+    assert!(app.is_dirty());
+    // :w saves.
+    app.handle_key_event(key(KeyCode::Char(':')));
+    app.handle_key_event(key(KeyCode::Char('w')));
+    app.handle_key_event(key(KeyCode::Enter));
     assert!(!app.is_dirty());
 
     let saved_md = app

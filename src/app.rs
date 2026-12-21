@@ -1,6 +1,5 @@
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -11,9 +10,11 @@ use ratatui_image::protocol::Protocol;
 use ratatui_image::{FilterType, Resize};
 
 use crate::command::{autocomplete_candidate, command_takes_args, handlers, suggest_commands};
-use crate::domain::{Underline, format_underline_quote};
+use crate::domain::{
+    Underline, format_underline_quote, resolve_chapter_page,
+};
 use crate::editor::{
-    ChapterEditor, DomEditor, PdfAnnotateState, ProjectEditor, RightEditor,
+    ChapterEditor, DomEditor, EditorVisualKind, PdfAnnotateState, ProjectEditor, RightEditor,
 };
 use crate::error::Result;
 use crate::pdf::cache::{
@@ -32,6 +33,8 @@ pub enum Mode {
     Normal,
     Command,
     FuzzySearch,
+    Visual,
+    VisualBlock,
     ConfirmDelete,
     ConfirmQuit,
     Help,
@@ -43,6 +46,8 @@ impl Mode {
             Self::Normal => "NORMAL",
             Self::Command => "COMMAND",
             Self::FuzzySearch => "FUZZY",
+            Self::Visual => "VIM VISUAL",
+            Self::VisualBlock => "VIM V-BLOCK",
             Self::ConfirmDelete => "DELETE",
             Self::ConfirmQuit => "CONFIRM",
             Self::Help => "HELP",
@@ -258,7 +263,6 @@ struct PrefetchJob {
     picker: Picker,
     area: Rect,
     is_tmux: bool,
-    priority_gen: Option<u64>,
     backend: Arc<dyn PdfBackend>,
 }
 
@@ -277,7 +281,6 @@ struct WorkerQueue {
 struct PdfPrefetchWorker {
     queue: Arc<(Mutex<WorkerQueue>, Condvar)>,
     rx: mpsc::Receiver<PrefetchResult>,
-    desired_gen: Arc<AtomicU64>,
 }
 
 impl Drop for PdfPrefetchWorker {
@@ -301,10 +304,7 @@ impl PdfPrefetchWorker {
             Condvar::new(),
         ));
         let (res_tx, res_rx) = mpsc::channel::<PrefetchResult>();
-        let desired_gen = Arc::new(AtomicU64::new(0));
-
         let q_bg = Arc::clone(&queue);
-        let gen_bg = Arc::clone(&desired_gen);
 
         std::thread::spawn(move || loop {
             let job = {
@@ -328,16 +328,6 @@ impl PdfPrefetchWorker {
                 continue;
             };
 
-            // Skip superseded priority jobs immediately (latest-wins).
-            let current_gen = gen_bg.load(Ordering::Acquire);
-            let stale = job.priority_gen.is_some_and(|g| g < current_gen);
-            if stale {
-                if let Ok(mut q) = q_bg.0.lock() {
-                    q.in_flight.remove(&job.key);
-                }
-                continue;
-            }
-
             let outcome = (|| -> Option<RenderedPageImage> {
                 let png_path = get_or_render_page(
                     job.backend.as_ref(),
@@ -347,9 +337,6 @@ impl PdfPrefetchWorker {
                     job.key.dpi,
                 )
                 .ok()?;
-                if job.priority_gen.is_some_and(|g| g < gen_bg.load(Ordering::Acquire)) {
-                    return None;
-                }
                 let base = image::open(&png_path).ok()?;
                 let ul_refs: Vec<&Underline> = job.underlines.iter().collect();
                 let composited = apply_underlines_into(base, &ul_refs, None);
@@ -371,19 +358,6 @@ impl PdfPrefetchWorker {
         Self {
             queue,
             rx: res_rx,
-            desired_gen,
-        }
-    }
-
-    fn enqueue_priority(&self, mut job: PrefetchJob) {
-        let generation = self.desired_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        job.priority_gen = Some(generation);
-        let (lock, cvar) = &*self.queue;
-        if let Ok(mut q) = lock.lock() {
-            q.jobs.retain(|j| j.key != job.key);
-            q.in_flight.insert(job.key.clone());
-            q.jobs.push_front(job);
-            cvar.notify_one();
         }
     }
 
@@ -396,12 +370,6 @@ impl PdfPrefetchWorker {
             cvar.notify_one();
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PdfViewMode {
-    FitWidth,
-    FitPage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -461,7 +429,6 @@ pub struct PdfViewerState {
     pub page_count: usize,
     pub current_page: usize,
     pub dpi: u16,
-    pub view_mode: PdfViewMode,
     pub display_mode: PdfDisplayMode,
     pub zoom_pct: u16,
     pub scroll_px: u32,
@@ -562,6 +529,7 @@ impl PdfViewerState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeleteTarget {
     Entity(EntityRef),
+    Batch(Vec<EntityRef>),
     Underline {
         project_slug: String,
         dom_slug: String,
@@ -669,6 +637,7 @@ pub struct App {
     pub count_buffer: String,
     pub pending_g: bool,
     pub pending_f: bool,
+    pub visual_anchor: Option<usize>,
     pub command_input: String,
     pub command_cursor: usize,
     pub fuzzy_input: String,
@@ -721,6 +690,7 @@ impl App {
             count_buffer: String::new(),
             pending_g: false,
             pending_f: false,
+            visual_anchor: None,
             command_input: String::new(),
             command_cursor: 0,
             fuzzy_input: String::new(),
@@ -787,7 +757,7 @@ impl App {
     }
 
     /// Rebuilds the viewport image (`FastSixel` for Sixel, `Protocol` otherwise)
-    /// for `Fit-Width` (scrollable full-width slice) or `Fit-Page` (RAM-efficient LRU cache).
+    /// for `Fit-Width` (scrollable full-width slice).
     pub fn update_pdf_viewport_protocol(&mut self, area_cols: u16, area_rows: u16) {
         if area_cols == 0 || area_rows == 0 {
             return;
@@ -797,79 +767,17 @@ impl App {
         let vp_w = (area_cols as u32).saturating_mul(font_w.max(1) as u32);
         let vp_h = (area_rows as u32).saturating_mul(font_h.max(1) as u32);
 
-        let needs_encode = {
+        {
             let Some(viewer) = self.pdf_viewer.as_mut() else {
                 return;
             };
             if viewer.display_mode != PdfDisplayMode::Image {
                 return;
             }
-            let viewport_changed = viewer.last_viewport != Some((area_cols, area_rows));
             viewer.last_viewport = Some((area_cols, area_rows));
-
-            if viewer.view_mode == PdfViewMode::FitPage && !viewer.annotate.active {
-                viewer.max_scroll_px = 0;
-                viewer.scroll_px = 0;
-                let key = viewer.current_cache_key(area_cols, area_rows);
-                if viewer.protocol_key.as_ref() == Some(&key) && viewer.protocol.is_some() {
-                    viewer.composited_image = None;
-                    viewer.loading_page = false;
-                    return;
-                }
-                if let Some((ul_count, img)) = viewer.cache_take(&key) {
-                    if let Some(prev_img) = viewer.protocol.take()
-                        && let Some(prev_key) = viewer.protocol_key.take()
-                    {
-                        viewer.cache_insert(prev_key, viewer.page_underline_count, prev_img);
-                    }
-                    viewer.page_underline_count = ul_count;
-                    viewer.protocol = Some(img);
-                    viewer.protocol_key = Some(key);
-                    viewer.composited_image = None;
-                    viewer.loading_page = false;
-                    if viewport_changed {
-                        self.prefetch_adjacent_pages();
-                    }
-                    return;
-                }
-                true
-            } else {
-                false
-            }
-        };
-
-        if needs_encode {
-            let has_composited = self
-                .pdf_viewer
-                .as_ref()
-                .is_some_and(|v| v.composited_image.is_some());
-            if !has_composited {
-                self.enqueue_current_page_priority(area_cols, area_rows);
-                return;
-            }
-            let Some(viewer) = self.pdf_viewer.as_mut() else {
-                return;
-            };
-            if let Some(composited) = viewer.composited_image.take() {
-                let key = viewer.current_cache_key(area_cols, area_rows);
-                if let Some(img) = encode_page_image(&self.picker, composited, area, self.is_tmux) {
-                    if let Some(prev_img) = viewer.protocol.take()
-                        && let Some(prev_key) = viewer.protocol_key.take()
-                    {
-                        viewer.cache_insert(prev_key, viewer.page_underline_count, prev_img);
-                    }
-                    viewer.protocol = Some(img);
-                    viewer.protocol_key = Some(key);
-                    viewer.last_slice_key = None;
-                    viewer.loading_page = false;
-                    viewer.last_error = None;
-                }
-            }
-            self.prefetch_adjacent_pages();
-            return;
         }
 
-        // Fit-Width or Annotate mode: keep one decoded composited image for fast slice encoding.
+        // Fit-Width: keep one decoded composited image for fast slice encoding.
         let has_composited = self
             .pdf_viewer
             .as_ref()
@@ -889,34 +797,21 @@ impl App {
             return;
         }
 
-        let (slice_key, cropped) = match viewer.view_mode {
-            PdfViewMode::FitPage => {
-                viewer.max_scroll_px = 0;
-                viewer.scroll_px = 0;
-                let key = (0, 0, img_w, img_h, viewer.current_page as u16, 0);
-                if viewer.last_slice_key == Some(key) && viewer.protocol.is_some() {
-                    return;
-                }
-                (key, composited.clone())
-            }
-            PdfViewMode::FitWidth => {
-                let (cx, cy, cw, ch, max_y) = crop_fit_width_slice(
-                    img_w,
-                    img_h,
-                    vp_w,
-                    vp_h,
-                    viewer.zoom_pct,
-                    viewer.scroll_px,
-                );
-                viewer.scroll_px = cy;
-                viewer.max_scroll_px = max_y;
-                let key = (cx, cy, cw, ch, viewer.current_page as u16, viewer.zoom_pct);
-                if viewer.last_slice_key == Some(key) && viewer.protocol.is_some() {
-                    return;
-                }
-                (key, composited.crop_imm(cx, cy, cw, ch))
-            }
-        };
+        let (cx, cy, cw, ch, max_y) = crop_fit_width_slice(
+            img_w,
+            img_h,
+            vp_w,
+            vp_h,
+            viewer.zoom_pct,
+            viewer.scroll_px,
+        );
+        viewer.scroll_px = cy;
+        viewer.max_scroll_px = max_y;
+        let slice_key = (cx, cy, cw, ch, viewer.current_page as u16, viewer.zoom_pct);
+        if viewer.last_slice_key == Some(slice_key) && viewer.protocol.is_some() {
+            return;
+        }
+        let cropped = composited.crop_imm(cx, cy, cw, ch);
 
         if let Some(img) = encode_page_image(&self.picker, cropped, area, self.is_tmux) {
             viewer.protocol = Some(img);
@@ -964,7 +859,7 @@ impl App {
         match self.file_picker.pick_pdf(&start_dir) {
             Ok(PickOutcome::Selected(path)) => {
                 let path_str = path.display().to_string();
-                self.open_pdf_path(&path_str);
+                self.import_pdf_to_dom(&path_str);
             }
             Ok(PickOutcome::Cancelled) => {
                 self.set_status(StatusLevel::Info, "PDF selection cancelled");
@@ -1009,7 +904,7 @@ impl App {
                     self.focus_right_panel();
                     self.set_status(
                         StatusLevel::Info,
-                        format!("EDIT [Project]: {} (Ctrl-s or /w to save)", project.name),
+                        format!("EDIT [Project]: {} (:w to save, :q to close)", project.name),
                     );
                 }
                 Err(err) => self.set_status(StatusLevel::Error, err.to_string()),
@@ -1028,7 +923,7 @@ impl App {
                     self.focus_right_panel();
                     self.set_status(
                         StatusLevel::Info,
-                        format!("EDIT [DOM]: {} (Tab: chapters, Ctrl-s or /w: save)", dom.title),
+                        format!("EDIT [DOM]: {} (Tab: chapters, :w to save, :q to close)", dom.title),
                     );
                 }
                 Err(err) => self.set_status(StatusLevel::Error, err.to_string()),
@@ -1050,7 +945,7 @@ impl App {
                     self.focus_right_panel();
                     self.set_status(
                         StatusLevel::Info,
-                        format!("EDIT [Chapter]: {rel_path} (i: insert, Ctrl-s or /w: save)"),
+                        format!("EDIT [Chapter]: {rel_path} (i: insert, :w to save, :wq to save & close)"),
                     );
                 }
                 Err(err) => self.set_status(StatusLevel::Error, err.to_string()),
@@ -1060,12 +955,17 @@ impl App {
                 dom_slug,
                 ..
             } => {
-                let already_open = self
-                    .pdf_viewer
-                    .as_ref()
-                    .is_some_and(|v| v.project_slug == project_slug && v.dom_slug == dom_slug);
+                let already_open = matches!(self.right_panel, RightPanelView::OpenDom { .. })
+                    && self
+                        .pdf_viewer
+                        .as_ref()
+                        .is_some_and(|v| v.project_slug == project_slug && v.dom_slug == dom_slug);
                 if !already_open {
-                    self.open_dom_pdf(&project_slug, &dom_slug);
+                    self.set_status(
+                        StatusLevel::Error,
+                        "Run /open on this PDF before annotating with /edit",
+                    );
+                    return;
                 }
                 self.ensure_current_page_bboxes();
                 if let Some(viewer) = self.pdf_viewer.as_mut() {
@@ -1396,13 +1296,15 @@ impl App {
 
     /// Opens a PDF file into a DOM (reusing an existing DOM with matching SHA-256)
     /// and displays page 1 in the right-panel read-only PDF viewer.
-    pub fn open_pdf_path(&mut self, raw_path: &str) {
+    /// Imports a PDF into a DOM (extracting outline chapters when present) without opening
+    /// the right-panel PDF viewer. Returns `(project_slug, dom_slug, created_chapter_count)`.
+    pub fn import_pdf_to_dom(&mut self, raw_path: &str) -> Option<(String, String, usize)> {
         let Some(project_slug) = self.active_project_slug() else {
             self.set_status(
                 StatusLevel::Error,
                 "Create or select a project first with /project <name>",
             );
-            return;
+            return None;
         };
 
         let source_path = PathBuf::from(raw_path);
@@ -1411,7 +1313,7 @@ impl App {
                 StatusLevel::Error,
                 format!("PDF file not found: {}", source_path.display()),
             );
-            return;
+            return None;
         }
         let is_pdf = source_path
             .extension()
@@ -1422,17 +1324,18 @@ impl App {
                 StatusLevel::Error,
                 format!("Expected a .pdf file: {}", source_path.display()),
             );
-            return;
+            return None;
         }
 
         let sha256 = match storage_fs::sha256_file(&source_path) {
             Ok(h) => h,
             Err(err) => {
                 self.set_status(StatusLevel::Error, err.to_string());
-                return;
+                return None;
             }
         };
 
+        let mut created_chapters = 0usize;
         let dom = match self.repo.find_dom_by_pdf_sha256(&project_slug, &sha256) {
             Ok(Some(existing)) => existing,
             Ok(None) => {
@@ -1440,7 +1343,7 @@ impl App {
                     Ok(n) => n,
                     Err(err) => {
                         self.set_status(StatusLevel::Error, err.to_string());
-                        return;
+                        return None;
                     }
                 };
                 let title = source_path
@@ -1448,24 +1351,76 @@ impl App {
                     .and_then(|s| s.to_str())
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or("Untitled Document");
-                match self
+                let created = match self
                     .repo
                     .create_dom_from_pdf(&project_slug, title, &source_path, page_count)
                 {
                     Ok(created) => created,
                     Err(err) => {
                         self.set_status(StatusLevel::Error, err.to_string());
-                        return;
+                        return None;
+                    }
+                };
+
+                // Extract top-level PDF outline entries as separate chapter Markdown files,
+                // nesting child entries as `##` subsection headings.
+                let managed_pdf = self.repo.dom_pdf_path(&project_slug, &created);
+                if let Ok(outline) = self.pdf_backend.extract_outline(&managed_pdf) {
+                    for entry in outline {
+                        let subs: Vec<String> = entry
+                            .children
+                            .iter()
+                            .map(|c| c.title.clone())
+                            .collect();
+                        if self
+                            .repo
+                            .create_chapter_with_outline(
+                                &project_slug,
+                                &created.slug,
+                                &entry.title,
+                                Some(entry.page),
+                                &subs,
+                            )
+                            .is_ok()
+                        {
+                            created_chapters += 1;
+                        }
                     }
                 }
+                self.repo
+                    .load_dom(&project_slug, &created.slug)
+                    .unwrap_or(created)
             }
             Err(err) => {
                 self.set_status(StatusLevel::Error, err.to_string());
-                return;
+                return None;
             }
         };
 
-        self.open_dom_pdf(&project_slug, &dom.slug);
+        self.expand_dom(&project_slug, &dom.slug);
+        let _ = self.reload_tree();
+        self.select_pdf(&project_slug, &dom.slug);
+        if created_chapters > 0 {
+            self.set_status(
+                StatusLevel::Info,
+                format!(
+                    "Extracted '{}' ({created_chapters} chapters). Run /open to view.",
+                    dom.title
+                ),
+            );
+        } else {
+            self.set_status(
+                StatusLevel::Info,
+                format!("Extracted '{}'. Run /open to view.", dom.title),
+            );
+        }
+        Some((project_slug, dom.slug, created_chapters))
+    }
+
+    pub fn open_pdf_path(&mut self, raw_path: &str) {
+        if let Some((project_slug, dom_slug, _)) = self.import_pdf_to_dom(raw_path) {
+            self.open_dom_pdf(&project_slug, &dom_slug);
+        }
     }
 
     /// Loads an existing DOM's managed PDF into the right-panel read-only viewer.
@@ -1519,7 +1474,6 @@ impl App {
             page_count,
             current_page: 1,
             dpi: DEFAULT_RENDER_DPI,
-            view_mode: PdfViewMode::FitWidth,
             display_mode: initial_display,
             zoom_pct: 100,
             scroll_px: 0,
@@ -1628,7 +1582,7 @@ impl App {
                     y_max_sum = y_max_sum.max(rect.y1);
                     draw_highlight_rect(&mut rgba, rect, Rgba([0, 190, 255, 80]));
                 }
-                if viewer.view_mode == PdfViewMode::FitWidth && viewer.max_scroll_px > 0 {
+                if viewer.max_scroll_px > 0 {
                     let mid_y = ((y_min_sum + y_max_sum) * 0.5) * rgba.height() as f64;
                     let half_vp = rgba.height().saturating_sub(viewer.max_scroll_px) as f64 * 0.5;
                     viewer.scroll_px = (mid_y - half_vp)
@@ -1643,107 +1597,11 @@ impl App {
         viewer.last_error = None;
     }
 
-    fn enqueue_current_page_priority(&mut self, area_w: u16, area_h: u16) {
-        let Some(viewer) = self.pdf_viewer.as_mut() else {
-            return;
-        };
-        viewer.loading_page = true;
-        let key = viewer.current_cache_key(area_w, area_h);
-        let annotations = self
-            .repo
-            .load_annotations(&viewer.project_slug, &viewer.dom_slug)
-            .ok();
-        let underlines = annotations
-            .as_ref()
-            .map(|a| a.for_page(viewer.current_page).into_iter().cloned().collect())
-            .unwrap_or_default();
-        let job = PrefetchJob {
-            key,
-            pdf_path: viewer.pdf_path.clone(),
-            cache_dir: viewer.cache_dir.clone(),
-            underlines,
-            picker: self.picker,
-            area: Rect::new(0, 0, area_w, area_h),
-            is_tmux: self.is_tmux,
-            priority_gen: None,
-            backend: Arc::clone(&self.pdf_backend),
-        };
-        let worker = self.prefetch_worker.get_or_insert_with(PdfPrefetchWorker::spawn);
-        worker.enqueue_priority(job);
-    }
-
     pub fn reload_pdf_page_image(&mut self) {
-        // Fast path: RAM-efficient LRU hit for Fit-Page read-only mode (zero decode/encode).
-        let (fast_hit, fit_page_viewport) = {
-            let Some(viewer) = self.pdf_viewer.as_mut() else {
-                return;
-            };
-            if viewer.view_mode == PdfViewMode::FitPage
-                && !viewer.annotate.active
-                && let Some((w, h)) = viewer.last_viewport
-            {
-                let key = viewer.current_cache_key(w, h);
-                if viewer.protocol_key.as_ref() == Some(&key) && viewer.protocol.is_some() {
-                    viewer.loading_page = false;
-                    (true, Some((w, h)))
-                } else if let Some((ul_count, img)) = viewer.cache_take(&key) {
-                    if let Some(prev_img) = viewer.protocol.take()
-                        && let Some(prev_key) = viewer.protocol_key.take()
-                    {
-                        viewer.cache_insert(prev_key, viewer.page_underline_count, prev_img);
-                    }
-                    viewer.page_underline_count = ul_count;
-                    viewer.protocol = Some(img);
-                    viewer.protocol_key = Some(key);
-                    viewer.composited_image = None;
-                    viewer.last_slice_key = None;
-                    viewer.loading_page = false;
-                    viewer.last_error = None;
-                    (true, Some((w, h)))
-                } else {
-                    (false, Some((w, h)))
-                }
-            } else {
-                (false, None)
-            }
-        };
-        if fast_hit {
-            self.prefetch_adjacent_pages();
-            return;
-        }
-        // Non-blocking latest-wins path on Fit-Page cache miss once viewport is known.
-        if let Some((w, h)) = fit_page_viewport {
-            self.enqueue_current_page_priority(w, h);
-            self.prefetch_adjacent_pages();
-            return;
-        }
-
         self.load_current_composited_image();
-        let viewport = self.pdf_viewer.as_ref().and_then(|v| v.last_viewport);
-        if let Some((w, h)) = viewport {
-            let area = Rect::new(0, 0, w, h);
-            let Some(viewer) = self.pdf_viewer.as_mut() else {
-                return;
-            };
-            if viewer.view_mode == PdfViewMode::FitPage
-                && !viewer.annotate.active
-                && let Some(composited) = viewer.composited_image.take()
-            {
-                let key = viewer.current_cache_key(w, h);
-                if let Some(img) = encode_page_image(&self.picker, composited, area, self.is_tmux) {
-                    if let Some(prev_img) = viewer.protocol.take()
-                        && let Some(prev_key) = viewer.protocol_key.take()
-                    {
-                        viewer.cache_insert(prev_key, viewer.page_underline_count, prev_img);
-                    }
-                    viewer.protocol = Some(img);
-                    viewer.protocol_key = Some(key);
-                    viewer.loading_page = false;
-                }
-            }
+        if let Some(viewer) = self.pdf_viewer.as_mut() {
             viewer.last_slice_key = None;
-        } else if let Some(viewer) = self.pdf_viewer.as_mut() {
-            viewer.last_slice_key = None;
+            viewer.loading_page = false;
         }
         self.prefetch_adjacent_pages();
     }
@@ -1764,7 +1622,6 @@ impl App {
         let Some(viewer) = self.pdf_viewer.as_mut() else {
             return false;
         };
-        let mut updated_current = false;
         for res in results {
             if res.key.project_slug != viewer.project_slug
                 || res.key.dom_slug != viewer.dom_slug
@@ -1772,29 +1629,9 @@ impl App {
             {
                 continue;
             }
-            let matches_current = viewer.view_mode == PdfViewMode::FitPage
-                && !viewer.annotate.active
-                && viewer.display_mode == PdfDisplayMode::Image
-                && viewer.last_viewport == Some((res.key.area_w, res.key.area_h))
-                && res.key.page == viewer.current_page
-                && res.key.dpi == viewer.dpi;
-            if matches_current {
-                if let Some(prev_img) = viewer.protocol.take()
-                    && let Some(prev_key) = viewer.protocol_key.take()
-                {
-                    viewer.cache_insert(prev_key, viewer.page_underline_count, prev_img);
-                }
-                viewer.page_underline_count = res.underline_count;
-                viewer.protocol = Some(res.image);
-                viewer.protocol_key = Some(res.key);
-                viewer.composited_image = None;
-                viewer.loading_page = false;
-                updated_current = true;
-            } else {
-                viewer.cache_insert(res.key, res.underline_count, res.image);
-            }
+            viewer.cache_insert(res.key, res.underline_count, res.image);
         }
-        updated_current
+        false
     }
 
     /// Queues adjacent pages (`current_page + 1`, `current_page - 1`) on the single
@@ -1860,7 +1697,6 @@ impl App {
                     picker: self.picker,
                     area,
                     is_tmux,
-                    priority_gen: None,
                     backend: Arc::clone(&self.pdf_backend),
                 })
             })
@@ -1925,26 +1761,6 @@ impl App {
         }
     }
 
-    pub fn toggle_pdf_view_mode(&mut self) {
-        let Some(viewer) = self.pdf_viewer.as_mut() else {
-            return;
-        };
-        viewer.view_mode = match viewer.view_mode {
-            PdfViewMode::FitWidth => PdfViewMode::FitPage,
-            PdfViewMode::FitPage => PdfViewMode::FitWidth,
-        };
-        viewer.scroll_px = 0;
-        viewer.last_slice_key = None;
-        if viewer.view_mode == PdfViewMode::FitPage && !viewer.annotate.active {
-            viewer.composited_image = None;
-        }
-        let label = match viewer.view_mode {
-            PdfViewMode::FitWidth => "Fit-Width",
-            PdfViewMode::FitPage => "Fit-Page",
-        };
-        self.set_status(StatusLevel::Info, format!("PDF view: {label}"));
-    }
-
     pub fn toggle_pdf_display_mode(&mut self) {
         let switched_to_text = {
             let Some(viewer) = self.pdf_viewer.as_mut() else {
@@ -1975,7 +1791,6 @@ impl App {
             .clamp(PDF_ZOOM_MIN_PCT as i16, PDF_ZOOM_MAX_PCT as i16) as u16;
         if next != viewer.zoom_pct {
             viewer.zoom_pct = next;
-            viewer.view_mode = PdfViewMode::FitWidth;
             viewer.last_slice_key = None;
             self.set_status(StatusLevel::Info, format!("PDF zoom: {next}%"));
         }
@@ -2013,10 +1828,14 @@ impl App {
             self.focus = Focus::Browser;
             self.set_status(
                 StatusLevel::Error,
-                "Unsaved changes in editor — save (/w or Ctrl-s) before closing",
+                "Unsaved changes in editor — save (:w) or discard (:q!) before closing",
             );
             return;
         }
+        self.force_close_right_panel();
+    }
+
+    pub fn force_close_right_panel(&mut self) {
         self.right_panel = RightPanelView::Hidden;
         self.show_preview = false;
         self.pdf_fullscreen = false;
@@ -2440,8 +2259,8 @@ impl App {
                 if matches!(self.right_panel, RightPanelView::OpenDom { .. })
                     && let Some(viewer) = self.pdf_viewer.as_mut()
                 {
-                    match (viewer.display_mode, viewer.view_mode) {
-                        (PdfDisplayMode::Text, _) => {
+                    match viewer.display_mode {
+                        PdfDisplayMode::Text => {
                             if viewer.text_scroll < viewer.max_text_scroll {
                                 viewer.text_scroll =
                                     viewer.text_scroll.saturating_add(count).min(viewer.max_text_scroll);
@@ -2450,7 +2269,7 @@ impl App {
                                 self.pdf_goto_page(target);
                             }
                         }
-                        (PdfDisplayMode::Image, PdfViewMode::FitWidth) => {
+                        PdfDisplayMode::Image => {
                             if viewer.scroll_px < viewer.max_scroll_px {
                                 let step = PDF_SCROLL_STEP_PX.saturating_mul(count as u32);
                                 viewer.scroll_px =
@@ -2459,10 +2278,6 @@ impl App {
                                 let target = viewer.current_page.saturating_add(1);
                                 self.pdf_goto_page(target);
                             }
-                        }
-                        (PdfDisplayMode::Image, PdfViewMode::FitPage) => {
-                            let target = viewer.current_page.saturating_add(count);
-                            self.pdf_goto_page(target);
                         }
                     }
                 } else {
@@ -2485,8 +2300,8 @@ impl App {
                 if matches!(self.right_panel, RightPanelView::OpenDom { .. })
                     && let Some(viewer) = self.pdf_viewer.as_mut()
                 {
-                    match (viewer.display_mode, viewer.view_mode) {
-                        (PdfDisplayMode::Text, _) => {
+                    match viewer.display_mode {
+                        PdfDisplayMode::Text => {
                             if viewer.text_scroll > 0 {
                                 viewer.text_scroll = viewer.text_scroll.saturating_sub(count);
                             } else {
@@ -2494,7 +2309,7 @@ impl App {
                                 self.pdf_goto_page(target);
                             }
                         }
-                        (PdfDisplayMode::Image, PdfViewMode::FitWidth) => {
+                        PdfDisplayMode::Image => {
                             if viewer.scroll_px > 0 {
                                 let step = PDF_SCROLL_STEP_PX.saturating_mul(count as u32);
                                 viewer.scroll_px = viewer.scroll_px.saturating_sub(step);
@@ -2502,10 +2317,6 @@ impl App {
                                 let target = viewer.current_page.saturating_sub(1);
                                 self.pdf_goto_page(target);
                             }
-                        }
-                        (PdfDisplayMode::Image, PdfViewMode::FitPage) => {
-                            let target = viewer.current_page.saturating_sub(count);
-                            self.pdf_goto_page(target);
                         }
                     }
                 } else {
@@ -2577,7 +2388,22 @@ impl App {
         }
     }
 
-    fn expand_or_open_current(&mut self) {
+    /// Returns the inclusive `(start, end)` Browser row range selected in Visual / VisualBlock mode.
+    pub fn browser_visual_range(&self) -> Option<(usize, usize)> {
+        if !matches!(self.mode, Mode::Visual | Mode::VisualBlock) {
+            return None;
+        }
+        let anchor = self.visual_anchor?;
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let max_idx = self.nodes.len() - 1;
+        let a = anchor.min(max_idx);
+        let b = self.cursor.min(max_idx);
+        Some((a.min(b), a.max(b)))
+    }
+
+    fn expand_or_open_current(&mut self, from_enter: bool) {
         let Some(entity) = self.selected_entity() else {
             return;
         };
@@ -2592,17 +2418,68 @@ impl App {
                 self.expanded_doms.insert((project_slug, slug));
                 let _ = self.reload_tree();
             }
-            EntityRef::Pdf {
+            EntityRef::Pdf { .. } => {
+                self.set_status(StatusLevel::Info, "Run /open to view this PDF");
+            }
+            EntityRef::Chapter {
                 project_slug,
                 dom_slug,
-                ..
+                rel_path,
+                display_name,
             } => {
-                self.open_dom_pdf(&project_slug, &dom_slug);
+                if from_enter {
+                    self.open_chapter_in_pdf(&project_slug, &dom_slug, &rel_path, &display_name);
+                } else {
+                    self.show_preview = true;
+                    self.focus = Focus::Preview;
+                }
             }
-            EntityRef::Chapter { .. } => {
-                self.show_preview = true;
-                self.focus = Focus::Preview;
-            }
+        }
+    }
+
+    /// Opens the chapter's DOM PDF (if not already open) and jumps directly to the
+    /// chapter's starting page resolved from frontmatter `page:` or its first underline link.
+    pub fn open_chapter_in_pdf(
+        &mut self,
+        project_slug: &str,
+        dom_slug: &str,
+        rel_path: &str,
+        display_name: &str,
+    ) {
+        let content = self
+            .repo
+            .load_chapter(project_slug, dom_slug, rel_path)
+            .unwrap_or_default();
+        let annotations = self.repo.load_annotations(project_slug, dom_slug).ok();
+        let resolved = resolve_chapter_page(&content, annotations.as_ref());
+        let target_page = resolved.unwrap_or(1);
+
+        let already_open = matches!(self.right_panel, RightPanelView::OpenDom { .. })
+            && self
+                .pdf_viewer
+                .as_ref()
+                .is_some_and(|v| v.project_slug == project_slug && v.dom_slug == dom_slug);
+        if !already_open {
+            self.open_dom_pdf(project_slug, dom_slug);
+        }
+        self.pdf_goto_page(target_page);
+        self.focus_right_panel();
+
+        let total = self
+            .pdf_viewer
+            .as_ref()
+            .map(|v| v.page_count)
+            .unwrap_or(target_page);
+        if resolved.is_some() {
+            self.set_status(
+                StatusLevel::Info,
+                format!("Opened '{display_name}' (page {target_page}/{total})"),
+            );
+        } else {
+            self.set_status(
+                StatusLevel::Info,
+                format!("Opened '{display_name}' (no page metadata — showing page 1/{total})"),
+            );
         }
     }
 
@@ -2697,6 +2574,93 @@ impl App {
                     .delete_chapter(&project_slug, &dom_slug, &rel_path)
                     .map(|()| format!("Deleted chapter '{rel_path}'")),
             },
+            DeleteTarget::Batch(entities) => {
+                let mut deleted_projects: HashSet<String> = HashSet::new();
+                let mut deleted_doms: HashSet<(String, String)> = HashSet::new();
+                let mut deleted_count = 0usize;
+                let mut first_err: Option<crate::error::StorageError> = None;
+
+                // Delete in safe child -> parent order: chapters, then DOMs/PDFs, then projects.
+                for entity in &entities {
+                    if let EntityRef::Chapter {
+                        project_slug,
+                        dom_slug,
+                        rel_path,
+                        ..
+                    } = entity
+                    {
+                        match self.repo.delete_chapter(project_slug, dom_slug, rel_path) {
+                            Ok(()) => deleted_count += 1,
+                            Err(err) => {
+                                if first_err.is_none() {
+                                    first_err = Some(err);
+                                }
+                            }
+                        }
+                    }
+                }
+                for entity in &entities {
+                    match entity {
+                        EntityRef::Dom {
+                            project_slug, slug, ..
+                        } => {
+                            let key = (project_slug.clone(), slug.clone());
+                            if deleted_doms.insert(key.clone()) {
+                                self.expanded_doms.remove(&key);
+                                match self.repo.delete_dom(project_slug, slug) {
+                                    Ok(()) => deleted_count += 1,
+                                    Err(err) => {
+                                        if first_err.is_none() {
+                                            first_err = Some(err);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        EntityRef::Pdf {
+                            project_slug,
+                            dom_slug,
+                            ..
+                        } => {
+                            let key = (project_slug.clone(), dom_slug.clone());
+                            if deleted_doms.insert(key.clone()) {
+                                self.expanded_doms.remove(&key);
+                                match self.repo.delete_dom(project_slug, dom_slug) {
+                                    Ok(()) => deleted_count += 1,
+                                    Err(err) => {
+                                        if first_err.is_none() {
+                                            first_err = Some(err);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for entity in &entities {
+                    if let EntityRef::Project { slug, .. } = entity
+                        && deleted_projects.insert(slug.clone())
+                    {
+                        self.expanded_projects.remove(slug);
+                        self.expanded_doms.retain(|(p, _)| p != slug);
+                        match self.repo.delete_project(slug) {
+                            Ok(()) => deleted_count += 1,
+                            Err(err) => {
+                                if first_err.is_none() {
+                                    first_err = Some(err);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                match first_err {
+                    Some(err) if deleted_count == 0 => Err(err),
+                    Some(err) => Ok(format!("Deleted {deleted_count} item(s) (warning: {err})")),
+                    None => Ok(format!("Deleted {deleted_count} item(s)")),
+                }
+            }
             DeleteTarget::Underline {
                 project_slug,
                 dom_slug,
@@ -2740,9 +2704,93 @@ impl App {
             Mode::Normal => self.handle_normal_key(key),
             Mode::Command => self.handle_command_key(key),
             Mode::FuzzySearch => self.handle_fuzzy_key(key),
+            Mode::Visual | Mode::VisualBlock => self.handle_browser_visual_key(key),
             Mode::ConfirmDelete => self.handle_confirm_key(key),
             Mode::ConfirmQuit => self.handle_confirm_quit_key(key),
             Mode::Help => self.handle_help_key(key),
+        }
+    }
+
+    fn handle_browser_visual_key(&mut self, key: KeyEvent) {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('q')) {
+            if self.mode == Mode::VisualBlock {
+                self.visual_anchor = None;
+                self.mode = Mode::Normal;
+            } else {
+                self.mode = Mode::VisualBlock;
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => {
+                self.visual_anchor = None;
+                self.pending_g = false;
+                self.count_buffer.clear();
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Char('v') if self.mode == Mode::Visual => {
+                self.visual_anchor = None;
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Char('v') => {
+                self.mode = Mode::Visual;
+            }
+            KeyCode::Char(d) if d.is_ascii_digit() => {
+                if d != '0' || !self.count_buffer.is_empty() {
+                    self.count_buffer.push(d);
+                    self.pending_g = false;
+                }
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.pending_g = false;
+                let count = self.take_count();
+                self.move_down(count);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.pending_g = false;
+                let count = self.take_count();
+                self.move_up(count);
+            }
+            KeyCode::Char('g') => {
+                if self.pending_g {
+                    self.pending_g = false;
+                    self.count_buffer.clear();
+                    self.jump_top();
+                } else {
+                    self.pending_g = true;
+                }
+            }
+            KeyCode::Char('G') => {
+                self.pending_g = false;
+                self.count_buffer.clear();
+                self.jump_bottom();
+            }
+            KeyCode::Char('o') => {
+                if let Some(anchor) = self.visual_anchor.as_mut() {
+                    std::mem::swap(anchor, &mut self.cursor);
+                    self.refresh_preview();
+                }
+            }
+            KeyCode::Char('d') | KeyCode::Char('x') => {
+                let Some((start, end)) = self.browser_visual_range() else {
+                    self.visual_anchor = None;
+                    self.mode = Mode::Normal;
+                    return;
+                };
+                let entities: Vec<EntityRef> = self.nodes[start..=end]
+                    .iter()
+                    .map(|n| n.entity.clone())
+                    .collect();
+                let count = entities.len();
+                self.visual_anchor = None;
+                self.open_confirm_delete(PendingDelete {
+                    target: DeleteTarget::Batch(entities),
+                    prompt: format!("Delete {count} selected item(s)? [y/N]"),
+                });
+            }
+            _ => {
+                self.pending_g = false;
+            }
         }
     }
 
@@ -2774,10 +2822,6 @@ impl App {
                     self.should_quit = true;
                     return;
                 }
-                KeyCode::Char('s') => {
-                    self.save_active_editor();
-                    return;
-                }
                 KeyCode::Char('d') => {
                     self.pending_g = false;
                     self.count_buffer.clear();
@@ -2788,6 +2832,16 @@ impl App {
                     self.pending_g = false;
                     self.count_buffer.clear();
                     self.move_up(5);
+                    return;
+                }
+                KeyCode::Char('q') if self.focus == Focus::Browser => {
+                    if !self.nodes.is_empty() {
+                        self.pending_g = false;
+                        self.pending_f = false;
+                        self.count_buffer.clear();
+                        self.visual_anchor = Some(self.cursor);
+                        self.mode = Mode::VisualBlock;
+                    }
                     return;
                 }
                 _ => {}
@@ -2823,6 +2877,15 @@ impl App {
                 self.history_index = None;
                 self.mode = Mode::Command;
             }
+            KeyCode::Char(':') => {
+                self.pending_g = false;
+                self.pending_f = false;
+                self.count_buffer.clear();
+                self.command_input = ":".to_owned();
+                self.command_cursor = 1;
+                self.history_index = None;
+                self.mode = Mode::Command;
+            }
             KeyCode::Char('f') => {
                 self.pending_g = false;
                 self.count_buffer.clear();
@@ -2844,17 +2907,43 @@ impl App {
                     self.pending_g = false;
                 }
             }
-            KeyCode::Char('j') | KeyCode::Down => {
+            KeyCode::Char('j') => {
                 self.pending_g = false;
                 self.pending_f = false;
                 let count = self.take_count();
                 self.move_down(count);
             }
-            KeyCode::Char('k') | KeyCode::Up => {
+            KeyCode::Down => {
+                self.pending_g = false;
+                self.pending_f = false;
+                let count = self.take_count();
+                if self.focus == Focus::RightPanel
+                    && matches!(self.right_panel, RightPanelView::OpenDom { .. })
+                    && let Some(current) = self.pdf_viewer.as_ref().map(|v| v.current_page)
+                {
+                    self.pdf_goto_page(current.saturating_add(count));
+                } else {
+                    self.move_down(count);
+                }
+            }
+            KeyCode::Char('k') => {
                 self.pending_g = false;
                 self.pending_f = false;
                 let count = self.take_count();
                 self.move_up(count);
+            }
+            KeyCode::Up => {
+                self.pending_g = false;
+                self.pending_f = false;
+                let count = self.take_count();
+                if self.focus == Focus::RightPanel
+                    && matches!(self.right_panel, RightPanelView::OpenDom { .. })
+                    && let Some(current) = self.pdf_viewer.as_ref().map(|v| v.current_page)
+                {
+                    self.pdf_goto_page(current.saturating_sub(count));
+                } else {
+                    self.move_up(count);
+                }
             }
             KeyCode::PageDown => {
                 self.pending_g = false;
@@ -2903,15 +2992,6 @@ impl App {
                 if let Some(current) = self.pdf_viewer.as_ref().map(|v| v.current_page) {
                     self.pdf_goto_page(current.saturating_sub(count));
                 }
-            }
-            KeyCode::Char('w')
-                if self.focus == Focus::RightPanel
-                    && matches!(self.right_panel, RightPanelView::OpenDom { .. }) =>
-            {
-                self.pending_g = false;
-                self.pending_f = false;
-                self.count_buffer.clear();
-                self.toggle_pdf_view_mode();
             }
             KeyCode::Char('t')
                 if self.focus == Focus::RightPanel
@@ -2965,12 +3045,33 @@ impl App {
                 self.count_buffer.clear();
                 self.jump_bottom();
             }
-            KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter => {
+            KeyCode::Char('v') if self.focus == Focus::Browser => {
+                if !self.nodes.is_empty() {
+                    self.pending_g = false;
+                    self.pending_f = false;
+                    self.count_buffer.clear();
+                    self.visual_anchor = Some(self.cursor);
+                    self.mode = Mode::Visual;
+                }
+            }
+            KeyCode::Char('l') | KeyCode::Right => {
                 self.pending_g = false;
                 self.pending_f = false;
                 self.count_buffer.clear();
                 if self.focus == Focus::Browser {
-                    self.expand_or_open_current();
+                    self.expand_or_open_current(false);
+                } else if self.focus == Focus::RightPanel
+                    && matches!(self.right_panel, RightPanelView::OpenDom { .. })
+                {
+                    self.move_down(1);
+                }
+            }
+            KeyCode::Enter => {
+                self.pending_g = false;
+                self.pending_f = false;
+                self.count_buffer.clear();
+                if self.focus == Focus::Browser {
+                    self.expand_or_open_current(true);
                 } else if self.focus == Focus::RightPanel
                     && matches!(self.right_panel, RightPanelView::OpenDom { .. })
                 {
@@ -3275,6 +3376,12 @@ impl App {
                     self.history_index = None;
                     self.mode = Mode::Command;
                 }
+                KeyCode::Char(':') if proj.active_field == 0 && proj.name.is_empty() => {
+                    self.command_input = ":".to_owned();
+                    self.command_cursor = 1;
+                    self.history_index = None;
+                    self.mode = Mode::Command;
+                }
                 KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                     proj.active_field_mut().push(c);
                     proj.dirty = true;
@@ -3287,6 +3394,12 @@ impl App {
                 KeyCode::Esc => self.focus = Focus::Browser,
                 KeyCode::Char('/') if !dom.editing_title => {
                     self.command_input = "/".to_owned();
+                    self.command_cursor = 1;
+                    self.history_index = None;
+                    self.mode = Mode::Command;
+                }
+                KeyCode::Char(':') if !dom.editing_title => {
+                    self.command_input = ":".to_owned();
                     self.command_cursor = 1;
                     self.history_index = None;
                     self.mode = Mode::Command;
@@ -3339,6 +3452,82 @@ impl App {
                     return;
                 }
 
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.code, KeyCode::Char('q'))
+                {
+                    ch.pending_g = false;
+                    ch.count_buffer.clear();
+                    if matches!(
+                        ch.visual.as_ref().map(|v| v.kind),
+                        Some(EditorVisualKind::Block)
+                    ) {
+                        ch.exit_visual();
+                    } else {
+                        ch.enter_visual(EditorVisualKind::Block);
+                    }
+                    return;
+                }
+
+                if ch.visual.is_some() {
+                    match key.code {
+                        KeyCode::Esc => ch.exit_visual(),
+                        KeyCode::Char('v') => {
+                            if matches!(
+                                ch.visual.as_ref().map(|v| v.kind),
+                                Some(EditorVisualKind::Char)
+                            ) {
+                                ch.exit_visual();
+                            } else {
+                                ch.enter_visual(EditorVisualKind::Char);
+                            }
+                        }
+                        KeyCode::Char('o') => ch.swap_visual_anchor(),
+                        KeyCode::Char('y') => {
+                            ch.yank_visual();
+                        }
+                        KeyCode::Char('d') | KeyCode::Char('x') => {
+                            ch.delete_visual();
+                        }
+                        KeyCode::Char(d) if d.is_ascii_digit() => {
+                            if d != '0' || !ch.count_buffer.is_empty() {
+                                ch.count_buffer.push(d);
+                                ch.pending_g = false;
+                            } else {
+                                ch.move_line_start();
+                            }
+                        }
+                        KeyCode::Char('j') | KeyCode::Down => {
+                            ch.pending_g = false;
+                            let n = ch.take_count();
+                            ch.move_down(n);
+                        }
+                        KeyCode::Char('k') | KeyCode::Up => {
+                            ch.pending_g = false;
+                            let n = ch.take_count();
+                            ch.move_up(n);
+                        }
+                        KeyCode::Char('h') | KeyCode::Left => ch.move_left(),
+                        KeyCode::Char('l') | KeyCode::Right => ch.move_right(),
+                        KeyCode::Char('$') => ch.move_line_end(),
+                        KeyCode::Char('g') => {
+                            if ch.pending_g {
+                                ch.pending_g = false;
+                                ch.jump_top();
+                            } else {
+                                ch.pending_g = true;
+                            }
+                        }
+                        KeyCode::Char('G') => {
+                            ch.pending_g = false;
+                            ch.jump_bottom();
+                        }
+                        _ => {
+                            ch.pending_g = false;
+                        }
+                    }
+                    return;
+                }
+
                 match key.code {
                     KeyCode::Char('/') => {
                         ch.pending_g = false;
@@ -3348,8 +3537,23 @@ impl App {
                         self.history_index = None;
                         self.mode = Mode::Command;
                     }
+                    KeyCode::Char(':') => {
+                        ch.pending_g = false;
+                        ch.count_buffer.clear();
+                        self.command_input = ":".to_owned();
+                        self.command_cursor = 1;
+                        self.history_index = None;
+                        self.mode = Mode::Command;
+                    }
                     KeyCode::Tab => {
                         self.focus = self.focus.next();
+                    }
+                    KeyCode::Char('v') => ch.enter_visual(EditorVisualKind::Char),
+                    KeyCode::Char('p') => {
+                        ch.paste_register(false);
+                    }
+                    KeyCode::Char('P') => {
+                        ch.paste_register(true);
                     }
                     KeyCode::Char('i') => ch.insert_mode = true,
                     KeyCode::Char('a') => {
@@ -3438,11 +3642,26 @@ impl App {
                 self.reload_pdf_page_image();
                 true
             }
-            KeyCode::Char('l') | KeyCode::Right => {
+            KeyCode::Char('l') | KeyCode::Right | KeyCode::Char('w') => {
+                let count = self.take_count();
                 if let Some(viewer) = self.pdf_viewer.as_mut()
                     && let Some(page) = viewer.current_bboxes.as_ref()
                 {
-                    viewer.annotate.move_word_right(page);
+                    for _ in 0..count {
+                        viewer.annotate.move_word_right(page);
+                    }
+                }
+                self.reload_pdf_page_image();
+                true
+            }
+            KeyCode::Char('b') => {
+                let count = self.take_count();
+                if let Some(viewer) = self.pdf_viewer.as_mut()
+                    && let Some(page) = viewer.current_bboxes.as_ref()
+                {
+                    for _ in 0..count {
+                        viewer.annotate.move_word_left(page);
+                    }
                 }
                 self.reload_pdf_page_image();
                 true

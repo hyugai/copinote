@@ -102,7 +102,7 @@ fn parses_valid_and_invalid_commands() {
         }
     );
     assert_eq!(parse_command("/del").unwrap(), Command::Del);
-    assert_eq!(parse_command("/w").unwrap(), Command::Write);
+    assert_eq!(parse_command("/w"), Err(CommandError::Unknown("w".into())));
     assert_eq!(parse_command("/q").unwrap(), Command::Quit);
     assert_eq!(parse_command("/help").unwrap(), Command::Help);
 
@@ -231,11 +231,31 @@ fn pdf_command_external_picker_outcomes() {
     execute_raw(&mut app, "/pdf");
     assert!(app.pdf_viewer.is_none());
 
-    // With a project, Selected imports PDF and opens viewer.
+    // With a project, Selected imports PDF into a DOM WITHOUT opening the right panel.
     execute_raw(&mut app, "/project Inbox");
     execute_raw(&mut app, &format!("/pdf {}", dir.path().display()));
-    assert!(matches!(app.right_panel, RightPanelView::OpenDom { .. }));
+    assert_eq!(app.right_panel, RightPanelView::Hidden);
     assert_eq!(app.repo().list_doms("inbox").unwrap().len(), 1);
+    assert!(matches!(app.selected_entity(), Some(copinote::app::EntityRef::Pdf { .. })));
+
+    // Pressing l or Enter on PDF does NOT open the right panel.
+    app.handle_key_event(key(KeyCode::Enter));
+    assert_eq!(app.right_panel, RightPanelView::Hidden);
+    app.handle_key_event(key(KeyCode::Char('l')));
+    assert_eq!(app.right_panel, RightPanelView::Hidden);
+
+    // /edit on unopened PDF refuses until /open is run.
+    execute_raw(&mut app, "/edit");
+    assert_eq!(app.right_panel, RightPanelView::Hidden);
+    assert!(app.status.as_ref().unwrap().text.contains("/open"));
+
+    // /open on selected Project is rejected; /open on selected PDF opens right panel.
+    app.select_project("inbox");
+    execute_raw(&mut app, "/open");
+    assert_eq!(app.right_panel, RightPanelView::Hidden);
+    app.select_pdf("inbox", "picked");
+    execute_raw(&mut app, "/open");
+    assert!(matches!(app.right_panel, RightPanelView::OpenDom { .. }));
 
     // Cancelled leaves state intact.
     app.set_file_picker(Arc::new(MockPicker(PickOutcome::Cancelled)));
@@ -278,4 +298,30 @@ fn dirty_editor_prompts_before_quit() {
     app.handle_key_event(key(KeyCode::Char('s')));
     assert!(app.should_quit);
     assert_eq!(app.repo().list_projects().unwrap()[0].name, "Notes!");
+}
+
+#[test]
+fn ex_commands_w_q_qbang_and_wq() {
+    let (_dir, mut app) = setup_app();
+    execute_raw(&mut app, "/project Alpha");
+    execute_raw(&mut app, "/edit");
+    app.handle_key_event(key(KeyCode::Char('!'))); // Dirty project editor.
+    assert!(app.is_dirty());
+
+    // :q refuses while dirty.
+    execute_raw(&mut app, ":q");
+    assert!(app.has_right_panel());
+    assert!(app.status.as_ref().unwrap().text.contains("add !"));
+
+    // :q! discards and closes editor.
+    execute_raw(&mut app, ":q!");
+    assert!(!app.has_right_panel());
+    assert_eq!(app.repo().list_projects().unwrap()[0].name, "Alpha");
+
+    // :wq saves and closes editor.
+    execute_raw(&mut app, "/edit");
+    app.handle_key_event(key(KeyCode::Char('?')));
+    execute_raw(&mut app, ":wq");
+    assert!(!app.has_right_panel());
+    assert_eq!(app.repo().list_projects().unwrap()[0].name, "Alpha?");
 }

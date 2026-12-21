@@ -32,18 +32,28 @@ fn entity_icon_and_color(node: &BrowserNode) -> (&'static str, Color) {
 }
 
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
-    let active =
-        app.focus == Focus::Browser && matches!(app.mode, Mode::Normal | Mode::FuzzySearch);
-    let border_style = if active {
-        Style::default().fg(Color::Cyan)
-    } else {
+    let active = app.focus == Focus::Browser
+        && matches!(
+            app.mode,
+            Mode::Normal | Mode::FuzzySearch | Mode::Visual | Mode::VisualBlock
+        );
+    let border_style = if !active {
         Style::default().fg(Color::DarkGray)
-    };
-    let title = if active {
-        " Browser (Normal) "
+    } else if matches!(app.mode, Mode::Visual | Mode::VisualBlock) {
+        Style::default().fg(Color::LightMagenta)
     } else {
-        " Browser "
+        Style::default().fg(Color::Cyan)
     };
+    let title = if !active {
+        " Browser "
+    } else {
+        match app.mode {
+            Mode::Visual => " Browser (Visual) ",
+            Mode::VisualBlock => " Browser (V-Block) ",
+            _ => " Browser (Normal) ",
+        }
+    };
+    let visual_range = app.browser_visual_range();
 
     let block = Block::default()
         .title(title)
@@ -105,7 +115,14 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             EntityRef::Chapter { display_name, .. } => display_name.as_str(),
         };
 
-        let (icon_style, name_style) = if gutter.is_current {
+        let in_visual = visual_range.is_some_and(|(s, e)| idx >= s && idx <= e);
+        let (icon_style, name_style) = if in_visual {
+            let vstyle = Style::default()
+                .bg(Color::Blue)
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD);
+            (vstyle, vstyle)
+        } else if gutter.is_current {
             (selected_text_style, selected_text_style)
         } else {
             (
@@ -114,21 +131,31 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             )
         };
 
-        tree_items.push(ListItem::new(Line::from(vec![
+        let item = ListItem::new(Line::from(vec![
             Span::raw(indent),
             Span::styled(format!("{icon} "), icon_style),
             Span::styled(label, name_style),
-        ])));
+        ]));
+        tree_items.push(if in_visual {
+            item.style(Style::default().bg(Color::Blue))
+        } else {
+            item
+        });
     }
 
     let mut list_state = ListState::default();
     list_state.select(Some(app.cursor));
 
-    let tree_list = List::new(tree_items).highlight_style(
+    let highlight_style = if visual_range.is_some() {
+        Style::default()
+            .bg(Color::Blue)
+            .add_modifier(Modifier::BOLD)
+    } else {
         Style::default()
             .bg(Color::DarkGray)
-            .add_modifier(Modifier::BOLD),
-    );
+            .add_modifier(Modifier::BOLD)
+    };
+    let tree_list = List::new(tree_items).highlight_style(highlight_style);
     frame.render_stateful_widget(tree_list, tree_area, &mut list_state);
 
     let mut gutter_state = list_state;

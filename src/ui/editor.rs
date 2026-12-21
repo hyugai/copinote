@@ -5,7 +5,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
 use crate::app::{App, Focus, format_gutter_cell};
-use crate::editor::{ChapterEditor, DomEditor, ProjectEditor, RightEditor};
+use crate::editor::{ChapterEditor, DomEditor, EditorVisualKind, ProjectEditor, RightEditor};
 
 pub fn render(frame: &mut Frame, area: Rect, app: &App, editor: &RightEditor) {
     let focused = app.focus == Focus::RightPanel;
@@ -75,7 +75,7 @@ fn render_project_editor(
         )),
         Line::raw(""),
         Line::from(Span::styled(
-            "Tab/Up/Down: field | Ctrl-s or /w: save",
+            "Tab/Up/Down: field | Esc: browser (:w/:q/:wq)",
             Style::default().fg(Color::DarkGray),
         )),
     ];
@@ -151,7 +151,7 @@ fn render_dom_editor(frame: &mut Frame, area: Rect, border_style: Style, editor:
 
     lines.push(Line::raw(""));
     lines.push(Line::from(Span::styled(
-        "Tab: title/chapters | Ctrl-s or /w: save",
+        "Tab: title/chapters | :w save  :q close  :wq save & close",
         Style::default().fg(Color::DarkGray),
     )));
 
@@ -167,6 +167,11 @@ fn render_chapter_editor(
 ) {
     let submode = if editor.insert_mode {
         "VIM INSERT"
+    } else if let Some(vis) = &editor.visual {
+        match vis.kind {
+            EditorVisualKind::Char => "VIM VISUAL",
+            EditorVisualKind::Block => "VIM V-BLOCK",
+        }
     } else {
         "VIM NORMAL"
     };
@@ -213,19 +218,39 @@ fn render_chapter_editor(
             } else {
                 Style::default().fg(Color::White)
             };
-            Line::from(vec![
-                Span::styled(gutter.text, g_style),
-                Span::styled(text.as_str(), t_style),
-            ])
+            let mut spans = vec![Span::styled(gutter.text, g_style)];
+            if let Some((sc, ec)) = editor.visual_span_for_row(idx) {
+                let sel_style = Style::default().bg(Color::Blue).fg(Color::White);
+                if text.is_empty() {
+                    spans.push(Span::styled(" ", sel_style));
+                } else {
+                    let sb = ChapterEditor::byte_index(text, sc);
+                    let eb = ChapterEditor::byte_index(text, ec);
+                    if sb > 0 {
+                        spans.push(Span::styled(text[..sb].to_owned(), t_style));
+                    }
+                    if eb > sb {
+                        spans.push(Span::styled(text[sb..eb].to_owned(), sel_style));
+                    }
+                    if eb < text.len() {
+                        spans.push(Span::styled(text[eb..].to_owned(), t_style));
+                    }
+                }
+            } else {
+                spans.push(Span::styled(text.as_str(), t_style));
+            }
+            Line::from(spans)
         })
         .collect();
 
     frame.render_widget(Paragraph::new(rendered_lines), sections[0]);
 
     let hint = if editor.insert_mode {
-        "VIM INSERT | Esc: Vim normal | Ctrl-s: save"
+        "VIM INSERT | Esc: Vim normal"
+    } else if editor.visual.is_some() {
+        "VISUAL | h/j/k/l 0/$ gg/G | y: yank | d/x: delete | o: swap | Esc: normal"
     } else {
-        "h/j/k/l, <n>j/k, gg/G | i/a/o/O: insert | Enter: follow link | Ctrl-s or /w: save"
+        "h/j/k/l, gg/G | i/a/o: insert | v/Ctrl-q: visual | p/P: paste | :w :q :q! :wq"
     };
     frame.render_widget(
         Paragraph::new(hint).style(Style::default().fg(Color::DarkGray)),

@@ -6,11 +6,12 @@ use quick_xml::events::Event;
 
 use crate::domain::NormalizedRect;
 use crate::error::PdfError;
-use crate::pdf::{LineBox, PageBBoxes, PdfBackend, PdfResult, WordBox};
+use crate::pdf::{LineBox, OutlineEntry, PageBBoxes, PdfBackend, PdfResult, WordBox};
 
 pub const TOOL_PDFINFO: &str = "pdfinfo";
 pub const TOOL_PDFTOPPM: &str = "pdftoppm";
 pub const TOOL_PDFTOTEXT: &str = "pdftotext";
+pub const TOOL_PDFTOHTML: &str = "pdftohtml";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PopplerStatus {
@@ -169,6 +170,90 @@ impl PdfBackend for PopplerBackend {
         let stdout = String::from_utf8_lossy(&output.stdout);
         parse_bbox_layout_xml(&stdout)
     }
+
+    fn extract_outline(&self, pdf_path: &Path) -> PdfResult<Vec<OutlineEntry>> {
+        let output = Command::new(TOOL_PDFTOHTML)
+            .args(["-xml", "-i", "-f", "1", "-l", "1", "-stdout"])
+            .arg(pdf_path)
+            .output()
+            .map_err(|e| Self::map_io_err(TOOL_PDFTOHTML, e))?;
+
+        if !output.status.success() {
+            return Ok(Vec::new());
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Ok(parse_pdftohtml_outline_xml(&stdout))
+    }
+}
+
+/// Parses nested `<outline><item page="N">Title</item>...</outline>` blocks produced by
+/// `pdftohtml -xml -i -f 1 -l 1 -stdout`. Returns an empty list if no outline is present.
+pub fn parse_pdftohtml_outline_xml(xml: &str) -> Vec<OutlineEntry> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+
+    let mut stack: Vec<Vec<OutlineEntry>> = Vec::new();
+    let mut in_item = false;
+    let mut current_page: usize = 1;
+    let mut current_title = String::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) => match e.name().as_ref() {
+                b"outline" => stack.push(Vec::new()),
+                b"item" if !stack.is_empty() => {
+                    in_item = true;
+                    current_title.clear();
+                    current_page = attr_f64(e, b"page")
+                        .ok()
+                        .flatten()
+                        .map(|n| n.round().max(1.0) as usize)
+                        .unwrap_or(1);
+                }
+                _ => {}
+            },
+            Ok(Event::Text(e)) if in_item => {
+                if let Ok(text) = e.unescape() {
+                    current_title.push_str(&text);
+                }
+            }
+            Ok(Event::End(ref e)) => match e.name().as_ref() {
+                b"item" if in_item => {
+                    in_item = false;
+                    let title = current_title.trim().to_owned();
+                    current_title.clear();
+                    if !title.is_empty()
+                        && let Some(level) = stack.last_mut()
+                    {
+                        level.push(OutlineEntry {
+                            title,
+                            page: current_page.max(1),
+                            children: Vec::new(),
+                        });
+                    }
+                }
+                b"outline" => {
+                    if let Some(children) = stack.pop() {
+                        if let Some(parent_level) = stack.last_mut() {
+                            if let Some(last_item) = parent_level.last_mut() {
+                                last_item.children.extend(children);
+                            } else {
+                                parent_level.extend(children);
+                            }
+                        } else {
+                            return children;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+
+    stack.into_iter().next().unwrap_or_default()
 }
 
 /// Parses the `Pages:` line from `pdfinfo` output.

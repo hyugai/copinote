@@ -542,3 +542,62 @@ Aligned `copinote`'s Ratatui UI/UX with `../copitask` while preserving `copinote
   - Drops `current_bboxes` immediately on page change (reloaded only when in `Text` or `Annotate` mode), on exiting `Annotate` in `Image` mode, on toggling back to `Image` mode, and on closing the right panel.
 - Added `lazy_per_page_bboxes_cache_and_legacy_migration` in `tests/pdf_poppler_tests.rs`.
 - Verified with `cargo test` (**31 passed, 0 failed, 0 warnings**) and rebuilt release binary (`cargo build --release`).
+
+## `plan.md` Alignment: `/open`-Only PDF Viewer, Chapter Outline Jump & Vim Visual Mode (`Ctrl+q` Block)
+
+1. **Only `/open` opens the right-panel PDF viewer (`src/app.rs`, `src/command/handlers.rs`)**
+   - Split PDF import from viewing: added `App::import_pdf_to_dom()` and changed `/pdf` (`pick_and_open_pdf`) to extract the PDF into a DOM (plus outline chapters) and select it in the Browser **without** opening the right panel.
+   - Restricted `/open` (with no arguments) strictly to `EntityRef::Pdf` selected (rejects Project/DOM/Chapter; kept `/open <pdf-path>` for compatibility).
+   - Blocked `l`/`Right`/`Enter` on `EntityRef::Pdf` from opening the viewer (shows `"Run /open to view this PDF"`).
+   - Updated `/edit` on `EntityRef::Pdf` to require the PDF to already be open via `/open` (Project/DOM/Chapter `/edit` still opens its right-panel editor).
+
+2. **PDF Outline Extraction & `<Enter>` on Chapter → PDF Page (`src/pdf/mod.rs`, `src/pdf/poppler.rs`, `src/domain/chapter.rs`, `src/domain/mod.rs`, `src/storage/repo.rs`, `src/app.rs`)**
+   - Added `OutlineEntry` and `PdfBackend::extract_outline()` (implemented via `pdftohtml -xml -i -f 1 -l 1 -stdout` and `parse_pdftohtml_outline_xml` using existing `quick-xml`).
+   - Added `Chapter::new_with_outline()` and `Repository::create_chapter_with_outline()`, emitting YAML `page: <N>` frontmatter and `## <Subsection>` headings from child outline entries during `/pdf` import.
+   - Added `parse_chapter_frontmatter_page()` and `resolve_chapter_page()` (frontmatter `page:` → first underline link `[p.N](copinote://ul/<id>)` → fallback `1`).
+   - Pressing `Enter` on a `Chapter` in the Browser opens its DOM PDF (if not already open), jumps straight to the resolved page, and focuses the PDF viewer; `l`/`Right` still opens/focuses `Live Preview`.
+
+3. **Vim Visual & `Ctrl+q` Visual Block Modes (`src/editor.rs`, `src/app.rs`, `src/main.rs`, `src/ui/*`)**
+   - Added `Mode::Visual` (`VIM VISUAL`) and `Mode::VisualBlock` (`VIM V-BLOCK`) with `Color::LightMagenta` badges, `Color::Blue` selection highlights, and `SteadyBlock` cursor shape.
+   - **Browser (left panel):** `v` enters Visual row-range select, `Ctrl+q` enters Visual Block select; supports `j`/`k`, `<n>j`/`<n>k`, `gg`/`G`, `o` (swap anchor), `Esc` (cancel), and `d`/`x` (inline `ConfirmDelete` with safe child→parent `DeleteTarget::Batch` deletion).
+   - **`ChapterEditor` (right panel):** added `EditorVisualKind::{Char, Block}` (`v` / `Ctrl+q`), `o` anchor swap, `0`/`$` motions, `y` yank, `d`/`x` char-wise and rectangular block deletion, `p`/`P` paste, and `[VIM VISUAL]` / `[VIM V-BLOCK]` titles + `Blue` highlight rendering.
+   - **`PdfAnnotate`:** aligned `visual_anchor` active status badge with `VIM VISUAL`.
+   - Updated Help overlay in `src/ui/confirm.rs`.
+
+4. **Tests & Verification**
+   - Updated `pdf_command_external_picker_outcomes` in `tests/command_tests.rs`.
+   - Added `outline_extraction_and_enter_on_chapter_jumps_to_pdf_page` in `tests/pdf_poppler_tests.rs`.
+   - Added `browser_visual_and_ctrl_q_block_select_and_delete` and `chapter_editor_visual_and_ctrl_q_block_yank_delete_paste` in `tests/ui_tests.rs`.
+   - Fixed Browser `List::highlight_style` to stay `Color::Blue` during Visual selection so the cursor row matches the rest of the selected range.
+   - Verified with `cargo test` (**34 passed, 0 failed, 0 warnings**) and `cargo build --release` (**0 warnings**).
+
+### PDF Viewer: `Fit-Width` Only, `Up`/`Down` Page Movement & `w`/`b` Word Movement
+
+- Removed `PdfViewMode`, `PdfViewerState::view_mode`, `App::toggle_pdf_view_mode()`, and all `Fit-Page` branches in `src/app.rs` and `src/ui/pdf_view.rs` (`Fit-Width` is now the only view mode, with `+`/`-` zoom and `z` fullscreen).
+- Removed unused `desired_gen` / `priority_gen` / `enqueue_priority` dead code from `PdfPrefetchWorker` in `src/app.rs`.
+- Rebound `Up`/`Down` arrows in the focused PDF viewer to previous/next page (`pdf_goto_page`), while `j`/`k` scroll smoothly within the page.
+- Added `App::pdf_move_word_right()` / `pdf_move_word_left()` bound to `w`/`b` strictly inside the focused PDF viewer (both read-only and annotate modes, supporting `<number>w`/`<number>b` and lazy `ensure_current_page_bboxes()`; inactive in Browser and Live Preview).
+- Updated PDF footer (`src/ui/pdf_view.rs`) and Help overlay (`src/ui/confirm.rs`).
+- Updated `protocol_override_crop_math_and_text_fallback_guard` in `tests/pdf_poppler_tests.rs` to assert `Up`/`Down` page flips, `w`/`b` word movement in the PDF viewer, and `w`/`b` no-op in Browser.
+- Verified with `cargo test` (**34 passed, 0 failed, 0 warnings**) and `cargo build --release` (**0 warnings**).
+
+### Removed `w`/`b` in Read-Only PDF Viewer Mode
+
+- Removed `KeyCode::Char('w')` / `KeyCode::Char('b')` handlers from `handle_normal_key()` and removed `pdf_move_word_right()` / `pdf_move_word_left()` in `src/app.rs` so stray `w`/`b` presses in read-only PDF mode are no-ops and do not lazily load `bboxes`.
+- Kept `w`/`b` (and `<n>w`/`<n>b`) active inside `handle_pdf_annotate_key()` for PDF annotate mode.
+- Updated PDF footer (`src/ui/pdf_view.rs`) and Help overlay (`src/ui/confirm.rs`).
+- Updated `protocol_override_crop_math_and_text_fallback_guard` in `tests/pdf_poppler_tests.rs`.
+- Verified with `cargo test` (**34 passed, 0 failed, 0 warnings**) and `cargo build --release` (**0 warnings**).
+
+### Ex Commands (`:w`, `:q`, `:q!`, `:wq`) Replacing `/w` and `Ctrl+S`
+
+- Removed `/w` (`Command::Write`, `"w" | "write"` parsing, and `COMMAND_SPECS` entry) in `src/command/mod.rs` and `src/command/handlers.rs`.
+- Removed `Ctrl+S` save handler from `handle_normal_key()` in `src/app.rs`.
+- Added `handlers::execute_ex()` supporting `:w`, `:q`, `:q!`, and `:wq` (plus `App::force_close_right_panel()`):
+  - When an editor is active: `:w` saves, `:q` closes if clean (errors if dirty), `:q!` discards & closes, `:wq` saves & closes.
+  - When no editor is active: `:w` reports no active editor, `:q` runs `request_quit()`, `:q!` quits immediately, `:wq` runs `request_quit()`.
+- Bound `:` in `Normal` mode and non-insert right-panel editors (`ChapterEditor`, `DomEditor` when not editing title, `ProjectEditor` when field 0 is empty) to open the bottom Command input box initialized to `":"`.
+- Suppressed the `/` `Commands` autocomplete popup for `:...` inputs and showed title `" Ex Command (:w, :q, :q!, :wq | Esc: cancel) "` in `src/ui/command_bar.rs`.
+- Updated hints across `src/app.rs`, `src/ui/command_bar.rs`, `src/ui/editor.rs`, and `src/ui/confirm.rs`.
+- Updated `tests/annotation_tests.rs` and `tests/command_tests.rs` (added `ex_commands_w_q_qbang_and_wq`, verified `/w` is unknown and `Ctrl+S` no longer saves).
+- Verified with `cargo test` (**35 passed, 0 failed, 0 warnings**) and `cargo build --release` (**0 warnings**).

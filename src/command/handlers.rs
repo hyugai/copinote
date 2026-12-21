@@ -1,11 +1,61 @@
 use crate::app::{App, PendingDelete, StatusLevel};
 use crate::command::{Command, parse_command};
 
-/// Parses and executes a raw command line from Command mode.
+/// Parses and executes a raw command line from Command mode (`/...` or `:...`).
 pub fn execute_raw(app: &mut App, input: &str) {
+    if input.trim_start().starts_with(':') {
+        execute_ex(app, input);
+        return;
+    }
     match parse_command(input) {
         Ok(cmd) => execute(app, cmd),
         Err(err) => app.set_status(StatusLevel::Error, err.to_string()),
+    }
+}
+
+/// Executes Vim ex-commands (`:w`, `:q`, `:q!`, `:wq`).
+pub fn execute_ex(app: &mut App, input: &str) {
+    let cmd = input.trim().strip_prefix(':').unwrap_or(input.trim()).trim();
+    match cmd {
+        "" => {}
+        "w" => {
+            app.save_active_editor();
+        }
+        "q" => {
+            if app.active_editor.is_some() {
+                if app.is_dirty() {
+                    app.set_status(
+                        StatusLevel::Error,
+                        "No write since last change (add ! to override)",
+                    );
+                } else {
+                    app.close_right_panel();
+                }
+            } else {
+                app.request_quit();
+            }
+        }
+        "q!" => {
+            if app.active_editor.is_some() {
+                app.force_close_right_panel();
+                app.set_status(StatusLevel::Info, "Discarded unsaved changes");
+            } else {
+                app.should_quit = true;
+            }
+        }
+        "wq" => {
+            if app.active_editor.is_some() {
+                app.save_active_editor();
+                if !app.is_dirty() {
+                    app.close_right_panel();
+                }
+            } else {
+                app.request_quit();
+            }
+        }
+        other => {
+            app.set_status(StatusLevel::Error, format!("Unknown ex command: :{other}"));
+        }
     }
 }
 
@@ -58,16 +108,21 @@ pub fn execute(app: &mut App, cmd: Command) {
             Some(pdf_path) => {
                 app.open_pdf_path(&pdf_path);
             }
-            None => {
-                if let Some((project_slug, dom_slug)) = app.selected_dom_context() {
+            None => match app.selected_entity() {
+                Some(crate::app::EntityRef::Pdf {
+                    project_slug,
+                    dom_slug,
+                    ..
+                }) => {
                     app.open_dom_pdf(&project_slug, &dom_slug);
-                } else {
+                }
+                _ => {
                     app.set_status(
                         StatusLevel::Error,
-                        "Select a DOM/PDF or provide /open <pdf-path>",
+                        "Select a PDF file before running /open",
                     );
                 }
-            }
+            },
         },
         Command::Edit => {
             app.edit_selected_entity();
@@ -85,9 +140,6 @@ pub fn execute(app: &mut App, cmd: Command) {
             };
             let pending = PendingDelete::from_entity(entity);
             app.open_confirm_delete(pending);
-        }
-        Command::Write => {
-            app.save_active_editor();
         }
         Command::Quit => {
             app.request_quit();

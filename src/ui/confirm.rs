@@ -48,23 +48,28 @@ pub fn render_help_popup(frame: &mut Frame) {
 
     let text = "\
 Normal Mode:\n  \
-  j / k         Move down / up\n  \
+  j / k         Move down / up (scroll inside PDF)\n  \
   <n>j / <n>k   Count-prefixed movement\n  \
+  Up / Down     Prev / next page (PDF viewer)\n  \
+  w / b         Next / prev word (PDF annotate mode)\n  \
   gg / G        Jump to top / bottom\n  \
-  l / Enter     Expand node or open PDF\n  \
+  z / +/- / t   Fullscreen / zoom / text (PDF viewer)\n  \
+  l / Right     Expand node or focus chapter preview\n  \
+  Enter         Expand node or open chapter in PDF\n  \
   h             Collapse node or jump to parent\n  \
+  v / Ctrl+q    Visual / Visual-Block (d/x: delete, o: swap)\n  \
   ff            Fuzzy search (Tab/S-Tab: move, Enter: jump)\n  \
   Tab           Cycle focus (skips hidden right panel)\n  \
-  /             Enter Command mode\n  \
-  Esc           Clear pending count or close right panel\n\n\
+  /                 Enter Command mode\n  \
+  :                 Ex command (:w, :q, :q!, :wq)\n  \
+  Esc               Clear pending count or close right panel\n\n\
 Commands:\n  \
   /project <name>   Create project\n  \
-  /pdf [start-dir]  Open external file explorer to pick a PDF\n  \
-  /open [pdf-path]  Open PDF in read-only view\n  \
+  /pdf [start-dir]  Pick PDF and extract DOM + outline chapters\n  \
+  /open [pdf-path]  Open selected PDF in read-only right panel\n  \
   /edit             Edit selected entity in right panel\n  \
   /chapter <title>  Create chapter in selected DOM\n  \
   /del              Delete selected entity (inline confirm)\n  \
-  /w                Save current changes\n  \
   /help             Toggle this overlay\n  \
   /q                Quit\n\n\
 Press Esc, q, or Enter to close.";
