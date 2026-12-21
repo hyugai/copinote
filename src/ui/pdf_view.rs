@@ -78,7 +78,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                     "Halfblocks (low-res) | t: text | COPINOTE_IMAGE_PROTOCOL=sixel".to_owned()
                 } else {
                     format!(
-                        "Proto: {proto_label} {font_w}x{font_h} {tmux_mode} | {view_label} | Up/Dn:pg z:full +/-"
+                        "Proto: {proto_label} {font_w}x{font_h} {tmux_mode} | {view_label} | Up/Dn:pg +/-"
                     )
                 }
             };

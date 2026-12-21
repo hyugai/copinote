@@ -649,7 +649,6 @@ pub struct App {
     pub cached_breadcrumb: String,
     pub right_panel: RightPanelView,
     pub show_preview: bool,
-    pub pdf_fullscreen: bool,
     pub preview_scroll: usize,
     pub right_scroll: usize,
     pub pending_delete: Option<PendingDelete>,
@@ -702,7 +701,6 @@ impl App {
             cached_breadcrumb: "No selection".to_owned(),
             right_panel: RightPanelView::Hidden,
             show_preview: false,
-            pdf_fullscreen: false,
             preview_scroll: 0,
             right_scroll: 0,
             pending_delete: None,
@@ -732,19 +730,6 @@ impl App {
 
     pub fn tmux_passthrough(&self) -> bool {
         self.is_tmux
-    }
-
-    pub fn toggle_pdf_fullscreen(&mut self) {
-        self.pdf_fullscreen = !self.pdf_fullscreen;
-        if let Some(viewer) = self.pdf_viewer.as_mut() {
-            viewer.last_slice_key = None;
-        }
-        let label = if self.pdf_fullscreen {
-            "Fullscreen PDF"
-        } else {
-            "Split view"
-        };
-        self.set_status(StatusLevel::Info, label);
     }
 
     pub fn protocol_label(&self) -> &'static str {
@@ -1838,7 +1823,6 @@ impl App {
     pub fn force_close_right_panel(&mut self) {
         self.right_panel = RightPanelView::Hidden;
         self.show_preview = false;
-        self.pdf_fullscreen = false;
         self.active_editor = None;
         if let Some(viewer) = self.pdf_viewer.as_mut() {
             viewer.annotate.active = false;
@@ -3019,15 +3003,6 @@ impl App {
                 self.pending_f = false;
                 self.count_buffer.clear();
                 self.adjust_pdf_zoom(-(PDF_ZOOM_STEP_PCT as i16));
-            }
-            KeyCode::Char('z')
-                if self.focus == Focus::RightPanel
-                    && matches!(self.right_panel, RightPanelView::OpenDom { .. }) =>
-            {
-                self.pending_g = false;
-                self.pending_f = false;
-                self.count_buffer.clear();
-                self.toggle_pdf_fullscreen();
             }
             KeyCode::Char('g') => {
                 self.pending_f = false;

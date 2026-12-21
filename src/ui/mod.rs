@@ -21,32 +21,28 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         ])
         .split(frame.area());
 
-    if app.pdf_fullscreen && matches!(app.right_panel, RightPanelView::OpenDom { .. }) {
-        right_panel::render(frame, root_chunks[0], app);
-    } else {
-        let left_area = match app.right_panel {
-            RightPanelView::Hidden => root_chunks[0],
-            RightPanelView::OpenDom { .. } | RightPanelView::Edit => {
-                let main_chunks = Layout::default()
-                    .direction(Direction::Horizontal)
-                    .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
-                    .split(root_chunks[0]);
-                right_panel::render(frame, main_chunks[1], app);
-                main_chunks[0]
-            }
-        };
-
-        if app.show_preview {
-            let left_panels = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
-                .split(left_area);
-
-            browser::render(frame, left_panels[0], app);
-            preview::render(frame, left_panels[1], app);
-        } else {
-            browser::render(frame, left_area, app);
+    let left_area = match app.right_panel {
+        RightPanelView::Hidden => root_chunks[0],
+        RightPanelView::OpenDom { .. } | RightPanelView::Edit => {
+            let main_chunks = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
+                .split(root_chunks[0]);
+            right_panel::render(frame, main_chunks[1], app);
+            main_chunks[0]
         }
+    };
+
+    if app.show_preview {
+        let left_panels = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+            .split(left_area);
+
+        browser::render(frame, left_panels[0], app);
+        preview::render(frame, left_panels[1], app);
+    } else {
+        browser::render(frame, left_area, app);
     }
 
     command_bar::render_status_bar(frame, root_chunks[1], app);

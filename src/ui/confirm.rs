@@ -53,7 +53,7 @@ Normal Mode:\n  \
   Up / Down     Prev / next page (PDF viewer)\n  \
   w / b         Next / prev word (PDF annotate mode)\n  \
   gg / G        Jump to top / bottom\n  \
-  z / +/- / t   Fullscreen / zoom / text (PDF viewer)\n  \
+  +/- / t       Zoom / text (PDF viewer)\n  \
   l / Right     Expand node or focus chapter preview\n  \
   Enter         Expand node or open chapter in PDF\n  \
   h             Collapse node or jump to parent\n  \

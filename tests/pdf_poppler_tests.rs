@@ -326,25 +326,12 @@ fn protocol_override_crop_math_and_text_fallback_guard() {
     }
     assert!(screen_sx.contains("Proto: Sixel 8x16 raw"));
     assert!(screen_sx.contains("Fit-Width 100%"));
-    assert!(screen_sx.contains("Up/Dn:pg z:full +/-"));
+    assert!(screen_sx.contains("Up/Dn:pg +/-"));
 
     // w/b in read-only Sixel mode leaves current_bboxes unloaded and word_idx unchanged.
     app_sx.handle_key_event(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
     assert!(app_sx.pdf_viewer.as_ref().unwrap().current_bboxes.is_none());
     assert_eq!(app_sx.pdf_viewer.as_ref().unwrap().annotate.word_idx, 0);
-
-    // z toggles fullscreen PDF mode (expands across full terminal width).
-    app_sx.handle_key_event(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
-    assert!(app_sx.pdf_fullscreen);
-    terminal.draw(|frame| ui::render(frame, &mut app_sx)).unwrap();
-    let full_first: String = (0..110)
-        .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
-        .collect();
-    assert_eq!(full_first.chars().next(), Some('┌'));
-    assert_eq!(full_first.chars().nth(109), Some('┐'));
-    assert!(!full_first.contains("Browser"));
-    app_sx.handle_key_event(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
-    assert!(!app_sx.pdf_fullscreen);
 
     app_sx.pdf_viewer.as_mut().unwrap().invalidate_protocol_cache();
     assert!(app_sx.pdf_viewer.as_ref().unwrap().protocol_cache.is_empty());

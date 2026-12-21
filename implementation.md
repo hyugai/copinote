@@ -418,6 +418,12 @@ Aligned `copinote`'s Ratatui UI/UX with `../copitask` while preserving `copinote
 - Initialized `command_input = "/"` and `command_cursor = 1` at all 4 entry points into `Mode::Command` in `src/app.rs` (Normal mode, Project editor, DOM editor, Chapter editor).
 - Updated `Tab` and `Enter` autocomplete in `src/app.rs` to preserve the leading `/`.
 - Updated `autocomplete_candidate` in `src/command/mod.rs` to require a leading `/`.
+
+### PDF Full-Screen Mode Removed
+
+- Removed `App::pdf_fullscreen`, `toggle_pdf_fullscreen()`, the `z` keybinding, and fullscreen branches from `src/app.rs` (`Tab` / `Esc` / `force_close_right_panel`) and `src/ui/mod.rs`.
+- Removed `z:full` / `Fullscreen` references from `src/ui/pdf_view.rs`, `src/ui/confirm.rs`, and `tests/pdf_poppler_tests.rs`.
+- PDF viewer now always renders in the standard split view layout.
 - Removed the static yellow `/` prefix in `src/ui/command_bar.rs`, rendering `app.command_input` directly in `Color::White` and positioning the cursor at `app.command_cursor`.
 - Updated `tests/command_tests.rs` and `tests/ui_tests.rs` (including assertions for `Color::White` on `/` and deleting `/` with `Backspace`), and verified with `cargo test` (**28 passed, 0 failed, 0 warnings**).
 
