@@ -363,8 +363,27 @@ fn chapter_editor_soft_wraps_long_underlined_quote_with_continuation_gutter() {
         .unwrap();
 
     let screen = buffer_text(&terminal);
-    // Current line in chapter editor has no DarkGray background.
+    // Current line in /edit chapter editor has no DarkGray background.
     assert_ne!(terminal.backend().buffer()[(5, 1)].bg, Color::DarkGray);
+
+    // Current line in Live Note (is_live_note = true) has DarkGray background after the gutter.
+    terminal
+        .draw(|frame| {
+            ui::editor::render_chapter_editor(
+                frame,
+                frame.area(),
+                Style::default(),
+                &ed,
+                true,
+                true,
+            );
+        })
+        .unwrap();
+    let live_buf = terminal.backend().buffer();
+    assert_ne!(live_buf[(1, 1)].bg, Color::DarkGray);
+    assert_eq!(live_buf[(5, 1)].bg, Color::DarkGray);
+    assert_eq!(live_buf[(live_buf.area.width - 2, 1)].bg, Color::DarkGray);
+    assert_ne!(live_buf[(5, 2)].bg, Color::DarkGray);
     let normalized: String = screen
         .lines()
         .map(|l| l.trim_matches(['│', '┌', '┐', '└', '┘', '─']).trim())

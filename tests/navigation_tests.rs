@@ -177,3 +177,56 @@ fn expand_collapse_and_tab_focus_cycling() {
     app.handle_key_event(key(KeyCode::Esc));
     assert_eq!(app.mode, Mode::Normal);
 }
+
+#[test]
+fn enter_on_chapter_locks_browser_tab_toggles_live_and_pdf_esc_returns_to_browser() {
+    let (dir, mut app) = setup_app_with_projects(1);
+    let pdf_path = dir.path().join("paper.pdf");
+    std::fs::write(&pdf_path, b"%PDF-1.4 stub").unwrap();
+    let dom = app
+        .repo()
+        .create_dom_from_pdf("project-01", "Paper", &pdf_path, 3)
+        .unwrap();
+    let ch = app
+        .repo()
+        .create_chapter("project-01", &dom.slug, "Intro")
+        .unwrap();
+    app.expand_project("project-01");
+    app.expand_dom("project-01", &dom.slug);
+    app.reload_tree().unwrap();
+    app.select_chapter("project-01", &dom.slug, &ch.rel_path);
+
+    // Enter on chapter opens PDF, locks browser, and focuses PDF viewer (RightPanel).
+    app.handle_key_event(key(KeyCode::Enter));
+    assert!(app.browser_locked);
+    assert!(app.has_right_panel());
+    assert_eq!(app.focus, Focus::RightPanel);
+
+    // Tab toggles strictly between RightPanel and LiveNote (never Browser).
+    app.handle_key_event(key(KeyCode::Tab));
+    assert_eq!(app.focus, Focus::LiveNote);
+    app.handle_key_event(key(KeyCode::Tab));
+    assert_eq!(app.focus, Focus::RightPanel);
+    app.handle_key_event(key(KeyCode::Tab));
+    assert_eq!(app.focus, Focus::LiveNote);
+
+    // Esc from LiveNote unlocks browser and focuses Browser while keeping PDF open.
+    app.handle_key_event(key(KeyCode::Esc));
+    assert!(!app.browser_locked);
+    assert_eq!(app.focus, Focus::Browser);
+    assert!(app.has_right_panel());
+
+    // Enter again -> Esc from RightPanel also unlocks and returns to Browser.
+    app.select_chapter("project-01", &dom.slug, &ch.rel_path);
+    app.handle_key_event(key(KeyCode::Enter));
+    assert!(app.browser_locked);
+    assert_eq!(app.focus, Focus::RightPanel);
+    app.handle_key_event(key(KeyCode::Esc));
+    assert!(!app.browser_locked);
+    assert_eq!(app.focus, Focus::Browser);
+    assert!(app.has_right_panel());
+
+    // Second Esc from unlocked Browser closes the right panel.
+    app.handle_key_event(key(KeyCode::Esc));
+    assert!(!app.has_right_panel());
+}

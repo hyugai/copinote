@@ -240,7 +240,12 @@ pub fn render_chapter_editor(
         } else {
             Style::default().fg(Color::DarkGray)
         };
-        let t_style = Style::default().fg(Color::White);
+        let highlight_live_line = is_live_note && gutter.is_current;
+        let t_style = if highlight_live_line {
+            Style::default().bg(Color::DarkGray).fg(Color::White)
+        } else {
+            Style::default().fg(Color::White)
+        };
         let sel_style = Style::default().bg(Color::Blue).fg(Color::White);
         let search_style = Style::default().bg(Color::Yellow).fg(Color::Black);
         let active_query = if is_live_note {
@@ -283,7 +288,14 @@ pub fn render_chapter_editor(
             if chunk_text.is_empty() && c_idx == 0 && vis_span.is_some() {
                 spans.push(Span::styled(" ", sel_style));
             } else if vis_span.is_none() && search_matches.is_empty() {
-                spans.push(Span::styled(chunk_text.to_owned(), t_style));
+                let text_out = if highlight_live_line {
+                    let chunk_len = ce.saturating_sub(cs);
+                    let pad = content_width.saturating_sub(chunk_len);
+                    format!("{chunk_text}{}", " ".repeat(pad))
+                } else {
+                    chunk_text.to_owned()
+                };
+                spans.push(Span::styled(text_out, t_style));
             } else {
                 // Render chunk runs grouped by style (Visual > Search match > normal).
                 let mut run_start = cs;

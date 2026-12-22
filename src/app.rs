@@ -10,8 +10,9 @@ use ratatui_image::protocol::Protocol;
 use ratatui_image::{FilterType, Resize};
 
 use crate::command::{autocomplete_candidate, command_takes_args, handlers, suggest_commands};
+use crate::domain::chapter::{remove_underline_quote, remove_underline_references};
 use crate::domain::{
-    ChapterSection, Underline, contains_underline_quote, format_underline_quote,
+    ChapterSection, NormalizedRect, Underline, contains_underline_quote, format_underline_quote,
     normalize_blockquote_text, resolve_chapter_page, slugify,
 };
 use crate::editor::{
@@ -848,6 +849,7 @@ pub struct App {
     pub right_panel: RightPanelView,
     pub right_scroll: usize,
     pub last_opened_chapter: Option<(String, String, String)>,
+    pub browser_locked: bool,
     pub pending_delete: Option<PendingDelete>,
     pub expanded_projects: HashSet<String>,
     pub expanded_notes: HashSet<(String, String)>,
@@ -904,6 +906,7 @@ impl App {
             right_panel: RightPanelView::Hidden,
             right_scroll: 0,
             last_opened_chapter: None,
+            browser_locked: false,
             pending_delete: None,
             expanded_projects: HashSet::new(),
             expanded_notes: HashSet::new(),
@@ -1561,12 +1564,58 @@ impl App {
             return;
         };
 
+        let previous = self
+            .repo
+            .load_annotations(&project_slug, &dom_slug)
+            .ok();
+        let pending_ids: HashSet<&str> = pending
+            .underlines
+            .iter()
+            .map(|u| u.id.as_str())
+            .collect();
+        let removed_underlines: Vec<Underline> = previous
+            .map(|p| {
+                p.underlines
+                    .into_iter()
+                    .filter(|u| !pending_ids.contains(u.id.as_str()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
         if let Err(err) = self
             .repo
             .save_annotations(&project_slug, &dom_slug, &pending)
         {
             self.set_status(StatusLevel::Error, format!("Failed to save annotations: {err}"));
             return;
+        }
+
+        if !removed_underlines.is_empty()
+            && let Ok(dom) = self.repo.load_dom(&project_slug, &dom_slug)
+        {
+            for rel_path in &dom.chapters {
+                let Ok(mut content) = self.repo.load_chapter(&project_slug, &dom_slug, rel_path)
+                else {
+                    continue;
+                };
+                let mut changed = false;
+                for ul in &removed_underlines {
+                    let (updated, count) = remove_underline_references(&content, &ul.id);
+                    if count > 0 {
+                        content = updated;
+                        changed = true;
+                    } else if !ul.quote.trim().is_empty() {
+                        let (updated, q_count) = remove_underline_quote(&content, &ul.quote);
+                        if q_count > 0 {
+                            content = updated;
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    let _ = self.repo.save_chapter(&project_slug, &dom_slug, rel_path, &content);
+                }
+            }
         }
 
         let mut append_err: Option<String> = None;
@@ -1740,6 +1789,98 @@ impl App {
             self.set_status(
                 StatusLevel::Info,
                 format!("Staged underline \"{quote}\" ({saved_id}, :w to save)"),
+            );
+        }
+    }
+
+    /// PDF Visual-mode undo (`d`): stages removal of any annotations on the current page
+    /// overlapping the active visual selection. Changes persist on `:w` (or discard on `:q!`).
+    pub fn remove_underlines_in_selection(&mut self) {
+        let (project_slug, dom_slug, page_num, sel_rects, existing_pending) = {
+            let Some(viewer) = self.pdf_viewer.as_ref() else {
+                return;
+            };
+            if !viewer.annotate.active || viewer.annotate.visual_anchor.is_none() {
+                return;
+            }
+            let Some(page_bboxes) = viewer.current_page_bboxes() else {
+                self.set_status(StatusLevel::Error, "No text layout available for this page");
+                return;
+            };
+            let (rects, _) = viewer.annotate.selection_rects_and_quote(page_bboxes);
+            (
+                viewer.project_slug.clone(),
+                viewer.dom_slug.clone(),
+                viewer.current_page,
+                rects,
+                viewer.pending_annotations.clone(),
+            )
+        };
+
+        if sel_rects.is_empty() {
+            if let Some(viewer) = self.pdf_viewer.as_mut() {
+                viewer.annotate.visual_anchor = None;
+            }
+            self.reload_pdf_page_image();
+            return;
+        }
+
+        let mut annotations = match existing_pending {
+            Some(p) => p,
+            None => match self.repo.load_annotations(&project_slug, &dom_slug) {
+                Ok(a) => a,
+                Err(err) => {
+                    self.set_status(StatusLevel::Error, err.to_string());
+                    return;
+                }
+            },
+        };
+
+        let overlaps = |a: NormalizedRect, b: NormalizedRect| -> bool {
+            const Y_PAD: f64 = 0.015;
+            a.x0 <= b.x1 && a.x1 >= b.x0 && (a.y0 - Y_PAD) <= b.y1 && (a.y1 + Y_PAD) >= b.y0
+        };
+
+        let mut removed_ids = HashSet::new();
+        annotations.underlines.retain(|ul| {
+            if ul.page != page_num {
+                return true;
+            }
+            let hit = ul
+                .rects
+                .iter()
+                .any(|ur| sel_rects.iter().any(|sr| overlaps(*ur, *sr)));
+            if hit {
+                removed_ids.insert(ul.id.clone());
+                false
+            } else {
+                true
+            }
+        });
+
+        let removed_count = removed_ids.len();
+        if let Some(viewer) = self.pdf_viewer.as_mut() {
+            viewer.annotate.visual_anchor = None;
+            if removed_count > 0 {
+                if viewer
+                    .annotate
+                    .active_underline_id
+                    .as_deref()
+                    .is_some_and(|id| removed_ids.contains(id))
+                {
+                    viewer.annotate.active_underline_id = None;
+                }
+                viewer.pending_annotations = Some(annotations);
+                viewer.dirty = true;
+                viewer.annotations_rev = viewer.annotations_rev.wrapping_add(1);
+                viewer.invalidate_protocol_cache();
+            }
+        }
+        self.reload_pdf_page_image();
+        if removed_count > 0 {
+            self.set_status(
+                StatusLevel::Info,
+                format!("Removed {removed_count} annotation(s) (:w to save)"),
             );
         }
     }
@@ -2862,6 +3003,7 @@ impl App {
         self.right_panel = RightPanelView::Hidden;
         self.live_note = None;
         self.last_opened_chapter = None;
+        self.browser_locked = false;
         if let Some(viewer) = self.pdf_viewer.as_mut() {
             viewer.annotate.active = false;
             viewer.pending_annotations = None;
@@ -3560,6 +3702,8 @@ impl App {
             } => {
                 if from_enter {
                     self.open_chapter_in_pdf(&project_slug, &dom_slug, &rel_path, &display_name);
+                    self.browser_locked = true;
+                    self.focus = Focus::RightPanel;
                 }
             }
         }
@@ -4349,19 +4493,26 @@ impl App {
                 if self.has_right_panel() {
                     let has_live = matches!(self.right_panel, RightPanelView::OpenDom { .. })
                         && self.live_note.is_some();
-                    let mut next = self.focus.next();
-                    for _ in 0..3 {
-                        let visible = match next {
-                            Focus::Browser => true,
-                            Focus::LiveNote => has_live,
-                            Focus::RightPanel => self.has_right_panel(),
+                    if self.browser_locked && has_live {
+                        self.focus = match self.focus {
+                            Focus::RightPanel => Focus::LiveNote,
+                            _ => Focus::RightPanel,
                         };
-                        if visible {
-                            break;
+                    } else {
+                        let mut next = self.focus.next();
+                        for _ in 0..3 {
+                            let visible = match next {
+                                Focus::Browser => !self.browser_locked,
+                                Focus::LiveNote => has_live,
+                                Focus::RightPanel => self.has_right_panel(),
+                            };
+                            if visible {
+                                break;
+                            }
+                            next = next.next();
                         }
-                        next = next.next();
+                        self.focus = next;
                     }
-                    self.focus = next;
                 } else {
                     self.focus = Focus::Browser;
                 }
@@ -4375,8 +4526,13 @@ impl App {
                 self.pending_f = false;
                 self.pending_d = false;
                 self.count_buffer.clear();
-                if !had_pending && self.has_right_panel() {
-                    self.close_right_panel();
+                if !had_pending {
+                    if self.browser_locked && self.focus != Focus::Browser {
+                        self.browser_locked = false;
+                        self.focus = Focus::Browser;
+                    } else if self.has_right_panel() {
+                        self.close_right_panel();
+                    }
                 }
             }
             _ => {
@@ -4682,9 +4838,15 @@ impl App {
                 ch.move_up(n);
             }
             KeyCode::Esc => {
+                let had_pending =
+                    ch.pending_g || ch.pending_d || !ch.count_buffer.is_empty();
                 ch.pending_g = false;
                 ch.pending_d = false;
                 ch.count_buffer.clear();
+                if !had_pending && self.browser_locked {
+                    self.browser_locked = false;
+                    self.focus = Focus::Browser;
+                }
             }
             _ => {
                 ch.pending_g = false;
@@ -5183,6 +5345,15 @@ impl App {
                     viewer.annotate.toggle_visual();
                 }
                 self.reload_pdf_page_image();
+                true
+            }
+            KeyCode::Char('d')
+                if self
+                    .pdf_viewer
+                    .as_ref()
+                    .is_some_and(|v| v.annotate.visual_anchor.is_some()) =>
+            {
+                self.remove_underlines_in_selection();
                 true
             }
             KeyCode::Char('u') => {

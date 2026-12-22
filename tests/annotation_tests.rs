@@ -634,3 +634,88 @@ fn open_pdf_shows_live_note_with_normal_insert_and_i_enters_pdf_insert_mode() {
         .unwrap();
     assert!(saved.contains("Quick note"));
 }
+
+#[test]
+fn pdf_visual_d_undoes_overlapping_annotations_staged_and_persisted() {
+    let (dir, mut app) = setup_mock_app();
+    execute_raw(&mut app, "/project Reading");
+    let pdf_path = dir.path().join("paper.pdf");
+    fs::write(&pdf_path, b"%PDF-1.4 mock").unwrap();
+    execute_raw(&mut app, &format!("/open {}", pdf_path.display()));
+    execute_raw(&mut app, "/chapter Notes");
+    app.open_dom_pdf("reading", "paper");
+    app.pdf_goto_page(2);
+    app.focus = Focus::RightPanel;
+
+    // Enter PDF annotate mode and underline "Consensus requires" (row 0, words 0..=1).
+    app.handle_key_event(key(KeyCode::Char('i')));
+    app.handle_key_event(key(KeyCode::Char('v')));
+    app.handle_key_event(key(KeyCode::Char('l')));
+    app.handle_key_event(key(KeyCode::Char('u')));
+    // Also underline a separate word on the next line ("fault tolerance" -> stays untouched).
+    app.handle_key_event(key(KeyCode::Char('j')));
+    app.handle_key_event(key(KeyCode::Char('h')));
+    app.handle_key_event(key(KeyCode::Char('u')));
+    execute_raw(&mut app, ":w");
+
+    let anns_before = app.repo().load_annotations("reading", "paper").unwrap();
+    assert_eq!(anns_before.underlines.len(), 2);
+    let kept_quote = anns_before.underlines[1].quote.clone();
+    let ch_before = app
+        .repo()
+        .load_chapter("reading", "paper", "chapters/paper.md")
+        .unwrap();
+    assert!(ch_before.contains("> Consensus requires"));
+
+    // Move back up to row 0, select visually across "Consensus", and press `d` to undo.
+    app.handle_key_event(key(KeyCode::Char('k')));
+    app.handle_key_event(key(KeyCode::Char('v')));
+    app.handle_key_event(key(KeyCode::Char('l')));
+    app.handle_key_event(key(KeyCode::Char('d')));
+
+    // Removal is staged in memory; disk still has both underlines until :w.
+    assert!(app.pdf_viewer.as_ref().unwrap().dirty);
+    assert!(app.pdf_viewer.as_ref().unwrap().annotate.visual_anchor.is_none());
+    assert_eq!(
+        app.pdf_viewer
+            .as_ref()
+            .unwrap()
+            .pending_annotations
+            .as_ref()
+            .unwrap()
+            .underlines
+            .len(),
+        1
+    );
+    assert_eq!(
+        app.repo().load_annotations("reading", "paper").unwrap().underlines.len(),
+        2
+    );
+
+    // :q! discards staged removal.
+    execute_raw(&mut app, ":q!");
+    assert_eq!(
+        app.repo().load_annotations("reading", "paper").unwrap().underlines.len(),
+        2
+    );
+
+    // Re-open, select row 0 again, press `d`, and :w persists removal + strips chapter quote.
+    app.open_dom_pdf("reading", "paper");
+    app.pdf_goto_page(2);
+    app.focus = Focus::RightPanel;
+    app.handle_key_event(key(KeyCode::Char('i')));
+    app.handle_key_event(key(KeyCode::Char('v')));
+    app.handle_key_event(key(KeyCode::Char('l')));
+    app.handle_key_event(key(KeyCode::Char('d')));
+    execute_raw(&mut app, ":w");
+
+    let anns_after = app.repo().load_annotations("reading", "paper").unwrap();
+    assert_eq!(anns_after.underlines.len(), 1);
+    assert_eq!(anns_after.underlines[0].quote, kept_quote);
+    let ch_after = app
+        .repo()
+        .load_chapter("reading", "paper", "chapters/paper.md")
+        .unwrap();
+    assert!(!ch_after.contains("> Consensus requires"));
+    assert!(ch_after.contains(&format!("> {kept_quote}")));
+}

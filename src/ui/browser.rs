@@ -57,7 +57,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     } else {
         Style::default().fg(Color::Cyan)
     };
-    let title = if !active {
+    let title = if app.browser_locked {
+        " Browser (Locked) "
+    } else if !active {
         " Browser "
     } else {
         match app.mode {

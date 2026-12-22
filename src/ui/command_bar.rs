@@ -129,7 +129,7 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
                 "  |  i/a/o: insert  v/Ctrl+Q: visual  f/F: search  :w/:q/:wq  Esc: browser"
             }
             Mode::Normal if is_annotating => {
-                "  |  h/j/k/l: span  v: visual  u: underline  c: cite  Esc: read-only"
+                "  |  h/j/k/l: span  v: visual  u: underline  d: undo  c: cite  Esc: read-only"
             }
             Mode::Normal if app.has_right_panel() => {
                 "  |  j/k: move  h/l: fold  v/Ctrl+Q: visual  Tab: panel  Esc: close  /: cmd"

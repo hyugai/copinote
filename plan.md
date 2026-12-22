@@ -95,6 +95,9 @@
             - select
             - block
             - delete
+            - undo
+                - effective for pdf
+                - delete any annotations if they exist under selection
 
         - Insert
             - effective for
@@ -102,6 +105,8 @@
                     - Vim-like Insert mode
                 - pdf
                     - underline
+
+- when press Enter on a chapter inside browser, the browser should be blocked. Tab only switches between live preview and pdf viewer, Esc will help focus back to only the browser
 
 - /edit enter modes for that entity
     - Vim Normal

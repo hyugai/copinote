@@ -882,3 +882,24 @@ Updated to match the revised `plan.md` spec (`contain underlined texts only from
   2. Otherwise, when exiting a `RightEditor::Chapter`, calls `open_chapter_in_pdf()` to open the chapter's attached PDF.
   3. Otherwise (standalone/nested `Note` with no opened chapter, or closing PDF viewer/Project/DOM directly), closes to `RightPanelView::Hidden`.
 - Added `exiting_note_or_chapter_edit_restores_last_opened_chapter_or_attached_pdf` in `tests/command_tests.rs`.
+
+### Live Note Selected-Line Background
+
+- Restored `Color::DarkGray` background (with `Color::White` foreground) on the currently selected line in `render_chapter_editor()` (`src/ui/editor.rs`) when `is_live_note == true`, padded to full `content_width` after the line-number gutter (gutter itself stays unhighlighted).
+- `/edit` right-panel editors (`Chapter`, `Note`, `Dom`, `Project`) remain without a selected-line background.
+- Extended `chapter_editor_soft_wraps_long_underlined_quote_with_continuation_gutter` in `tests/ui_tests.rs`.
+
+### PDF Visual-Mode Undo (`d`)
+
+- Added `App::remove_underlines_in_selection()` (`src/app.rs`) wired to `d` when `viewer.annotate.visual_anchor.is_some()`.
+- Removes any annotations on the current page overlapping the visual selection (with `0.015` vertical tolerance for thin baseline strokes), staged in memory (`pending_annotations`, `dirty = true`).
+- Updated `save_pending_pdf_annotations()` to strip chapter quotes / legacy `copinote://ul/<id>` links for annotations removed since the last save; `:q!` discards staged removals cleanly.
+- Updated PDF annotate status bar hint (`src/ui/command_bar.rs`) and added `pdf_visual_d_undoes_overlapping_annotations_staged_and_persisted` (`tests/annotation_tests.rs`).
+
+### Browser Lock on Chapter `Enter`
+
+- Added `browser_locked: bool` on `App` (`src/app.rs`), cleared in `force_close_right_panel()` when closing to `Hidden`.
+- Pressing `Enter` on a chapter inside Browser (`expand_or_open_current()`) opens the chapter PDF, sets `browser_locked = true`, and focuses `Focus::RightPanel`.
+- While `browser_locked` is `true`, `Tab` toggles strictly between `Focus::RightPanel` (PDF viewer) and `Focus::LiveNote` (live preview), skipping `Focus::Browser`.
+- Pressing `Esc` from `RightPanel` or `LiveNote` (with no pending count/prefix) unlocks (`browser_locked = false`) and focuses `Focus::Browser` without closing the right panel; a second `Esc` from `Browser` closes it normally.
+- Displayed `" Browser (Locked) "` in `src/ui/browser.rs` while locked, and added `enter_on_chapter_locks_browser_tab_toggles_live_and_pdf_esc_returns_to_browser` in `tests/navigation_tests.rs`.
