@@ -11,19 +11,20 @@ use ratatui_image::{FilterType, Resize};
 
 use crate::command::{autocomplete_candidate, command_takes_args, handlers, suggest_commands};
 use crate::domain::{
-    Underline, format_underline_quote, resolve_chapter_page,
+    ChapterSection, Underline, format_underline_quote, resolve_chapter_page, slugify,
 };
 use crate::editor::{
     ChapterEditor, DomEditor, EditorVisualKind, PdfAnnotateState, ProjectEditor, RightEditor,
 };
 use crate::error::Result;
 use crate::pdf::cache::{
-    DEFAULT_RENDER_DPI, get_or_extract_page_bboxes, get_or_render_page,
+    DEFAULT_RENDER_DPI, clear_rendered_page_pngs, get_or_extract_outline,
+    get_or_extract_page_bboxes, get_or_render_page,
 };
 use crate::pdf::overlay::{apply_underlines_into, draw_highlight_rect};
 use crate::pdf::poppler::PopplerBackend;
 use crate::pdf::sixel::{FastSixel, should_use_tmux_passthrough};
-use crate::pdf::{PageBBoxes, PdfBackend};
+use crate::pdf::{OutlineEntry, PageBBoxes, PdfBackend};
 use crate::picker::{FilePicker, PickOutcome, SystemFilePicker};
 use crate::storage::{Repository, fs as storage_fs};
 use image::Rgba;
@@ -58,15 +59,13 @@ impl Mode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
     Browser,
-    Preview,
     RightPanel,
 }
 
 impl Focus {
     pub fn next(self) -> Self {
         match self {
-            Self::Browser => Self::Preview,
-            Self::Preview => Self::RightPanel,
+            Self::Browser => Self::RightPanel,
             Self::RightPanel => Self::Browser,
         }
     }
@@ -74,7 +73,6 @@ impl Focus {
     pub fn label(self) -> &'static str {
         match self {
             Self::Browser => "Browser",
-            Self::Preview => "Preview",
             Self::RightPanel => "Panel",
         }
     }
@@ -114,6 +112,171 @@ pub enum EntityRef {
         rel_path: String,
         display_name: String,
     },
+}
+
+fn outline_to_section(entry: &OutlineEntry) -> ChapterSection {
+    ChapterSection {
+        title: entry.title.clone(),
+        page: entry.page.max(1),
+        children: entry.children.iter().map(outline_to_section).collect(),
+    }
+}
+
+fn is_part_container(entry: &OutlineEntry) -> bool {
+    if entry.children.is_empty() {
+        return false;
+    }
+    let lower = entry.title.trim().to_ascii_lowercase();
+    lower == "part"
+        || lower.starts_with("part ")
+        || lower.starts_with("part\t")
+        || lower.starts_with("part:")
+}
+
+fn is_non_chapter_front_or_back_matter(title: &str) -> bool {
+    let norm: String = title
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || c.is_whitespace())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    matches!(
+        norm.as_str(),
+        "table of contents"
+            | "contents"
+            | "about this edition"
+            | "about the author"
+            | "about the authors"
+            | "preface"
+            | "foreword"
+            | "copyright"
+            | "acknowledgments"
+            | "acknowledgements"
+            | "dedication"
+            | "index"
+            | "cover"
+            | "title page"
+            | "half title"
+            | "colophon"
+            | "errata"
+            | "list of figures"
+            | "list of tables"
+    )
+}
+
+/// Flattens `Part ...` container nodes into their child chapters and skips common
+/// front/back-matter entries. Falls back to the raw outline if filtering would drop everything.
+pub fn extract_chapter_entries(outline: &[OutlineEntry]) -> Vec<ChapterSection> {
+    fn collect<'a>(entries: &'a [OutlineEntry], out: &mut Vec<&'a OutlineEntry>) {
+        for entry in entries {
+            if is_part_container(entry) {
+                collect(&entry.children, out);
+            } else if !is_non_chapter_front_or_back_matter(&entry.title) {
+                out.push(entry);
+            }
+        }
+    }
+
+    let mut filtered = Vec::new();
+    collect(outline, &mut filtered);
+    if filtered.is_empty() {
+        outline.iter().map(outline_to_section).collect()
+    } else {
+        filtered.into_iter().map(outline_to_section).collect()
+    }
+}
+
+fn normalize_quote(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn rects_nearly_equal(
+    a: &[crate::domain::NormalizedRect],
+    b: &[crate::domain::NormalizedRect],
+) -> bool {
+    if a.is_empty() || a.len() != b.len() {
+        return false;
+    }
+    const EPS: f64 = 0.008;
+    a.iter().zip(b.iter()).all(|(ra, rb)| {
+        (ra.x0 - rb.x0).abs() <= EPS
+            && (ra.y0 - rb.y0).abs() <= EPS
+            && (ra.x1 - rb.x1).abs() <= EPS
+            && (ra.y1 - rb.y1).abs() <= EPS
+    })
+}
+
+/// Extracts words from `page` overlapping `rects`. For thin underline strokes (`height < 0.014`
+/// or subtypes `"Underline" | "Squiggly" | "Line" | "Ink"`), extends the vertical match window
+/// upward so words sitting right *above* the baseline stroke are captured cleanly.
+pub fn extract_text_for_rects(
+    page: &PageBBoxes,
+    rects: &[crate::domain::NormalizedRect],
+    subtype: &str,
+) -> String {
+    const X_PAD: f64 = 0.004;
+    const Y_BOT_PAD: f64 = 0.005;
+    const Y_TOP_PAD_THIN: f64 = 0.028;
+    const Y_TOP_PAD_NORM: f64 = 0.004;
+
+    let is_stroke_subtype = matches!(subtype, "Underline" | "Squiggly" | "Line" | "Ink");
+    let mut words = Vec::new();
+    for rect in rects {
+        let thin = is_stroke_subtype || (rect.y1 - rect.y0) < 0.014;
+        let top_pad = if thin { Y_TOP_PAD_THIN } else { Y_TOP_PAD_NORM };
+        let y_lo = rect.y0 - top_pad;
+        let y_hi = rect.y1 + Y_BOT_PAD;
+
+        let mut matching_lines: Vec<(f64, Vec<&str>)> = Vec::new();
+        for line in &page.lines {
+            let line_words: Vec<&str> = line
+                .words
+                .iter()
+                .filter(|word| {
+                    let cx = (word.rect.x0 + word.rect.x1) * 0.5;
+                    let cy = (word.rect.y0 + word.rect.y1) * 0.5;
+                    cx >= rect.x0 - X_PAD && cx <= rect.x1 + X_PAD && cy >= y_lo && cy <= y_hi
+                })
+                .map(|w| w.text.as_str())
+                .collect();
+            if !line_words.is_empty() {
+                let line_mid_y = (line.rect.y0 + line.rect.y1) * 0.5;
+                matching_lines.push((line_mid_y, line_words));
+            }
+        }
+
+        if thin && matching_lines.len() > 1 {
+            // For a thin underline stroke, keep only the closest line sitting above/at the stroke.
+            let target_y = rect.y0;
+            if let Some((_, best)) = matching_lines
+                .into_iter()
+                .min_by(|(ay, _), (by, _)| (target_y - ay).abs().total_cmp(&(target_y - by).abs()))
+            {
+                words.extend(best);
+            }
+        } else {
+            for (_, lw) in matching_lines {
+                words.extend(lw);
+            }
+        }
+    }
+    words.join(" ")
+}
+
+fn chapter_rel_slug(rel_path: &str) -> Option<String> {
+    let file = rel_path.rsplit('/').next()?.strip_suffix(".md")?;
+    let slug = match file.split_once('-') {
+        Some((prefix, rest)) if prefix.chars().all(|c| c.is_ascii_digit()) && !rest.is_empty() => {
+            rest
+        }
+        _ => file,
+    };
+    Some(slug.to_owned())
 }
 
 impl EntityRef {
@@ -648,13 +811,10 @@ pub struct App {
     pub status: Option<StatusMessage>,
     pub cached_breadcrumb: String,
     pub right_panel: RightPanelView,
-    pub show_preview: bool,
-    pub preview_scroll: usize,
     pub right_scroll: usize,
     pub pending_delete: Option<PendingDelete>,
     pub expanded_projects: HashSet<String>,
     pub expanded_doms: HashSet<(String, String)>,
-    pub preview_text: String,
 }
 
 impl App {
@@ -700,13 +860,10 @@ impl App {
             status: None,
             cached_breadcrumb: "No selection".to_owned(),
             right_panel: RightPanelView::Hidden,
-            show_preview: false,
-            preview_scroll: 0,
             right_scroll: 0,
             pending_delete: None,
             expanded_projects: HashSet::new(),
             expanded_doms: HashSet::new(),
-            preview_text: String::new(),
         };
         app.reload_tree()?;
         Ok(app)
@@ -875,7 +1032,19 @@ impl App {
     }
 
     /// Universal `/edit` command: activates the right-panel editor for the selected entity.
+    /// When focused on the open PDF viewer, always enters PDF annotate mode regardless of
+    /// which Browser row (e.g., a Chapter `.md` file) is currently selected.
     pub fn edit_selected_entity(&mut self) {
+        if self.focus == Focus::RightPanel
+            && let RightPanelView::OpenDom {
+                project_slug,
+                dom_slug,
+            } = self.right_panel.clone()
+        {
+            self.enter_pdf_annotate_mode(project_slug, dom_slug);
+            return;
+        }
+
         let Some(entity) = self.selected_entity() else {
             self.set_status(StatusLevel::Error, "No entity selected to edit");
             return;
@@ -940,47 +1109,46 @@ impl App {
                 dom_slug,
                 ..
             } => {
-                let already_open = matches!(self.right_panel, RightPanelView::OpenDom { .. })
-                    && self
-                        .pdf_viewer
-                        .as_ref()
-                        .is_some_and(|v| v.project_slug == project_slug && v.dom_slug == dom_slug);
-                if !already_open {
-                    self.set_status(
-                        StatusLevel::Error,
-                        "Run /open on this PDF before annotating with /edit",
-                    );
-                    return;
-                }
-                self.ensure_current_page_bboxes();
-                if let Some(viewer) = self.pdf_viewer.as_mut() {
-                    if viewer.current_page_is_scanned() {
-                        self.set_status(
-                            StatusLevel::Error,
-                            "Scanned PDF (no text layer): text-snapped underlining unavailable",
-                        );
-                        return;
-                    }
-                    viewer.annotate.active = true;
-                    viewer.display_mode = PdfDisplayMode::Image;
-                    viewer.last_slice_key = None;
-                    if let Some(page) = viewer.current_bboxes.as_ref() {
-                        viewer.annotate.clamp(page);
-                    }
-                }
-                self.right_panel = RightPanelView::OpenDom {
-                    project_slug,
-                    dom_slug,
-                };
-                self.show_preview = true;
-                self.reload_pdf_page_image();
-                self.focus_right_panel();
-                self.set_status(
-                    StatusLevel::Info,
-                    "EDIT [PDF Annotate]: h/j/k/l move, v range, u underline, c cite",
-                );
+                self.enter_pdf_annotate_mode(project_slug, dom_slug);
             }
         }
+    }
+
+    fn enter_pdf_annotate_mode(&mut self, project_slug: String, dom_slug: String) {
+        let already_open = matches!(self.right_panel, RightPanelView::OpenDom { .. })
+            && self
+                .pdf_viewer
+                .as_ref()
+                .is_some_and(|v| v.project_slug == project_slug && v.dom_slug == dom_slug);
+        if !already_open {
+            self.open_dom_pdf(&project_slug, &dom_slug);
+        }
+        self.ensure_current_page_bboxes();
+        if let Some(viewer) = self.pdf_viewer.as_mut() {
+            if viewer.current_page_is_scanned() {
+                self.set_status(
+                    StatusLevel::Error,
+                    "Scanned PDF (no text layer): text-snapped underlining unavailable",
+                );
+                return;
+            }
+            viewer.annotate.active = true;
+            viewer.display_mode = PdfDisplayMode::Image;
+            viewer.last_slice_key = None;
+            if let Some(page) = viewer.current_bboxes.as_ref() {
+                viewer.annotate.clamp(page);
+            }
+        }
+        self.right_panel = RightPanelView::OpenDom {
+            project_slug,
+            dom_slug,
+        };
+        self.reload_pdf_page_image();
+        self.focus_right_panel();
+        self.set_status(
+            StatusLevel::Info,
+            "EDIT [PDF Annotate]: h/j/k/l move, v range, u underline, c cite",
+        );
     }
 
     pub fn save_active_editor(&mut self) {
@@ -1110,6 +1278,68 @@ impl App {
     }
 
     /// Creates or activates an underline for the current word cursor / visual selection in PDF annotate mode.
+    /// Finds the chapter owning `page` using each chapter's YAML `page:` frontmatter:
+    /// picks the latest chapter with `chapter_page <= page`, falling back to the first
+    /// chapter (or last chapter if none declare frontmatter).
+    fn find_chapter_for_page(
+        &self,
+        project_slug: &str,
+        dom_slug: &str,
+        page: usize,
+    ) -> Option<String> {
+        let dom = self.repo.load_dom(project_slug, dom_slug).ok()?;
+        if dom.chapters.is_empty() {
+            return None;
+        }
+        let mut best: Option<(usize, &str)> = None;
+        let mut any_frontmatter = false;
+        for rel in &dom.chapters {
+            if let Ok(md) = self.repo.load_chapter(project_slug, dom_slug, rel)
+                && let Some(ch_page) = crate::domain::parse_chapter_frontmatter_page(&md)
+            {
+                any_frontmatter = true;
+                if ch_page <= page && best.is_none_or(|(bp, _)| ch_page >= bp) {
+                    best = Some((ch_page, rel.as_str()));
+                }
+            }
+        }
+        if let Some((_, rel)) = best {
+            Some(rel.to_owned())
+        } else if any_frontmatter {
+            dom.chapters.first().cloned()
+        } else {
+            dom.chapters.last().cloned()
+        }
+    }
+
+    /// Appends `ul`'s blockquote + `copinote://ul/<id>` link to `chapter_rel` unless that
+    /// underline ID is already referenced in the file. Returns `Ok(true)` if appended.
+    fn append_underline_to_chapter_if_missing(
+        &self,
+        project_slug: &str,
+        dom_slug: &str,
+        chapter_rel: &str,
+        ul: &Underline,
+    ) -> std::result::Result<bool, String> {
+        let mut content = self
+            .repo
+            .load_chapter(project_slug, dom_slug, chapter_rel)
+            .map_err(|e| e.to_string())?;
+        let needle = format!("copinote://ul/{})", ul.id);
+        if content.contains(&needle) {
+            return Ok(false);
+        }
+        if !content.ends_with('\n') {
+            content.push('\n');
+        }
+        content.push('\n');
+        content.push_str(&format_underline_quote(ul.page, &ul.id, &ul.quote));
+        self.repo
+            .save_chapter(project_slug, dom_slug, chapter_rel, &content)
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
     pub fn underline_selection(&mut self) {
         let Some(viewer) = self.pdf_viewer.as_ref() else {
             return;
@@ -1130,13 +1360,10 @@ impl App {
         let project_slug = viewer.project_slug.clone();
         let dom_slug = viewer.dom_slug.clone();
         let page_num = viewer.current_page;
-        let chapter_ref = self
-            .repo
-            .load_dom(&project_slug, &dom_slug)
-            .ok()
-            .and_then(|d| d.chapters.last().cloned());
+        let chapter_ref = self.find_chapter_for_page(&project_slug, &dom_slug, page_num);
 
-        let ul = match Underline::new(page_num, rects, quote.clone(), "yellow", chapter_ref) {
+        let ul = match Underline::new(page_num, rects, quote.clone(), "yellow", chapter_ref.clone())
+        {
             Ok(u) => u,
             Err(err) => {
                 self.set_status(StatusLevel::Error, err.to_string());
@@ -1146,6 +1373,17 @@ impl App {
 
         match self.repo.add_underline(&project_slug, &dom_slug, ul) {
             Ok(saved) => {
+                let mut append_err: Option<String> = None;
+                if let Some(rel) = chapter_ref.as_deref()
+                    && let Err(err) = self.append_underline_to_chapter_if_missing(
+                        &project_slug,
+                        &dom_slug,
+                        rel,
+                        &saved,
+                    )
+                {
+                    append_err = Some(err);
+                }
                 if let Some(v) = self.pdf_viewer.as_mut() {
                     v.annotate.active_underline_id = Some(saved.id.clone());
                     v.annotate.visual_anchor = None;
@@ -1153,16 +1391,29 @@ impl App {
                 }
                 self.reload_pdf_page_image();
                 self.refresh_preview();
-                self.set_status(
-                    StatusLevel::Info,
-                    format!("Underlined \"{quote}\" ({})", saved.id),
-                );
+                if let Some(err) = append_err {
+                    self.set_status(
+                        StatusLevel::Error,
+                        format!("Underlined ({}) but failed to link chapter: {err}", saved.id),
+                    );
+                } else if let Some(rel) = chapter_ref {
+                    self.set_status(
+                        StatusLevel::Info,
+                        format!("Underlined \"{quote}\" -> {rel}"),
+                    );
+                } else {
+                    self.set_status(
+                        StatusLevel::Info,
+                        format!("Underlined \"{quote}\" ({})", saved.id),
+                    );
+                }
             }
             Err(err) => self.set_status(StatusLevel::Error, err.to_string()),
         }
     }
 
-    /// Appends the active underline quote and `copinote://ul/<id>` link to the DOM's last chapter.
+    /// Appends the active underline quote and `copinote://ul/<id>` link to the chapter owning
+    /// the underline's page (no-op if already linked).
     pub fn cite_active_underline_to_chapter(&mut self) {
         let Some(viewer) = self.pdf_viewer.as_ref() else {
             return;
@@ -1189,14 +1440,7 @@ impl App {
             return;
         };
 
-        let dom = match self.repo.load_dom(&project_slug, &dom_slug) {
-            Ok(d) => d,
-            Err(err) => {
-                self.set_status(StatusLevel::Error, err.to_string());
-                return;
-            }
-        };
-        let Some(chapter_rel) = dom.chapters.last().cloned() else {
+        let Some(chapter_rel) = self.find_chapter_for_page(&project_slug, &dom_slug, ul.page) else {
             self.set_status(
                 StatusLevel::Error,
                 "No chapter exists yet — create one with /chapter <title>",
@@ -1204,31 +1448,29 @@ impl App {
             return;
         };
 
-        let mut content = match self.repo.load_chapter(&project_slug, &dom_slug, &chapter_rel) {
-            Ok(c) => c,
-            Err(err) => {
-                self.set_status(StatusLevel::Error, err.to_string());
-                return;
+        match self.append_underline_to_chapter_if_missing(
+            &project_slug,
+            &dom_slug,
+            &chapter_rel,
+            ul,
+        ) {
+            Ok(true) => {
+                self.refresh_preview();
+                self.set_status(
+                    StatusLevel::Info,
+                    format!("Cited {} in {chapter_rel}", ul.id),
+                );
             }
-        };
-        if !content.ends_with('\n') {
-            content.push('\n');
+            Ok(false) => {
+                self.set_status(
+                    StatusLevel::Info,
+                    format!("Already cited {} in {chapter_rel}", ul.id),
+                );
+            }
+            Err(err) => {
+                self.set_status(StatusLevel::Error, err);
+            }
         }
-        content.push('\n');
-        content.push_str(&format_underline_quote(ul.page, &ul.id, &ul.quote));
-
-        if let Err(err) = self
-            .repo
-            .save_chapter(&project_slug, &dom_slug, &chapter_rel, &content)
-        {
-            self.set_status(StatusLevel::Error, err.to_string());
-            return;
-        }
-        self.refresh_preview();
-        self.set_status(
-            StatusLevel::Info,
-            format!("Cited {} in {chapter_rel}", ul.id),
-        );
     }
 
     /// Two-way navigation: jumps from a `copinote://ul/<id>` link to the PDF page and highlights it.
@@ -1320,7 +1562,6 @@ impl App {
             }
         };
 
-        let mut created_chapters = 0usize;
         let dom = match self.repo.find_dom_by_pdf_sha256(&project_slug, &sha256) {
             Ok(Some(existing)) => existing,
             Ok(None) => {
@@ -1336,7 +1577,7 @@ impl App {
                     .and_then(|s| s.to_str())
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or("Untitled Document");
-                let created = match self
+                match self
                     .repo
                     .create_dom_from_pdf(&project_slug, title, &source_path, page_count)
                 {
@@ -1345,36 +1586,7 @@ impl App {
                         self.set_status(StatusLevel::Error, err.to_string());
                         return None;
                     }
-                };
-
-                // Extract top-level PDF outline entries as separate chapter Markdown files,
-                // nesting child entries as `##` subsection headings.
-                let managed_pdf = self.repo.dom_pdf_path(&project_slug, &created);
-                if let Ok(outline) = self.pdf_backend.extract_outline(&managed_pdf) {
-                    for entry in outline {
-                        let subs: Vec<String> = entry
-                            .children
-                            .iter()
-                            .map(|c| c.title.clone())
-                            .collect();
-                        if self
-                            .repo
-                            .create_chapter_with_outline(
-                                &project_slug,
-                                &created.slug,
-                                &entry.title,
-                                Some(entry.page),
-                                &subs,
-                            )
-                            .is_ok()
-                        {
-                            created_chapters += 1;
-                        }
-                    }
                 }
-                self.repo
-                    .load_dom(&project_slug, &created.slug)
-                    .unwrap_or(created)
             }
             Err(err) => {
                 self.set_status(StatusLevel::Error, err.to_string());
@@ -1382,14 +1594,17 @@ impl App {
             }
         };
 
+        // Auto-parse PDF into structured chapter `.md` files (idempotent: keeps existing chapters).
+        let created_count = self.auto_parse_pdf_chapters(&project_slug, &dom.slug);
+
         self.expand_dom(&project_slug, &dom.slug);
         let _ = self.reload_tree();
         self.select_pdf(&project_slug, &dom.slug);
-        if created_chapters > 0 {
+        if created_count > 0 {
             self.set_status(
                 StatusLevel::Info,
                 format!(
-                    "Extracted '{}' ({created_chapters} chapters). Run /open to view.",
+                    "Extracted '{}' ({created_count} chapters created). Run /open to view.",
                     dom.title
                 ),
             );
@@ -1399,7 +1614,348 @@ impl App {
                 format!("Extracted '{}'. Run /open to view.", dom.title),
             );
         }
-        Some((project_slug, dom.slug, created_chapters))
+        Some((project_slug, dom.slug, created_count))
+    }
+
+    /// Auto-parses a DOM's PDF into separate structured chapter Markdown files
+    /// (`chapters/NN-<slug>.md`) organized by sections, subsections, and paragraphs.
+    /// Existing chapters in `dom.toml` matching a section slug are never overwritten.
+    /// When a PDF has no outline bookmarks and no chapters exist yet, creates a single
+    /// fallback chapter covering pages `1..=page_count`.
+    pub fn auto_parse_pdf_chapters(&self, project_slug: &str, dom_slug: &str) -> usize {
+        let Ok(dom) = self.repo.load_dom(project_slug, dom_slug) else {
+            return 0;
+        };
+        let pdf_path = self.repo.dom_pdf_path(project_slug, &dom);
+        let cache_dir = self.repo.dom_cache_dir(project_slug, dom_slug);
+        let page_count = if dom.page_count > 0 {
+            dom.page_count
+        } else {
+            self.pdf_backend.page_count(&pdf_path).unwrap_or(1).max(1)
+        };
+
+        let outline = get_or_extract_outline(self.pdf_backend.as_ref(), &pdf_path, &cache_dir)
+            .unwrap_or_default();
+
+        let has_outline = !outline.is_empty();
+        let sections: Vec<ChapterSection> = if has_outline {
+            extract_chapter_entries(&outline)
+        } else if dom.chapters.is_empty() {
+            vec![ChapterSection {
+                title: dom.title.clone(),
+                page: 1,
+                children: Vec::new(),
+            }]
+        } else {
+            Vec::new()
+        };
+
+        let mut existing_slugs: HashSet<String> = dom
+            .chapters
+            .iter()
+            .filter_map(|rel| chapter_rel_slug(rel))
+            .collect();
+
+        let missing_indices: Vec<(usize, String)> = sections
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, sec)| {
+                let slug = slugify(&sec.title).ok()?;
+                if existing_slugs.contains(&slug) {
+                    None
+                } else {
+                    Some((idx, slug))
+                }
+            })
+            .collect();
+
+        let mut created_count = 0usize;
+        if !missing_indices.is_empty() {
+            let annotations = self.repo.load_annotations(project_slug, dom_slug).ok();
+            for (idx, slug) in missing_indices {
+                if !existing_slugs.insert(slug) {
+                    continue;
+                }
+                let sec = &sections[idx];
+                let start = sec.page.clamp(1, page_count);
+                let end_page = sections
+                    .get(idx + 1)
+                    .map(|next| {
+                        let next_start = next.page.clamp(1, page_count);
+                        if next_start > start {
+                            next_start - 1
+                        } else {
+                            start
+                        }
+                    })
+                    .unwrap_or(page_count);
+
+                if self
+                    .repo
+                    .create_structured_chapter(
+                        project_slug,
+                        dom_slug,
+                        sec,
+                        end_page,
+                        &[],
+                        annotations.as_ref(),
+                    )
+                    .is_ok()
+                {
+                    created_count += 1;
+                }
+            }
+        }
+
+        // Always sync embedded PDF annotations (`/Underline` and `/Highlight`) and repair
+        // any stale `chapter` references, even when all chapter `.md` files already exist.
+        let _ = self.import_embedded_pdf_annotations(project_slug, dom_slug);
+        created_count
+    }
+
+    /// Detects and imports embedded PDF annotations (`/Underline`, `/Highlight`, `/Squiggly`,
+    /// and heuristic horizontal `/Line` / `/Ink` strokes) into `annotations.json` and their
+    /// owning chapter `.md` files (idempotent across re-opens). Also repairs stale `chapter`
+    /// fields on existing underlines using `find_chapter_for_page`.
+    pub fn import_embedded_pdf_annotations(&self, project_slug: &str, dom_slug: &str) -> usize {
+        self.import_embedded_pdf_annotations_report(project_slug, dom_slug)
+            .0
+    }
+
+    /// Same as `import_embedded_pdf_annotations`, also returning scan diagnostics/warnings.
+    pub fn import_embedded_pdf_annotations_report(
+        &self,
+        project_slug: &str,
+        dom_slug: &str,
+    ) -> (usize, crate::pdf::AnnotationScanReport) {
+        let mut empty_report = crate::pdf::AnnotationScanReport::default();
+        let Ok(dom) = self.repo.load_dom(project_slug, dom_slug) else {
+            return (0, empty_report);
+        };
+        let pdf_path = self.repo.dom_pdf_path(project_slug, &dom);
+        let cache_dir = self.repo.dom_cache_dir(project_slug, dom_slug);
+        let Ok(mut annotations) = self.repo.load_annotations(project_slug, dom_slug) else {
+            return (0, empty_report);
+        };
+
+        let mut dirty = false;
+        let mut chapters_by_page = Vec::new();
+        for ul in &annotations.underlines {
+            let owner = self.find_chapter_for_page(project_slug, dom_slug, ul.page);
+            chapters_by_page.push(owner);
+        }
+        for (ul, owner) in annotations.underlines.iter_mut().zip(chapters_by_page) {
+            if owner.is_some() && ul.chapter != owner {
+                ul.chapter = owner;
+                dirty = true;
+            }
+        }
+
+        let report = match self.pdf_backend.extract_annotations_report(&pdf_path) {
+            Ok(r) => r,
+            Err(err) => {
+                empty_report.warning = Some(err.to_string());
+                empty_report
+            }
+        };
+        let mut imported = 0usize;
+
+        for ann in &report.annotations {
+            let quote = if !ann.quote.trim().is_empty() {
+                ann.quote.trim().to_owned()
+            } else if let Ok(Some(page_bboxes)) = get_or_extract_page_bboxes(
+                self.pdf_backend.as_ref(),
+                &pdf_path,
+                &cache_dir,
+                ann.page,
+            ) {
+                extract_text_for_rects(&page_bboxes, &ann.rects, &ann.subtype)
+            } else {
+                String::new()
+            };
+
+            let norm_quote = normalize_quote(&quote);
+            if let Some(existing) = annotations.underlines.iter().find(|u| {
+                u.page == ann.page
+                    && ((!norm_quote.is_empty() && normalize_quote(&u.quote) == norm_quote)
+                        || rects_nearly_equal(&u.rects, &ann.rects))
+            }) {
+                if let Some(rel) = existing.chapter.as_deref() {
+                    let _ = self.append_underline_to_chapter_if_missing(
+                        project_slug,
+                        dom_slug,
+                        rel,
+                        existing,
+                    );
+                }
+                continue;
+            }
+
+            let owner = self.find_chapter_for_page(project_slug, dom_slug, ann.page);
+            let final_quote = if quote.is_empty() {
+                format!("({} on p.{})", ann.subtype, ann.page)
+            } else {
+                quote
+            };
+            let Ok(ul) = Underline::new(
+                ann.page,
+                ann.rects.clone(),
+                final_quote,
+                ann.color.clone(),
+                owner.clone(),
+            ) else {
+                continue;
+            };
+            if let Some(rel) = owner.as_deref() {
+                let _ = self.append_underline_to_chapter_if_missing(
+                    project_slug,
+                    dom_slug,
+                    rel,
+                    &ul,
+                );
+            }
+            annotations.add(ul);
+            dirty = true;
+            imported += 1;
+        }
+
+        if dirty {
+            let _ = self.repo.save_annotations(project_slug, dom_slug, &annotations);
+        }
+        (imported, report)
+    }
+
+    fn resolve_refresh_target(&self) -> Option<(String, String)> {
+        if self.focus == Focus::RightPanel
+            && let RightPanelView::OpenDom {
+                project_slug,
+                dom_slug,
+            } = &self.right_panel
+        {
+            return Some((project_slug.clone(), dom_slug.clone()));
+        }
+        if let Some(ctx) = self.selected_dom_context() {
+            return Some(ctx);
+        }
+        self.pdf_viewer
+            .as_ref()
+            .map(|v| (v.project_slug.clone(), v.dom_slug.clone()))
+    }
+
+    /// `/refresh`: syncs updated bytes from `dom.source_path` (if changed externally),
+    /// clears stale rendered page PNGs, re-scans embedded `/Underline` and `/Highlight`
+    /// annotations, reloads a clean open `ChapterEditor` if affected, and refreshes the viewer.
+    pub fn refresh_active_pdf_annotations(&mut self) {
+        let Some((project_slug, dom_slug)) = self.resolve_refresh_target() else {
+            self.set_status(
+                StatusLevel::Error,
+                "Select or open a PDF before running /refresh",
+            );
+            return;
+        };
+
+        let (source_found, pdf_updated) =
+            match self.repo.sync_dom_pdf_from_source(&project_slug, &dom_slug) {
+                Ok(res) => res,
+                Err(err) => {
+                    self.set_status(StatusLevel::Error, format!("Refresh failed: {err}"));
+                    return;
+                }
+            };
+
+        let cache_dir = self.repo.dom_cache_dir(&project_slug, &dom_slug);
+        if pdf_updated {
+            clear_rendered_page_pngs(&cache_dir);
+        }
+
+        let is_open = self
+            .pdf_viewer
+            .as_ref()
+            .is_some_and(|v| v.project_slug == project_slug && v.dom_slug == dom_slug);
+        if is_open && pdf_updated
+            && let Some(viewer) = self.pdf_viewer.as_mut()
+        {
+            viewer.current_bboxes = None;
+            viewer.invalidate_protocol_cache();
+        }
+
+        let (imported, scan_report) =
+            self.import_embedded_pdf_annotations_report(&project_slug, &dom_slug);
+
+        if is_open && (pdf_updated || imported > 0) {
+            if let Some(viewer) = self.pdf_viewer.as_mut() {
+                viewer.invalidate_protocol_cache();
+            }
+            self.reload_pdf_page_image();
+        }
+
+        let mut skipped_dirty_editor = false;
+        if imported > 0
+            && let Some(RightEditor::Chapter(ch_ed)) = self.active_editor.as_ref()
+            && ch_ed.project_slug == project_slug
+            && ch_ed.dom_slug == dom_slug
+        {
+            if ch_ed.dirty {
+                skipped_dirty_editor = true;
+            } else if let Ok(content) =
+                self.repo
+                    .load_chapter(&ch_ed.project_slug, &ch_ed.dom_slug, &ch_ed.rel_path)
+            {
+                let mut reloaded = ChapterEditor::new(
+                    ch_ed.project_slug.clone(),
+                    ch_ed.dom_slug.clone(),
+                    ch_ed.rel_path.clone(),
+                    &content,
+                );
+                reloaded.row = ch_ed.row.min(reloaded.lines.len().saturating_sub(1));
+                self.active_editor = Some(RightEditor::Chapter(reloaded));
+            }
+        }
+
+        self.refresh_preview();
+
+        let diag_suffix = if imported == 0 {
+            if let Some(warn) = &scan_report.warning {
+                format!(" ({warn})")
+            } else if !scan_report.unhandled_subtypes.is_empty() {
+                let seen: Vec<String> = scan_report
+                    .unhandled_subtypes
+                    .iter()
+                    .map(|(k, v)| format!("{v} {k}"))
+                    .collect();
+                format!(" (seen: {})", seen.join(", "))
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+
+        let msg = if !source_found {
+            if imported > 0 {
+                format!("Source file missing — scanned managed copy ({imported} new annotation(s))")
+            } else {
+                format!("Source file missing — scanned managed copy (no new annotations){diag_suffix}")
+            }
+        } else if pdf_updated && imported > 0 {
+            format!("Refreshed PDF & imported {imported} new annotation(s)")
+        } else if imported > 0 {
+            format!("Imported {imported} new annotation(s)")
+        } else if pdf_updated {
+            format!("Refreshed PDF (no new annotations found){diag_suffix}")
+        } else {
+            format!("No new external annotations found{diag_suffix}")
+        };
+        let level = if imported == 0 && scan_report.warning.is_some() {
+            StatusLevel::Error
+        } else {
+            StatusLevel::Info
+        };
+        if skipped_dirty_editor {
+            self.set_status(level, format!("{msg} (unsaved chapter buffer kept)"));
+        } else {
+            self.set_status(level, msg);
+        }
     }
 
     pub fn open_pdf_path(&mut self, raw_path: &str) {
@@ -1420,6 +1976,8 @@ impl App {
 
         let pdf_path = self.repo.dom_pdf_path(project_slug, &dom);
         let cache_dir = self.repo.dom_cache_dir(project_slug, &dom.slug);
+        // Auto-parse PDF into structured chapter Markdown files on `/open` as well.
+        let created_chapters = self.auto_parse_pdf_chapters(project_slug, &dom.slug);
 
         let sha_mismatch = storage_fs::sha256_file(&pdf_path)
             .map(|h| h != dom.pdf_sha256)
@@ -1487,7 +2045,6 @@ impl App {
             project_slug: project_slug.to_owned(),
             dom_slug: dom.slug.clone(),
         };
-        self.show_preview = true;
         self.focus_right_panel();
 
         if sha_mismatch {
@@ -1495,6 +2052,14 @@ impl App {
                 StatusLevel::Error,
                 format!(
                     "Warning: '{}' SHA-256 changed externally (opened page 1/{page_count})",
+                    dom.title
+                ),
+            );
+        } else if created_chapters > 0 {
+            self.set_status(
+                StatusLevel::Info,
+                format!(
+                    "Opened '{}' (page 1/{page_count}, {created_chapters} chapters parsed)",
                     dom.title
                 ),
             );
@@ -1822,7 +2387,6 @@ impl App {
 
     pub fn force_close_right_panel(&mut self) {
         self.right_panel = RightPanelView::Hidden;
-        self.show_preview = false;
         self.active_editor = None;
         if let Some(viewer) = self.pdf_viewer.as_mut() {
             viewer.annotate.active = false;
@@ -1830,7 +2394,7 @@ impl App {
                 viewer.current_bboxes = None;
             }
         }
-        if matches!(self.focus, Focus::RightPanel | Focus::Preview) {
+        if self.focus == Focus::RightPanel {
             self.focus = Focus::Browser;
         }
     }
@@ -1855,20 +2419,15 @@ impl App {
             }
             EntityRef::Pdf {
                 project_slug,
-                dom_slug,
                 filename,
+                ..
             } => {
                 let p_name = self
                     .repo
                     .load_project(&project_slug)
                     .map(|p| p.name)
-                    .unwrap_or_else(|_| project_slug.clone());
-                let d_title = self
-                    .repo
-                    .load_dom(&project_slug, &dom_slug)
-                    .map(|d| d.title)
-                    .unwrap_or(dom_slug);
-                format!("{p_name} > {d_title} > {filename}")
+                    .unwrap_or(project_slug);
+                format!("{p_name} > {filename}")
             }
             EntityRef::Chapter {
                 project_slug,
@@ -1918,25 +2477,13 @@ impl App {
                 continue;
             };
             for dom in doms {
-                let d_crumb = project.name.clone();
-                if let Some(score) = fuzzy_score(&self.fuzzy_input, &dom.title, &d_crumb) {
-                    out.push(FuzzyMatch {
-                        name: dom.title.clone(),
-                        breadcrumb: d_crumb,
-                        entity: EntityRef::Dom {
-                            project_slug: project.slug.clone(),
-                            slug: dom.slug.clone(),
-                            title: dom.title.clone(),
-                        },
-                        score,
-                    });
-                }
-                let pdf_name = dom.pdf_file.clone();
+                let pdf_name = dom.title.clone();
+                let p_crumb = project.name.clone();
                 let dom_crumb = format!("{} > {}", project.name, dom.title);
-                if let Some(score) = fuzzy_score(&self.fuzzy_input, &pdf_name, &dom_crumb) {
+                if let Some(score) = fuzzy_score(&self.fuzzy_input, &pdf_name, &p_crumb) {
                     out.push(FuzzyMatch {
                         name: pdf_name.clone(),
-                        breadcrumb: dom_crumb.clone(),
+                        breadcrumb: p_crumb,
                         entity: EntityRef::Pdf {
                             project_slug: project.slug.clone(),
                             dom_slug: dom.slug.clone(),
@@ -2027,26 +2574,16 @@ impl App {
                     let d_expanded = self.expanded_doms.contains(&key);
                     nodes.push(BrowserNode {
                         depth: 1,
-                        expandable: true,
+                        expandable: !dom.chapters.is_empty(),
                         expanded: d_expanded,
-                        entity: EntityRef::Dom {
+                        entity: EntityRef::Pdf {
                             project_slug: project.slug.clone(),
-                            slug: dom.slug.clone(),
-                            title: dom.title.clone(),
+                            dom_slug: dom.slug.clone(),
+                            filename: dom.title.clone(),
                         },
                     });
 
                     if d_expanded {
-                        nodes.push(BrowserNode {
-                            depth: 2,
-                            expandable: false,
-                            expanded: false,
-                            entity: EntityRef::Pdf {
-                                project_slug: project.slug.clone(),
-                                dom_slug: dom.slug.clone(),
-                                filename: dom.pdf_file.clone(),
-                            },
-                        });
                         for rel_path in dom.chapters {
                             let display_name = rel_path
                                 .rsplit('/')
@@ -2132,81 +2669,6 @@ impl App {
 
     pub fn refresh_preview(&mut self) {
         self.cached_breadcrumb = self.target_breadcrumb();
-        self.preview_scroll = 0;
-        self.preview_text = match self.selected_entity() {
-            None => "No projects yet.\n\nUse /project <name> to create your first project."
-                .to_owned(),
-            Some(EntityRef::Project { slug, name }) => match self.repo.load_project(&slug) {
-                Ok(project) => {
-                    let dom_count = self
-                        .repo
-                        .list_doms(&slug)
-                        .map(|doms| doms.len())
-                        .unwrap_or(0);
-                    let desc = if project.description.is_empty() {
-                        "(no description)"
-                    } else {
-                        project.description.as_str()
-                    };
-                    format!(
-                        "Project: {name}\nSlug: {slug}\nDOMs: {dom_count}\n\n{desc}\n\nPath: {}",
-                        self.repo.project_dir(&slug).display()
-                    )
-                }
-                Err(err) => format!("Failed to load project: {err}"),
-            },
-            Some(EntityRef::Dom {
-                project_slug, slug, ..
-            }) => match self.repo.load_dom(&project_slug, &slug) {
-                Ok(dom) => {
-                    let ul_count = self
-                        .repo
-                        .load_annotations(&project_slug, &slug)
-                        .map(|a| a.underlines.len())
-                        .unwrap_or(0);
-                    format!(
-                        "DOM: {}\nSlug: {}\nPDF: {} ({} pages)\nChapters: {}\nUnderlines: {}\n\nSource: {}",
-                        dom.title,
-                        dom.slug,
-                        dom.pdf_file,
-                        dom.page_count,
-                        dom.chapters.len(),
-                        ul_count,
-                        dom.source_path
-                    )
-                }
-                Err(err) => format!("Failed to load DOM: {err}"),
-            },
-            Some(EntityRef::Pdf {
-                project_slug,
-                dom_slug,
-                filename,
-            }) => match self.repo.load_dom(&project_slug, &dom_slug) {
-                Ok(dom) => {
-                    let ul_count = self
-                        .repo
-                        .load_annotations(&project_slug, &dom_slug)
-                        .map(|a| a.underlines.len())
-                        .unwrap_or(0);
-                    format!(
-                        "PDF: {filename} (read-only)\nPages: {}\nSHA-256: {}...\nUnderlines: {}\n\nRun /open to view, /edit to annotate.",
-                        dom.page_count,
-                        &dom.pdf_sha256[..dom.pdf_sha256.len().min(12)],
-                        ul_count
-                    )
-                }
-                Err(err) => format!("Failed to load PDF metadata: {err}"),
-            },
-            Some(EntityRef::Chapter {
-                project_slug,
-                dom_slug,
-                rel_path,
-                ..
-            }) => self
-                .repo
-                .load_chapter(&project_slug, &dom_slug, &rel_path)
-                .unwrap_or_else(|err| format!("Failed to load chapter: {err}")),
-        };
     }
 
     pub fn clamp_cursor(&mut self) {
@@ -2235,9 +2697,6 @@ impl App {
                 let max_idx = self.nodes.len() - 1;
                 self.cursor = self.cursor.saturating_add(count).min(max_idx);
                 self.refresh_preview();
-            }
-            Focus::Preview => {
-                self.preview_scroll = self.preview_scroll.saturating_add(count);
             }
             Focus::RightPanel => {
                 if matches!(self.right_panel, RightPanelView::OpenDom { .. })
@@ -2277,9 +2736,6 @@ impl App {
                 self.cursor = self.cursor.saturating_sub(count);
                 self.refresh_preview();
             }
-            Focus::Preview => {
-                self.preview_scroll = self.preview_scroll.saturating_sub(count);
-            }
             Focus::RightPanel => {
                 if matches!(self.right_panel, RightPanelView::OpenDom { .. })
                     && let Some(viewer) = self.pdf_viewer.as_mut()
@@ -2316,7 +2772,6 @@ impl App {
                 self.cursor = 0;
                 self.refresh_preview();
             }
-            Focus::Preview => self.preview_scroll = 0,
             Focus::RightPanel => {
                 if matches!(self.right_panel, RightPanelView::OpenDom { .. }) {
                     let at_top = self
@@ -2346,9 +2801,6 @@ impl App {
                     self.cursor = self.nodes.len() - 1;
                     self.refresh_preview();
                 }
-            }
-            Focus::Preview => {
-                self.preview_scroll = self.preview_text.lines().count().saturating_sub(1);
             }
             Focus::RightPanel => {
                 if matches!(self.right_panel, RightPanelView::OpenDom { .. })
@@ -2393,17 +2845,42 @@ impl App {
         };
         match entity {
             EntityRef::Project { slug, .. } => {
-                self.expanded_projects.insert(slug);
+                if from_enter {
+                    if !self.expanded_projects.remove(&slug) {
+                        self.expanded_projects.insert(slug);
+                    }
+                } else {
+                    self.expanded_projects.insert(slug);
+                }
                 let _ = self.reload_tree();
             }
             EntityRef::Dom {
                 project_slug, slug, ..
             } => {
-                self.expanded_doms.insert((project_slug, slug));
+                let key = (project_slug, slug);
+                if from_enter {
+                    if !self.expanded_doms.remove(&key) {
+                        self.expanded_doms.insert(key);
+                    }
+                } else {
+                    self.expanded_doms.insert(key);
+                }
                 let _ = self.reload_tree();
             }
-            EntityRef::Pdf { .. } => {
-                self.set_status(StatusLevel::Info, "Run /open to view this PDF");
+            EntityRef::Pdf {
+                project_slug,
+                dom_slug,
+                ..
+            } => {
+                let key = (project_slug, dom_slug);
+                if from_enter {
+                    if !self.expanded_doms.remove(&key) {
+                        self.expanded_doms.insert(key);
+                    }
+                } else {
+                    self.expanded_doms.insert(key);
+                }
+                let _ = self.reload_tree();
             }
             EntityRef::Chapter {
                 project_slug,
@@ -2413,9 +2890,6 @@ impl App {
             } => {
                 if from_enter {
                     self.open_chapter_in_pdf(&project_slug, &dom_slug, &rel_path, &display_name);
-                } else {
-                    self.show_preview = true;
-                    self.focus = Focus::Preview;
                 }
             }
         }
@@ -2445,9 +2919,10 @@ impl App {
                 .is_some_and(|v| v.project_slug == project_slug && v.dom_slug == dom_slug);
         if !already_open {
             self.open_dom_pdf(project_slug, dom_slug);
+            self.select_chapter(project_slug, dom_slug, rel_path);
         }
         self.pdf_goto_page(target_page);
-        self.focus_right_panel();
+        self.focus = Focus::Browser;
 
         let total = self
             .pdf_viewer
@@ -2490,22 +2965,20 @@ impl App {
                 project_slug,
                 dom_slug,
                 ..
+            } => {
+                if !self.expanded_doms.remove(&(project_slug.clone(), dom_slug)) {
+                    // Jump back to parent project if chapters are already collapsed.
+                    self.select_project(&project_slug);
+                } else {
+                    let _ = self.reload_tree();
+                }
             }
-            | EntityRef::Chapter {
+            EntityRef::Chapter {
                 project_slug,
                 dom_slug,
                 ..
             } => {
-                if let Some(idx) = self.nodes.iter().position(|n| {
-                    matches!(
-                        &n.entity,
-                        EntityRef::Dom { project_slug: p, slug: d, .. }
-                        if p == &project_slug && d == &dom_slug
-                    )
-                }) {
-                    self.cursor = idx;
-                    self.refresh_preview();
-                }
+                self.select_pdf(&project_slug, &dom_slug);
             }
         }
     }
@@ -2802,10 +3275,6 @@ impl App {
     fn handle_normal_key(&mut self, key: KeyEvent) {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
-                KeyCode::Char('c') => {
-                    self.should_quit = true;
-                    return;
-                }
                 KeyCode::Char('d') => {
                     self.pending_g = false;
                     self.count_buffer.clear();
@@ -3004,6 +3473,12 @@ impl App {
                 self.count_buffer.clear();
                 self.adjust_pdf_zoom(-(PDF_ZOOM_STEP_PCT as i16));
             }
+            KeyCode::Char('q') => {
+                self.pending_g = false;
+                self.pending_f = false;
+                self.count_buffer.clear();
+                self.request_quit();
+            }
             KeyCode::Char('g') => {
                 self.pending_f = false;
                 if self.pending_g {
@@ -3069,19 +3544,11 @@ impl App {
                 self.pending_g = false;
                 self.pending_f = false;
                 self.count_buffer.clear();
-                let mut next = self.focus.next();
-                for _ in 0..3 {
-                    let visible = match next {
-                        Focus::Browser => true,
-                        Focus::Preview => self.show_preview,
-                        Focus::RightPanel => self.has_right_panel(),
-                    };
-                    if visible {
-                        break;
-                    }
-                    next = next.next();
+                if self.has_right_panel() {
+                    self.focus = self.focus.next();
+                } else {
+                    self.focus = Focus::Browser;
                 }
-                self.focus = next;
             }
             KeyCode::Esc => {
                 let had_pending =
@@ -3089,15 +3556,8 @@ impl App {
                 self.pending_g = false;
                 self.pending_f = false;
                 self.count_buffer.clear();
-                if !had_pending {
-                    if self.has_right_panel() {
-                        self.close_right_panel();
-                    } else if self.show_preview {
-                        self.show_preview = false;
-                        if self.focus == Focus::Preview {
-                            self.focus = Focus::Browser;
-                        }
-                    }
+                if !had_pending && self.has_right_panel() {
+                    self.close_right_panel();
                 }
             }
             _ => {

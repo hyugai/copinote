@@ -12,15 +12,53 @@ pub struct Chapter {
     pub content: String,
 }
 
+/// A recursive outline section used to generate structured chapter Markdown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChapterSection {
+    pub title: String,
+    pub page: usize,
+    pub children: Vec<ChapterSection>,
+}
+
+/// Groups raw extracted text lines into clean Markdown paragraphs separated by blank lines.
+pub fn extract_paragraphs(lines: &[&str]) -> Vec<String> {
+    let mut paragraphs = Vec::new();
+    let mut buf: Vec<&str> = Vec::new();
+
+    let flush = |buf: &mut Vec<&str>, out: &mut Vec<String>| {
+        if buf.is_empty() {
+            return;
+        }
+        let joined = buf
+            .drain(..)
+            .flat_map(|l| l.split_whitespace())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let trimmed = joined.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_owned());
+        }
+    };
+
+    for line in lines {
+        let t = line.trim();
+        if t.is_empty() {
+            flush(&mut buf, &mut paragraphs);
+        } else {
+            buf.push(t);
+        }
+    }
+    flush(&mut buf, &mut paragraphs);
+    paragraphs
+}
+
 impl Chapter {
     pub fn new(index: usize, title: impl Into<String>) -> Result<Self, DomainError> {
         let title = title.into();
         let trimmed = title.trim().to_owned();
         let slug = slugify(&trimmed)?;
         let rel_path = format!("{CHAPTERS_DIR_NAME}/{index:02}-{slug}.md");
-        let content = format!(
-            "# {trimmed}\n\n## Section\n\n### Subsection\n\nParagraph annotation.\n"
-        );
+        let content = format!("# {trimmed}\n");
 
         Ok(Self {
             rel_path,
@@ -30,31 +68,49 @@ impl Chapter {
     }
 
     /// Creates a chapter Markdown file with optional YAML `page:` frontmatter
-    /// and subsection `##` headings extracted from a PDF outline.
+    /// and title only (user-underlined quotes are appended as created).
     pub fn new_with_outline(
         index: usize,
         title: impl Into<String>,
         page: Option<usize>,
-        subsections: &[String],
+        _subsections: &[String],
     ) -> Result<Self, DomainError> {
-        let title = title.into();
-        let trimmed = title.trim().to_owned();
+        let section = ChapterSection {
+            title: title.into(),
+            page: page.unwrap_or(1).max(1),
+            children: Vec::new(),
+        };
+        Self::new_structured(index, &section, section.page, &[], None)
+    }
+
+    /// Creates an underline-only chapter Markdown file containing YAML `page:` frontmatter,
+    /// `# <Title>`, and any existing user underlines in `section.page..=end_page`.
+    /// No PDF body paragraphs or placeholder sections are emitted.
+    pub fn new_structured(
+        index: usize,
+        section: &ChapterSection,
+        end_page: usize,
+        _page_texts: &[String],
+        annotations: Option<&crate::domain::AnnotationsFile>,
+    ) -> Result<Self, DomainError> {
+        let trimmed = section.title.trim().to_owned();
         let slug = slugify(&trimmed)?;
         let rel_path = format!("{CHAPTERS_DIR_NAME}/{index:02}-{slug}.md");
 
-        let mut content = String::new();
-        if let Some(p) = page.filter(|&p| p > 0) {
-            content.push_str(&format!("---\npage: {p}\n---\n\n"));
-        }
-        content.push_str(&format!("# {trimmed}\n"));
-        if subsections.is_empty() {
-            content.push_str("\n## Section\n\n### Subsection\n\nParagraph annotation.\n");
-        } else {
-            for sub in subsections {
-                let s = sub.trim();
-                if !s.is_empty() {
-                    content.push_str(&format!("\n## {s}\n"));
-                }
+        let ch_start = section.page.max(1);
+        let ch_end = end_page.max(ch_start);
+
+        let mut content = format!("---\npage: {ch_start}\n---\n\n# {trimmed}\n");
+
+        if let Some(ann) = annotations {
+            let matching: Vec<_> = ann
+                .underlines
+                .iter()
+                .filter(|ul| ul.page >= ch_start && ul.page <= ch_end)
+                .collect();
+            for ul in matching {
+                content.push('\n');
+                content.push_str(&format_underline_quote(ul.page, &ul.id, &ul.quote));
             }
         }
 

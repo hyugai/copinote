@@ -42,6 +42,26 @@ fn discovers_repo_root_from_nested_directory() {
 }
 
 #[test]
+fn resolves_xdg_storage_root_precedence() {
+    let dir = TempDir::new().unwrap();
+    let xdg_home = dir.path().join("xdg_home");
+    let xdg_data = dir.path().join("xdg_data");
+    let home = dir.path().join("home");
+
+    let cfg = Config::from_env_values(Some(&xdg_home), Some(&xdg_data), Some(&home), dir.path());
+    assert_eq!(cfg.storage_root, xdg_home.join("copinote"));
+
+    let cfg = Config::from_env_values(None, Some(&xdg_data), Some(&home), dir.path());
+    assert_eq!(cfg.storage_root, xdg_data.join("copinote"));
+
+    let cfg = Config::from_env_values(None, None, Some(&home), dir.path());
+    assert_eq!(cfg.storage_root, home.join(".local/share/copinote"));
+
+    let cfg = Config::from_env_values(None, None, None, dir.path());
+    assert_eq!(cfg.storage_root, dir.path().join(".copinote"));
+}
+
+#[test]
 fn slugify_handles_punctuation_and_spaces() {
     assert_eq!(slugify("Distributed Systems 101!").unwrap(), "distributed-systems-101");
     assert_eq!(slugify("  Raft: Paper (2014) ").unwrap(), "raft-paper-2014");

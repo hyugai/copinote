@@ -67,7 +67,7 @@ fn restore_terminal() {
 
 fn main() -> anyhow::Result<()> {
     let cwd = env::current_dir()?;
-    let config = Config::discover_from(cwd);
+    let config = Config::from_xdg(cwd);
     let repo = Repository::init(config)?;
     let mut app = App::new(repo)?;
 

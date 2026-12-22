@@ -6,29 +6,24 @@
 # expected features
 - hierarchical structure with below entities
     - project
-    - DOM
-        - metadata as a directory:
-            - pdf file itself
-            - chapters as separate markdown files
-                - press <Enter> on chapter md file help go to that chapter in pdf file
-                - annotation 
-                    - clear separation (sections, subsections, paragraph)
+    - pdf 
+        - chapters as separate markdown files
+            - contain underlined texts only from user
+            - logical link to respective chapter
 
 - CRUD operations via `/<command>` (press / to enter `Command mode` + input component at the bottom + `copitask` as for UI/UX)
     - create
         - /project
         - /pdf 
-            - open a external file explorer (like dolphin, or default one of system)
-            - extract pdf file to DOM
+            - choose a pdf file via file browser
+            - parse pdf entity
     - read
         - /open
-            - effective for pdf files only
-            - read-only mode
+            - effective for `pdf`
             - split into 2 panels
                 - left: 
-                    - browser (project and DOM)
-                    - live preview
-                - right: live pdf file with following features
+                    - browser
+                - right: pdf viewer with Vim-style
                     - rendered images
                     - scrolling
                     - underline
@@ -41,12 +36,14 @@
             - right panel 
 
 - storage
-    - tests
-        - create repo-root/.copinote/ dir for testing first
+    - local
+        - $XDG_HOME/copinote
 
 # expected UI/UX
 - Vim style
-    - apply both app, left and right panel
+    - effective
+        - app
+        - left/right panel
     - mode
         - Normal
             - browsing with j/k movement
@@ -69,5 +66,3 @@
 # expected techstack
 - TUI
     - Ratatui
-
-# tests

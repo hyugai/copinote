@@ -6,11 +6,11 @@ pub const COMMAND_SPECS: &[(&str, &str)] = &[
     ("project <name>", "Create a new project"),
     ("pdf [start-dir]", "Open external file explorer to pick a PDF"),
     ("open [pdf-path]", "Open PDF in read-only view (creates/reuses DOM)"),
+    ("refresh", "Sync & detect external PDF underlines/highlights"),
     ("edit", "Edit selected entity in right panel"),
     ("chapter <title>", "Add a new chapter markdown file"),
     ("del", "Delete selected entity (or active underline)"),
     ("help", "Toggle keybindings & command help"),
-    ("q", "Quit copinote"),
 ];
 
 /// Returns matching `(usage, description)` entries for the current Command mode prefix,
@@ -76,10 +76,10 @@ pub enum Command {
     Project { name: String },
     Pdf { start_dir: Option<String> },
     Open { path: Option<String> },
+    Refresh,
     Edit,
     Chapter { title: String },
     Del,
-    Quit,
     Help,
 }
 
@@ -138,6 +138,15 @@ pub fn parse_command(input: &str) -> Result<Command, CommandError> {
                 Some(rest.to_owned())
             },
         }),
+        "refresh" => {
+            if !rest.is_empty() {
+                return Err(CommandError::UnexpectedArg {
+                    command: "refresh",
+                    arg: rest.to_owned(),
+                });
+            }
+            Ok(Command::Refresh)
+        }
         "edit" => {
             if !rest.is_empty() {
                 return Err(CommandError::UnexpectedArg {
@@ -167,15 +176,6 @@ pub fn parse_command(input: &str) -> Result<Command, CommandError> {
                 });
             }
             Ok(Command::Del)
-        }
-        "q" | "quit" => {
-            if !rest.is_empty() {
-                return Err(CommandError::UnexpectedArg {
-                    command: "q",
-                    arg: rest.to_owned(),
-                });
-            }
-            Ok(Command::Quit)
         }
         "help" | "h" => {
             if !rest.is_empty() {

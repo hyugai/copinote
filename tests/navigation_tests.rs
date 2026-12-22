@@ -115,51 +115,60 @@ fn expand_collapse_and_tab_focus_cycling() {
     assert_eq!(app.nodes.len(), 1);
     assert!(matches!(app.selected_entity(), Some(EntityRef::Project { .. })));
 
-    // Expand project.
+    // Expand project with Enter, collapse with Enter, re-expand with l.
+    app.handle_key_event(key(KeyCode::Enter));
+    assert_eq!(app.nodes.len(), 2);
+    assert!(matches!(app.nodes[1].entity, EntityRef::Pdf { .. }));
+    app.handle_key_event(key(KeyCode::Enter));
+    assert_eq!(app.nodes.len(), 1);
+    app.handle_key_event(key(KeyCode::Char('l')));
+    assert_eq!(app.nodes.len(), 2);
+    // l is idempotent (stays expanded).
     app.handle_key_event(key(KeyCode::Char('l')));
     assert_eq!(app.nodes.len(), 2);
 
-    // Move to DOM and expand it -> reveals PDF and chapter.
+    // Move to PDF and toggle with Enter -> expands chapter, Enter again collapses.
     app.handle_key_event(key(KeyCode::Char('j')));
     app.handle_key_event(key(KeyCode::Enter));
-    assert_eq!(app.nodes.len(), 4);
-    assert!(matches!(app.nodes[2].entity, EntityRef::Pdf { .. }));
-    assert!(matches!(app.nodes[3].entity, EntityRef::Chapter { .. }));
+    assert_eq!(app.nodes.len(), 3);
+    assert!(matches!(app.nodes[1].entity, EntityRef::Pdf { .. }));
+    assert!(matches!(app.nodes[2].entity, EntityRef::Chapter { .. }));
+    app.handle_key_event(key(KeyCode::Enter));
+    assert_eq!(app.nodes.len(), 2);
+    // Expand again for chapter h test.
+    app.handle_key_event(key(KeyCode::Enter));
+    assert_eq!(app.nodes.len(), 3);
 
-    // Move to chapter and press h -> jumps to parent DOM.
-    app.cursor = 3;
+    // Move to chapter and press h -> jumps to parent PDF.
+    app.cursor = 2;
     app.handle_key_event(key(KeyCode::Char('h')));
-    assert!(matches!(app.selected_entity(), Some(EntityRef::Dom { .. })));
+    assert!(matches!(app.selected_entity(), Some(EntityRef::Pdf { .. })));
 
-    // Collapse DOM.
+    // Collapse PDF -> hides chapters.
     app.handle_key_event(key(KeyCode::Char('h')));
     assert_eq!(app.nodes.len(), 2);
 
-    // Tab skips hidden Preview and hidden RightPanel on startup.
+    // Pressing h on collapsed PDF jumps back to parent Project.
+    app.handle_key_event(key(KeyCode::Char('h')));
+    assert!(matches!(app.selected_entity(), Some(EntityRef::Project { .. })));
+
+    // Tab skips hidden RightPanel on startup.
     assert_eq!(app.focus, Focus::Browser);
-    assert!(!app.show_preview);
     app.handle_key_event(key(KeyCode::Tab));
     assert_eq!(app.focus, Focus::Browser);
 
-    // Once right panel is open (/edit) and Live Preview is shown, Tab cycles all three panes.
+    // Once right panel is open (/edit on Project), Tab toggles Browser <-> RightPanel.
     app.edit_selected_entity();
     assert_eq!(app.focus, Focus::RightPanel);
-    app.handle_key_event(key(KeyCode::Esc)); // DOM editor -> Browser (keeps clean panel open)
+    app.handle_key_event(key(KeyCode::Esc)); // Project editor -> Browser (keeps clean panel open)
     assert_eq!(app.focus, Focus::Browser);
     assert!(app.has_right_panel());
     app.handle_key_event(key(KeyCode::Tab));
-    assert_eq!(app.focus, Focus::RightPanel); // Preview still hidden, skipped
-    app.handle_key_event(key(KeyCode::Esc)); // DOM editor -> Browser
-    app.show_preview = true;
-    app.handle_key_event(key(KeyCode::Tab));
-    assert_eq!(app.focus, Focus::Preview);
-    app.handle_key_event(key(KeyCode::Tab));
     assert_eq!(app.focus, Focus::RightPanel);
-    app.handle_key_event(key(KeyCode::Esc)); // DOM editor -> Browser
+    app.handle_key_event(key(KeyCode::Esc)); // Project editor -> Browser
     assert_eq!(app.focus, Focus::Browser);
-    app.handle_key_event(key(KeyCode::Esc)); // Closes clean right panel and hides preview
+    app.handle_key_event(key(KeyCode::Esc)); // Closes clean right panel
     assert!(!app.has_right_panel());
-    assert!(!app.show_preview);
 
     // Pressing / enters Command mode.
     app.handle_key_event(key(KeyCode::Char('/')));

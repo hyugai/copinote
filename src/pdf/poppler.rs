@@ -185,6 +185,49 @@ impl PdfBackend for PopplerBackend {
         let stdout = String::from_utf8_lossy(&output.stdout);
         Ok(parse_pdftohtml_outline_xml(&stdout))
     }
+
+    fn extract_page_texts(&self, pdf_path: &Path) -> PdfResult<Vec<String>> {
+        let output = Command::new(TOOL_PDFTOTEXT)
+            .arg(pdf_path)
+            .arg("-")
+            .output()
+            .map_err(|e| Self::map_io_err(TOOL_PDFTOTEXT, e))?;
+
+        if !output.status.success() {
+            return Err(PdfError::CommandFailed {
+                tool: TOOL_PDFTOTEXT,
+                status: output.status.to_string(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            });
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Ok(split_pdftotext_pages(&stdout))
+    }
+
+    fn extract_annotations(
+        &self,
+        pdf_path: &Path,
+    ) -> PdfResult<Vec<crate::pdf::ExtractedPdfAnnotation>> {
+        crate::pdf::annotations::extract_pdf_annotations(pdf_path)
+    }
+
+    fn extract_annotations_report(
+        &self,
+        pdf_path: &Path,
+    ) -> PdfResult<crate::pdf::AnnotationScanReport> {
+        crate::pdf::annotations::extract_pdf_annotations_report(pdf_path)
+    }
+}
+
+/// Splits `pdftotext <pdf> -` output on form-feed (`\x0c`) into per-page text strings.
+/// Drops only the trailing empty segment after the final form-feed.
+pub fn split_pdftotext_pages(stdout: &str) -> Vec<String> {
+    let mut pages: Vec<String> = stdout.split('\x0c').map(str::to_owned).collect();
+    if pages.last().is_some_and(|last| last.trim().is_empty()) {
+        pages.pop();
+    }
+    pages
 }
 
 /// Parses nested `<outline><item page="N">Title</item>...</outline>` blocks produced by

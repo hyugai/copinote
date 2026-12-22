@@ -40,6 +40,40 @@ impl Config {
         Self::for_repo_root(repo_root)
     }
 
+    /// Resolves the runtime storage root from environment variables:
+    /// `XDG_HOME/copinote` -> `XDG_DATA_HOME/copinote` -> `$HOME/.local/share/copinote`,
+    /// falling back to `discover_from(fallback_cwd)` if none are set.
+    pub fn from_xdg(fallback_cwd: impl AsRef<Path>) -> Self {
+        Self::from_env_values(
+            std::env::var_os("XDG_HOME").map(PathBuf::from).as_deref(),
+            std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).as_deref(),
+            std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+            fallback_cwd,
+        )
+    }
+
+    /// Pure helper for resolving XDG storage root from explicit env values (easy to unit test).
+    pub fn from_env_values(
+        xdg_home: Option<&Path>,
+        xdg_data_home: Option<&Path>,
+        home: Option<&Path>,
+        fallback_cwd: impl AsRef<Path>,
+    ) -> Self {
+        fn non_empty<'a>(opt: Option<&'a Path>) -> Option<&'a Path> {
+            opt.filter(|p| !p.as_os_str().is_empty())
+        }
+        if let Some(dir) = non_empty(xdg_home) {
+            return Self::new(dir.join("copinote"));
+        }
+        if let Some(dir) = non_empty(xdg_data_home) {
+            return Self::new(dir.join("copinote"));
+        }
+        if let Some(dir) = non_empty(home) {
+            return Self::new(dir.join(".local").join("share").join("copinote"));
+        }
+        Self::discover_from(fallback_cwd)
+    }
+
     pub fn projects_dir(&self) -> PathBuf {
         self.storage_root.join(PROJECTS_DIR_NAME)
     }

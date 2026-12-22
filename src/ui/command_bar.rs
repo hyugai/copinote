@@ -48,7 +48,6 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
         Mode::Normal if is_annotate_visual => (" VIM VISUAL ", Color::LightMagenta),
         Mode::Normal if is_annotating => (" ANNOTATE ", Color::Magenta),
         Mode::Normal if app.focus == Focus::RightPanel => (" PANEL ", Color::Cyan),
-        Mode::Normal if app.focus == Focus::Preview => (" PREVIEW ", Color::Cyan),
         Mode::Normal => (" NORMAL ", Color::Cyan),
     };
 
@@ -190,7 +189,7 @@ pub fn render_command_box(frame: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(Color::DarkGray),
             " Command ",
             Line::from(Span::styled(
-                "Press / for commands (/project, /pdf, /open, /edit, /chapter, /del, /help, /q) or :w/:q/:wq",
+                "Press / for commands (/project, /pdf, /open, /refresh, /edit, /chapter, /del, /help), :w/:q/:wq, or q to quit",
                 Style::default().fg(Color::DarkGray),
             )),
         ),

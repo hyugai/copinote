@@ -54,7 +54,7 @@ Normal Mode:\n  \
   w / b         Next / prev word (PDF annotate mode)\n  \
   gg / G        Jump to top / bottom\n  \
   +/- / t       Zoom / text (PDF viewer)\n  \
-  l / Right     Expand node or focus chapter preview\n  \
+  l / Right     Expand node\n  \
   Enter         Expand node or open chapter in PDF\n  \
   h             Collapse node or jump to parent\n  \
   v / Ctrl+q    Visual / Visual-Block (d/x: delete, o: swap)\n  \
@@ -62,16 +62,17 @@ Normal Mode:\n  \
   Tab           Cycle focus (skips hidden right panel)\n  \
   /                 Enter Command mode\n  \
   :                 Ex command (:w, :q, :q!, :wq)\n  \
+  q                 Quit\n  \
   Esc               Clear pending count or close right panel\n\n\
 Commands:\n  \
   /project <name>   Create project\n  \
-  /pdf [start-dir]  Pick PDF and extract DOM + outline chapters\n  \
-  /open [pdf-path]  Open selected PDF in read-only right panel\n  \
+  /pdf [start-dir]  Pick PDF and extract outline chapters\n  \
+  /open [pdf-path]  Open selected PDF in right panel\n  \
+  /refresh          Sync & detect external underlines/highlights\n  \
   /edit             Edit selected entity in right panel\n  \
-  /chapter <title>  Create chapter in selected DOM\n  \
+  /chapter <title>  Create chapter in selected PDF\n  \
   /del              Delete selected entity (inline confirm)\n  \
-  /help             Toggle this overlay\n  \
-  /q                Quit\n\n\
+  /help             Toggle this overlay\n\n\
 Press Esc, q, or Enter to close.";
 
     let paragraph = Paragraph::new(text).block(block).wrap(Wrap { trim: false });

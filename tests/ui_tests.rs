@@ -39,7 +39,6 @@ fn renders_collapsible_layout_gutter_split_and_icons() {
 
     let screen = buffer_text(&terminal);
     assert_eq!(app.right_panel, RightPanelView::Hidden);
-    assert!(!app.show_preview);
     assert!(screen.contains("Browser (Normal)"));
     assert!(!screen.contains("Live Preview"));
     assert!(screen.contains("Alpha"));
@@ -47,21 +46,12 @@ fn renders_collapsible_layout_gutter_split_and_icons() {
     assert!(screen.contains("Gamma"));
     assert!(screen.contains(" NORMAL "));
     assert!(screen.contains(" Command "));
-    // Full width and full workspace height when right panel and Live Preview are hidden.
+    // Full width and full workspace height when right panel is hidden.
     let first_line: String = screen.lines().next().unwrap().chars().collect();
     assert_eq!(first_line.chars().nth(99), Some('┐'));
     let browser_bottom_line: String = screen.lines().nth(19).unwrap().chars().collect();
     assert_eq!(browser_bottom_line.chars().next(), Some('└'));
     assert_eq!(browser_bottom_line.chars().nth(99), Some('┘'));
-
-    // Showing Live Preview splits the left column vertically.
-    app.show_preview = true;
-    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
-    assert!(buffer_text(&terminal).contains("Live Preview"));
-
-    // Restore hidden preview for subsequent buffer cell checks.
-    app.show_preview = false;
-    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
 
     // Nerd Font empty-folder icon, no fold triangles.
     assert!(screen.contains('\u{f114}'));
@@ -231,23 +221,6 @@ fn renders_chapter_editor_vim_badge_and_quit_confirm() {
     let screen = buffer_text(&terminal);
     assert!(screen.contains("chapters/01-intro.md* [VIM NORMAL]"));
     assert!(screen.contains("Unsaved Changes"));
-}
-
-#[test]
-fn renders_styled_markdown_in_live_preview() {
-    let text = ui::preview::render_markdown_text("# Title\n## Section\n- item with `code` and **bold**");
-    assert_eq!(text.lines.len(), 3);
-    assert_eq!(text.lines[0].spans[0].style.fg, Some(Color::Cyan));
-    assert_eq!(text.lines[1].spans[0].style.fg, Some(Color::Green));
-    assert_eq!(text.lines[2].spans[1].content, "• ");
-    assert_eq!(text.lines[2].spans[1].style.fg, Some(Color::Yellow));
-    assert_eq!(text.lines[2].spans[3].style.fg, Some(Color::LightCyan));
-    assert!(
-        text.lines[2].spans[5]
-            .style
-            .add_modifier
-            .contains(Modifier::BOLD)
-    );
 }
 
 #[test]

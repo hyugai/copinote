@@ -3,7 +3,6 @@ pub mod command_bar;
 pub mod confirm;
 pub mod editor;
 pub mod pdf_view;
-pub mod preview;
 pub mod right_panel;
 
 use ratatui::Frame;
@@ -33,17 +32,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         }
     };
 
-    if app.show_preview {
-        let left_panels = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
-            .split(left_area);
-
-        browser::render(frame, left_panels[0], app);
-        preview::render(frame, left_panels[1], app);
-    } else {
-        browser::render(frame, left_area, app);
-    }
+    browser::render(frame, left_area, app);
 
     command_bar::render_status_bar(frame, root_chunks[1], app);
     if matches!(app.mode, Mode::FuzzySearch) {

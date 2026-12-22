@@ -505,8 +505,7 @@ fn outline_extraction_and_enter_on_chapter_jumps_to_pdf_page() {
         )
         .unwrap();
     let saved_md = repo.load_chapter("study", &dom.slug, &ch.rel_path).unwrap();
-    assert!(saved_md.contains("page: 2"));
-    assert!(saved_md.contains("## Sub A"));
+    assert_eq!(saved_md, "---\npage: 2\n---\n\n# Chapter Two\n");
 
     let mut app = App::new(repo).unwrap();
     app.expand_dom("study", &dom.slug);
@@ -514,9 +513,701 @@ fn outline_extraction_and_enter_on_chapter_jumps_to_pdf_page() {
     app.select_chapter("study", &dom.slug, &ch.rel_path);
     assert_eq!(app.right_panel, RightPanelView::Hidden);
 
-    // Enter on chapter opens the PDF and jumps straight to page 2.
+    // Enter on chapter opens the PDF, jumps straight to page 2, and keeps focus on Browser.
     app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(matches!(app.right_panel, RightPanelView::OpenDom { .. }));
-    assert_eq!(app.focus, Focus::RightPanel);
+    assert_eq!(app.focus, Focus::Browser);
     assert_eq!(app.pdf_viewer.as_ref().unwrap().current_page, 2);
+    assert!(matches!(
+        app.selected_entity(),
+        Some(copinote::app::EntityRef::Chapter { rel_path, .. }) if rel_path == ch.rel_path
+    ));
+}
+
+#[test]
+fn auto_parse_chapters_with_sections_subsections_and_paragraphs() {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use copinote::app::EntityRef;
+    use copinote::pdf::cache::outline_json_path;
+    use copinote::pdf::poppler::split_pdftotext_pages;
+    use copinote::pdf::{OutlineEntry, PageBBoxes, PdfResult};
+
+    // Unit check for form-feed splitting.
+    let split = split_pdftotext_pages("Page one\nline two\x0cPage two\x0c");
+    assert_eq!(split.len(), 2);
+    assert!(split[0].contains("Page one"));
+    assert!(split[1].contains("Page two"));
+
+    struct OutlineStubBackend {
+        with_outline: bool,
+    }
+
+    impl PdfBackend for OutlineStubBackend {
+        fn page_count(&self, _pdf_path: &Path) -> PdfResult<usize> {
+            Ok(4)
+        }
+
+        fn render_page(
+            &self,
+            _pdf_path: &Path,
+            _page: usize,
+            _dpi: u16,
+            out_png: &Path,
+        ) -> PdfResult<PathBuf> {
+            if let Some(parent) = out_png.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            let img = DynamicImage::ImageRgba8(RgbaImage::from_pixel(
+                32,
+                32,
+                Rgba([255, 255, 255, 255]),
+            ));
+            img.save(out_png).unwrap();
+            Ok(out_png.to_path_buf())
+        }
+
+        fn extract_bboxes(&self, _pdf_path: &Path) -> PdfResult<Vec<PageBBoxes>> {
+            Ok(Vec::new())
+        }
+
+        fn extract_outline(&self, _pdf_path: &Path) -> PdfResult<Vec<OutlineEntry>> {
+            if !self.with_outline {
+                return Ok(Vec::new());
+            }
+            Ok(vec![
+                OutlineEntry {
+                    title: "Intro".to_owned(),
+                    page: 1,
+                    children: vec![OutlineEntry {
+                        title: "Background".to_owned(),
+                        page: 1,
+                        children: vec![OutlineEntry {
+                            title: "History".to_owned(),
+                            page: 2,
+                            children: Vec::new(),
+                        }],
+                    }],
+                },
+                OutlineEntry {
+                    title: "Deep Dive".to_owned(),
+                    page: 3,
+                    children: Vec::new(),
+                },
+            ])
+        }
+
+        fn extract_page_texts(&self, _pdf_path: &Path) -> PdfResult<Vec<String>> {
+            Ok(vec![
+                "Intro\n\nOverview paragraph\nwraps cleanly.\n\nBackground\n\nFirst background paragraph.\n".to_owned(),
+                "History\n\nHistorical context line one\nline two.\n\nSecond paragraph.\n".to_owned(),
+                "Deep Dive\n\nCore algorithm description.\n".to_owned(),
+                "Closing deep dive remarks.\n".to_owned(),
+            ])
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let pdf_path = dir.path().join("guide.pdf");
+    fs::write(&pdf_path, b"%PDF-1.4 stub").unwrap();
+
+    // Pre-existing DOM with an underline on page 3, no chapters yet.
+    let repo = Repository::init(Config::for_repo_root(dir.path().join("repo"))).unwrap();
+    repo.create_project("Docs", "").unwrap();
+    let dom = repo.create_dom_from_pdf("docs", "Guide", &pdf_path, 4).unwrap();
+    let ul = Underline::new(
+        3,
+        vec![NormalizedRect::new(0.1, 0.2, 0.8, 0.24).unwrap()],
+        "Core algorithm description.",
+        "yellow",
+        None,
+    )
+    .unwrap();
+    let ul_id = ul.id.clone();
+    let mut ann = repo.load_annotations("docs", &dom.slug).unwrap();
+    ann.add(ul);
+    repo.save_annotations("docs", &dom.slug, &ann).unwrap();
+
+    let cache_dir = repo.dom_cache_dir("docs", &dom.slug);
+    assert!(!outline_json_path(&cache_dir).exists());
+
+    let mut app = App::with_pdf_backend(repo, Arc::new(OutlineStubBackend { with_outline: true }))
+        .unwrap();
+    app.open_dom_pdf("docs", &dom.slug);
+
+    // `/open` eagerly parsed the PDF into separate chapter Markdown files.
+    assert!(outline_json_path(&cache_dir).exists());
+    let updated_dom = app.repo().load_dom("docs", &dom.slug).unwrap();
+    assert_eq!(updated_dom.chapters.len(), 2);
+
+    let intro_md = app
+        .repo()
+        .load_chapter("docs", &dom.slug, &updated_dom.chapters[0])
+        .unwrap();
+    assert_eq!(intro_md, "---\npage: 1\n---\n\n# Intro\n");
+    assert!(!intro_md.contains("Overview paragraph"));
+    assert!(!intro_md.contains("Paragraph annotation."));
+    assert!(!intro_md.contains("## Background"));
+
+    let deep_md = app
+        .repo()
+        .load_chapter("docs", &dom.slug, &updated_dom.chapters[1])
+        .unwrap();
+    assert!(deep_md.contains("page: 3"));
+    assert!(deep_md.contains("# Deep Dive"));
+    assert!(deep_md.contains("Core algorithm description."));
+    assert!(!deep_md.contains("Closing deep dive remarks."));
+    assert!(deep_md.contains(&format!("copinote://ul/{ul_id}")));
+
+    // Only real Chapter nodes exist in the browser tree.
+    let chapter_count = app
+        .nodes
+        .iter()
+        .filter(|n| matches!(&n.entity, EntityRef::Chapter { .. }))
+        .count();
+    assert_eq!(chapter_count, 2);
+
+    // Re-running `/open` is idempotent and does not overwrite user edits.
+    let custom_note = format!("{intro_md}\nMy custom note.\n");
+    app.repo()
+        .save_chapter("docs", &dom.slug, &updated_dom.chapters[0], &custom_note)
+        .unwrap();
+    app.open_dom_pdf("docs", &dom.slug);
+    let after_reopen = app.repo().load_dom("docs", &dom.slug).unwrap();
+    assert_eq!(after_reopen.chapters.len(), 2);
+    let reloaded_intro = app
+        .repo()
+        .load_chapter("docs", &dom.slug, &after_reopen.chapters[0])
+        .unwrap();
+    assert!(reloaded_intro.contains("My custom note."));
+
+    // PDF without outline bookmarks falls back to a single structured chapter on `/pdf`.
+    let no_outline_pdf = dir.path().join("notes.pdf");
+    fs::write(&no_outline_pdf, b"%PDF-1.4 no-outline").unwrap();
+    let repo2 = Repository::init(Config::for_repo_root(dir.path().join("repo2"))).unwrap();
+    repo2.create_project("Inbox", "").unwrap();
+    let mut app2 = App::with_pdf_backend(
+        repo2,
+        Arc::new(OutlineStubBackend {
+            with_outline: false,
+        }),
+    )
+    .unwrap();
+    app2.reload_tree().unwrap();
+    let (_, dom_slug, created) = app2
+        .import_pdf_to_dom(no_outline_pdf.to_str().unwrap())
+        .unwrap();
+    assert_eq!(created, 1);
+    let dom2 = app2.repo().load_dom("inbox", &dom_slug).unwrap();
+    assert_eq!(dom2.chapters.len(), 1);
+    let fallback_md = app2
+        .repo()
+        .load_chapter("inbox", &dom_slug, &dom2.chapters[0])
+        .unwrap();
+    assert_eq!(fallback_md, "---\npage: 1\n---\n\n# notes\n");
+    assert!(!fallback_md.contains("Overview paragraph"));
+    assert!(!fallback_md.contains("Closing deep dive remarks."));
+}
+
+#[test]
+fn unwraps_part_containers_and_filters_front_matter() {
+    use copinote::app::extract_chapter_entries;
+    use copinote::pdf::OutlineEntry;
+
+    let outline = vec![
+        OutlineEntry {
+            title: "Table of Contents".to_owned(),
+            page: 4,
+            children: Vec::new(),
+        },
+        OutlineEntry {
+            title: "About this edition".to_owned(),
+            page: 8,
+            children: Vec::new(),
+        },
+        OutlineEntry {
+            title: "About the author".to_owned(),
+            page: 9,
+            children: Vec::new(),
+        },
+        OutlineEntry {
+            title: "0: About the book".to_owned(),
+            page: 10,
+            children: Vec::new(),
+        },
+        OutlineEntry {
+            title: "Part 1: The big picture stuff".to_owned(),
+            page: 13,
+            children: vec![
+                OutlineEntry {
+                    title: "1: Containers from 30,000 feet".to_owned(),
+                    page: 14,
+                    children: vec![OutlineEntry {
+                        title: "The bad old days".to_owned(),
+                        page: 14,
+                        children: Vec::new(),
+                    }],
+                },
+                OutlineEntry {
+                    title: "2: Standards".to_owned(),
+                    page: 20,
+                    children: Vec::new(),
+                },
+            ],
+        },
+        OutlineEntry {
+            title: "Part 2: The technical stuff".to_owned(),
+            page: 42,
+            children: vec![
+                OutlineEntry {
+                    title: "5: The Docker Engine".to_owned(),
+                    page: 43,
+                    children: Vec::new(),
+                },
+                OutlineEntry {
+                    title: "Terminology".to_owned(),
+                    page: 273,
+                    children: Vec::new(),
+                },
+            ],
+        },
+        OutlineEntry {
+            title: "Index".to_owned(),
+            page: 278,
+            children: Vec::new(),
+        },
+    ];
+
+    let chapters = extract_chapter_entries(&outline);
+    let titles: Vec<&str> = chapters.iter().map(|c| c.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        vec![
+            "0: About the book",
+            "1: Containers from 30,000 feet",
+            "2: Standards",
+            "5: The Docker Engine",
+            "Terminology",
+        ]
+    );
+    assert_eq!(chapters[1].page, 14);
+    assert_eq!(chapters[1].children.len(), 1);
+    assert_eq!(chapters[1].children[0].title, "The bad old days");
+}
+
+#[test]
+fn embedded_pdf_annotations_coord_math_color_and_idempotent_import() {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use copinote::pdf::annotations::{
+        decode_pdf_text_string, nearest_underline_color, pdf_rect_to_norm_rect,
+        quad_points_to_rects,
+    };
+    use copinote::pdf::{ExtractedPdfAnnotation, LineBox, OutlineEntry, PageBBoxes, PdfResult, WordBox};
+
+    // Bottom-left PDF coordinates flip cleanly to top-left normalized [0, 1].
+    let page_box = (0.0, 0.0, 500.0, 1000.0);
+    let rects = quad_points_to_rects(
+        &[
+            50.0, 800.0, 250.0, 800.0, 50.0, 780.0, 250.0, 780.0,
+            50.0, 760.0, 150.0, 760.0, 50.0, 740.0, 150.0, 740.0,
+        ],
+        page_box,
+    );
+    assert_eq!(rects.len(), 2);
+    assert!((rects[0].x0 - 0.1).abs() < 1e-6);
+    assert!((rects[0].x1 - 0.5).abs() < 1e-6);
+    assert!((rects[0].y0 - 0.2).abs() < 1e-6);
+    assert!((rects[0].y1 - 0.22).abs() < 1e-6);
+    assert!((rects[1].y0 - 0.24).abs() < 1e-6);
+    assert!((rects[1].y1 - 0.26).abs() < 1e-6);
+
+    let fallback = pdf_rect_to_norm_rect(&[100.0, 100.0, 400.0, 150.0], page_box).unwrap();
+    assert!((fallback.x0 - 0.2).abs() < 1e-6);
+    assert!((fallback.y0 - 0.85).abs() < 1e-6);
+    assert!((fallback.y1 - 0.90).abs() < 1e-6);
+
+    assert_eq!(nearest_underline_color(&[1.0, 1.0, 0.0]), "yellow");
+    assert_eq!(nearest_underline_color(&[0.0, 0.9, 0.1]), "green");
+    assert_eq!(nearest_underline_color(&[1.0, 0.1, 0.1]), "red");
+
+    let utf16_be = [0xFE, 0xFF, 0x00, b'H', 0x00, b'i', 0x20, 0x19, 0x00, b's'];
+    assert_eq!(decode_pdf_text_string(&utf16_be), "Hi\u{2019}s");
+
+    struct EmbeddedAnnotStub;
+    impl PdfBackend for EmbeddedAnnotStub {
+        fn page_count(&self, _pdf_path: &Path) -> PdfResult<usize> {
+            Ok(4)
+        }
+        fn render_page(
+            &self,
+            _pdf_path: &Path,
+            _page: usize,
+            _dpi: u16,
+            out_png: &Path,
+        ) -> PdfResult<PathBuf> {
+            if let Some(parent) = out_png.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            DynamicImage::ImageRgba8(RgbaImage::from_pixel(32, 32, Rgba([255, 255, 255, 255])))
+                .save(out_png)
+                .unwrap();
+            Ok(out_png.to_path_buf())
+        }
+        fn extract_bboxes(&self, _pdf_path: &Path) -> PdfResult<Vec<PageBBoxes>> {
+            Ok(vec![PageBBoxes {
+                page: 3,
+                width_pt: 500.0,
+                height_pt: 1000.0,
+                lines: vec![LineBox {
+                    rect: NormalizedRect::new(0.1, 0.3, 0.6, 0.33).unwrap(),
+                    words: vec![
+                        WordBox {
+                            text: "BBox".to_owned(),
+                            rect: NormalizedRect::new(0.1, 0.3, 0.25, 0.33).unwrap(),
+                        },
+                        WordBox {
+                            text: "Fallback".to_owned(),
+                            rect: NormalizedRect::new(0.3, 0.3, 0.55, 0.33).unwrap(),
+                        },
+                    ],
+                }],
+            }])
+        }
+        fn extract_outline(&self, _pdf_path: &Path) -> PdfResult<Vec<OutlineEntry>> {
+            Ok(vec![
+                OutlineEntry {
+                    title: "1: First".to_owned(),
+                    page: 1,
+                    children: Vec::new(),
+                },
+                OutlineEntry {
+                    title: "2: Second".to_owned(),
+                    page: 3,
+                    children: Vec::new(),
+                },
+            ])
+        }
+        fn extract_annotations(&self, _pdf_path: &Path) -> PdfResult<Vec<ExtractedPdfAnnotation>> {
+            Ok(vec![
+                ExtractedPdfAnnotation {
+                    page: 1,
+                    subtype: "Highlight".to_owned(),
+                    rects: vec![NormalizedRect::new(0.1, 0.2, 0.8, 0.23).unwrap()],
+                    quote: "Pre-existing highlight".to_owned(),
+                    color: "yellow".to_owned(),
+                },
+                ExtractedPdfAnnotation {
+                    page: 3,
+                    subtype: "Underline".to_owned(),
+                    rects: vec![NormalizedRect::new(0.09, 0.29, 0.57, 0.34).unwrap()],
+                    quote: String::new(), // triggers bbox fallback
+                    color: "green".to_owned(),
+                },
+            ])
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let pdf_path = dir.path().join("book.pdf");
+    fs::write(&pdf_path, b"%PDF-1.4 stub").unwrap();
+    let repo = Repository::init(Config::for_repo_root(dir.path().join("repo"))).unwrap();
+    repo.create_project("Study", "").unwrap();
+    let dom = repo.create_dom_from_pdf("study", "Book", &pdf_path, 4).unwrap();
+
+    let mut app = App::with_pdf_backend(repo, Arc::new(EmbeddedAnnotStub)).unwrap();
+    app.open_dom_pdf("study", &dom.slug);
+
+    let anns = app.repo().load_annotations("study", &dom.slug).unwrap();
+    assert_eq!(anns.underlines.len(), 2);
+    assert_eq!(anns.underlines[0].quote, "Pre-existing highlight");
+    assert_eq!(anns.underlines[0].chapter.as_deref(), Some("chapters/01-1-first.md"));
+    assert_eq!(anns.underlines[1].quote, "BBox Fallback");
+    assert_eq!(anns.underlines[1].color, "green");
+    assert_eq!(anns.underlines[1].chapter.as_deref(), Some("chapters/02-2-second.md"));
+
+    let ch1 = app
+        .repo()
+        .load_chapter("study", &dom.slug, "chapters/01-1-first.md")
+        .unwrap();
+    assert!(ch1.contains("Pre-existing highlight"));
+    let ch2 = app
+        .repo()
+        .load_chapter("study", &dom.slug, "chapters/02-2-second.md")
+        .unwrap();
+    assert!(ch2.contains("BBox Fallback"));
+
+    // Re-opening is idempotent (no duplicate annotations).
+    app.open_dom_pdf("study", &dom.slug);
+    assert_eq!(
+        app.repo().load_annotations("study", &dom.slug).unwrap().underlines.len(),
+        2
+    );
+}
+
+#[test]
+fn refresh_command_syncs_external_source_pdf_and_imports_annotations() {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use copinote::pdf::cache::{outline_json_path, page_png_path};
+    use copinote::pdf::{ExtractedPdfAnnotation, OutlineEntry, PageBBoxes, PdfResult};
+
+    struct DynamicAnnotStub {
+        external_added: Arc<AtomicBool>,
+    }
+
+    impl PdfBackend for DynamicAnnotStub {
+        fn page_count(&self, _pdf_path: &Path) -> PdfResult<usize> {
+            Ok(3)
+        }
+        fn render_page(
+            &self,
+            _pdf_path: &Path,
+            _page: usize,
+            _dpi: u16,
+            out_png: &Path,
+        ) -> PdfResult<PathBuf> {
+            if let Some(parent) = out_png.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            DynamicImage::ImageRgba8(RgbaImage::from_pixel(32, 32, Rgba([255, 255, 255, 255])))
+                .save(out_png)
+                .unwrap();
+            Ok(out_png.to_path_buf())
+        }
+        fn extract_bboxes(&self, _pdf_path: &Path) -> PdfResult<Vec<PageBBoxes>> {
+            Ok(Vec::new())
+        }
+        fn extract_outline(&self, _pdf_path: &Path) -> PdfResult<Vec<OutlineEntry>> {
+            Ok(vec![OutlineEntry {
+                title: "1: Intro".to_owned(),
+                page: 1,
+                children: Vec::new(),
+            }])
+        }
+        fn extract_annotations(&self, _pdf_path: &Path) -> PdfResult<Vec<ExtractedPdfAnnotation>> {
+            if self.external_added.load(Ordering::SeqCst) {
+                Ok(vec![ExtractedPdfAnnotation {
+                    page: 2,
+                    subtype: "Highlight".to_owned(),
+                    rects: vec![NormalizedRect::new(0.1, 0.4, 0.7, 0.44).unwrap()],
+                    quote: "Externally highlighted sentence".to_owned(),
+                    color: "yellow".to_owned(),
+                }])
+            } else {
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let src_pdf = dir.path().join("external.pdf");
+    fs::write(&src_pdf, b"%PDF-1.4 v1").unwrap();
+
+    let repo = Repository::init(Config::for_repo_root(dir.path().join("repo"))).unwrap();
+    repo.create_project("Notes", "").unwrap();
+    let external_added = Arc::new(AtomicBool::new(false));
+    let mut app = App::with_pdf_backend(
+        repo,
+        Arc::new(DynamicAnnotStub {
+            external_added: Arc::clone(&external_added),
+        }),
+    )
+    .unwrap();
+    app.select_project("notes");
+    app.open_pdf_path(src_pdf.to_str().unwrap());
+
+    let dom_v1 = app.repo().load_dom("notes", "external").unwrap();
+    let cache_dir = app.repo().dom_cache_dir("notes", "external");
+    let stale_png = page_png_path(&cache_dir, 2, 200);
+    fs::write(&stale_png, b"stale").unwrap();
+    assert!(outline_json_path(&cache_dir).exists());
+    assert!(app.repo().load_annotations("notes", "external").unwrap().underlines.is_empty());
+
+    // Simulate external PDF viewer saving a highlight to `source_path`.
+    fs::write(&src_pdf, b"%PDF-1.4 v2 with highlight").unwrap();
+    external_added.store(true, Ordering::SeqCst);
+
+    execute_raw(&mut app, "/refresh");
+    let dom_v2 = app.repo().load_dom("notes", "external").unwrap();
+    assert_ne!(dom_v2.pdf_sha256, dom_v1.pdf_sha256);
+    assert!(!stale_png.exists(), "stale cached PNG for page 2 should be cleared");
+    assert!(outline_json_path(&cache_dir).exists(), "outline cache should be preserved");
+
+    let anns = app.repo().load_annotations("notes", "external").unwrap();
+    assert_eq!(anns.pdf_sha256, dom_v2.pdf_sha256);
+    assert_eq!(anns.underlines.len(), 1);
+    assert_eq!(anns.underlines[0].quote, "Externally highlighted sentence");
+    assert_eq!(anns.underlines[0].chapter.as_deref(), Some("chapters/01-1-intro.md"));
+
+    let ch_md = app
+        .repo()
+        .load_chapter("notes", "external", "chapters/01-1-intro.md")
+        .unwrap();
+    assert!(ch_md.contains("Externally highlighted sentence"));
+
+    // Running /refresh again is idempotent (no duplicate imports).
+    execute_raw(&mut app, "/refresh");
+    assert_eq!(
+        app.repo().load_annotations("notes", "external").unwrap().underlines.len(),
+        1
+    );
+    assert!(app.status.as_ref().unwrap().text.contains("No new external annotations"));
+
+    // Removing source_path degrades gracefully.
+    fs::remove_file(&src_pdf).unwrap();
+    execute_raw(&mut app, "/refresh");
+    assert!(app.status.as_ref().unwrap().text.contains("Source file missing"));
+}
+
+#[test]
+fn advanced_annotations_rotate_squiggly_line_ink_baseline_and_diagnostics() {
+    use copinote::app::extract_text_for_rects;
+    use copinote::pdf::annotations::{
+        extract_pdf_annotations_report, ink_stroke_to_underline_rect,
+        line_endpoints_to_underline_rect, pdf_point_to_norm,
+    };
+    use copinote::pdf::{LineBox, PageBBoxes, WordBox};
+    use lopdf::{Document, Object, StringFormat, dictionary};
+
+    // 1) Page /Rotate coordinate mapping.
+    let pbox = (0.0, 0.0, 500.0, 1000.0);
+    let (x0, y0) = pdf_point_to_norm(0.0, 1000.0, pbox, 0).unwrap();
+    assert!((x0 - 0.0).abs() < 1e-6 && (y0 - 0.0).abs() < 1e-6);
+    let (x90, y90) = pdf_point_to_norm(0.0, 1000.0, pbox, 90).unwrap();
+    assert!((x90 - 1.0).abs() < 1e-6 && (y90 - 0.0).abs() < 1e-6);
+    let (x180, y180) = pdf_point_to_norm(0.0, 1000.0, pbox, 180).unwrap();
+    assert!((x180 - 1.0).abs() < 1e-6 && (y180 - 1.0).abs() < 1e-6);
+    let (x270, y270) = pdf_point_to_norm(0.0, 1000.0, pbox, 270).unwrap();
+    assert!((x270 - 0.0).abs() < 1e-6 && (y270 - 1.0).abs() < 1e-6);
+
+    // 2) Heuristic /Line and /Ink acceptance & rejection.
+    assert!(line_endpoints_to_underline_rect(&[50.0, 500.0, 250.0, 502.0], pbox, 0).is_some());
+    assert!(line_endpoints_to_underline_rect(&[50.0, 100.0, 50.0, 500.0], pbox, 0).is_none()); // vertical
+    assert!(line_endpoints_to_underline_rect(&[50.0, 500.0, 54.0, 500.0], pbox, 0).is_none()); // too short
+
+    assert!(
+        ink_stroke_to_underline_rect(&[50.0, 500.0, 120.0, 498.0, 200.0, 501.0], pbox, 0)
+            .is_some()
+    );
+    assert!(
+        ink_stroke_to_underline_rect(&[50.0, 200.0, 52.0, 350.0, 51.0, 500.0], pbox, 0)
+            .is_none()
+    );
+
+    // 3) Thin baseline stroke picks the text line sitting right ABOVE the stroke.
+    let page_bboxes = PageBBoxes {
+        page: 1,
+        width_pt: 500.0,
+        height_pt: 1000.0,
+        lines: vec![
+            LineBox {
+                rect: NormalizedRect::new(0.1, 0.20, 0.6, 0.22).unwrap(),
+                words: vec![WordBox {
+                    text: "Quantum".to_owned(),
+                    rect: NormalizedRect::new(0.1, 0.20, 0.3, 0.22).unwrap(),
+                }],
+            },
+            LineBox {
+                rect: NormalizedRect::new(0.1, 0.25, 0.6, 0.27).unwrap(),
+                words: vec![WordBox {
+                    text: "Below".to_owned(),
+                    rect: NormalizedRect::new(0.1, 0.25, 0.3, 0.27).unwrap(),
+                }],
+            },
+        ],
+    };
+    let thin_stroke = [NormalizedRect::new(0.08, 0.222, 0.35, 0.226).unwrap()];
+    assert_eq!(extract_text_for_rects(&page_bboxes, &thin_stroke, "Ink"), "Quantum");
+
+    // 4) Real PDF with indirect /Subtype /Squiggly, horizontal /Line, horizontal /Ink, vertical /Ink, and /FreeText.
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let squiggly_subtype_id = doc.add_object(Object::Name(b"Squiggly".to_vec()));
+    let a_squiggly = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => squiggly_subtype_id,
+        "Rect" => vec![50.into(), 800.into(), 200.into(), 820.into()],
+        "Contents" => Object::String(b"Entangled state".to_vec(), StringFormat::Literal),
+        "C" => vec![1.0.into(), 0.2.into(), 0.2.into()],
+    });
+    let a_line_h = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Line",
+        "L" => vec![50.into(), 700.into(), 250.into(), 700.into()],
+        "Rect" => vec![50.into(), 698.into(), 250.into(), 702.into()],
+    });
+    let a_ink_h = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Ink",
+        "InkList" => vec![Object::Array(vec![
+            50.into(), 600.into(), 140.into(), 598.into(), 240.into(), 602.into(),
+        ])],
+        "Rect" => vec![50.into(), 598.into(), 240.into(), 602.into()],
+    });
+    let a_ink_v = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Ink",
+        "InkList" => vec![Object::Array(vec![
+            40.into(), 100.into(), 40.into(), 300.into(),
+        ])],
+        "Rect" => vec![39.into(), 100.into(), 41.into(), 300.into()],
+    });
+    let a_freetext = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "FreeText",
+        "Rect" => vec![50.into(), 500.into(), 150.into(), 520.into()],
+        "Contents" => Object::String(b"Margin note".to_vec(), StringFormat::Literal),
+    });
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 500.into(), 1000.into()],
+        "Annots" => vec![
+            a_squiggly.into(),
+            a_line_h.into(),
+            a_ink_h.into(),
+            a_ink_v.into(),
+            a_freetext.into(),
+        ],
+    });
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+
+    let dir = TempDir::new().unwrap();
+    let pdf_path = dir.path().join("quantum.pdf");
+    doc.save(&pdf_path).unwrap();
+
+    let report = extract_pdf_annotations_report(&pdf_path).unwrap();
+    assert!(report.warning.is_none());
+    assert_eq!(report.annotations.len(), 3);
+    assert_eq!(report.annotations[0].subtype, "Squiggly");
+    assert_eq!(report.annotations[0].quote, "Entangled state");
+    assert_eq!(report.annotations[0].color, "red");
+    assert_eq!(report.annotations[1].subtype, "Line");
+    assert_eq!(report.annotations[2].subtype, "Ink");
+    assert_eq!(report.unhandled_subtypes.get("Ink"), Some(&1)); // rejected vertical stroke
+    assert_eq!(report.unhandled_subtypes.get("FreeText"), Some(&1));
+
+    // 5) Non-PDF / corrupt stub surfaces a clear non-fatal warning.
+    let bad_path = dir.path().join("bad.pdf");
+    fs::write(&bad_path, b"not a pdf").unwrap();
+    let bad_report = extract_pdf_annotations_report(&bad_path).unwrap();
+    assert!(bad_report.annotations.is_empty());
+    assert!(bad_report.warning.is_some());
 }

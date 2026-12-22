@@ -1,3 +1,4 @@
+pub mod annotations;
 pub mod cache;
 pub mod overlay;
 pub mod poppler;
@@ -55,6 +56,24 @@ pub struct OutlineEntry {
     pub children: Vec<OutlineEntry>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExtractedPdfAnnotation {
+    pub page: usize,
+    pub subtype: String,
+    pub rects: Vec<NormalizedRect>,
+    pub quote: String,
+    pub color: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AnnotationScanReport {
+    pub annotations: Vec<ExtractedPdfAnnotation>,
+    /// Counts of non-text-markup annotations (excluding `/Link` and `/Popup`) seen during scan.
+    pub unhandled_subtypes: std::collections::BTreeMap<String, usize>,
+    /// Non-fatal parse/decryption warning when `lopdf` could not fully inspect the PDF.
+    pub warning: Option<String>,
+}
+
 /// Pluggable PDF rendering & text-layout backend.
 /// Currently implemented via Poppler CLI tools; can be swapped for `pdfium-render` later.
 pub trait PdfBackend: Send + Sync {
@@ -64,5 +83,20 @@ pub trait PdfBackend: Send + Sync {
     fn extract_bboxes(&self, pdf_path: &Path) -> PdfResult<Vec<PageBBoxes>>;
     fn extract_outline(&self, _pdf_path: &Path) -> PdfResult<Vec<OutlineEntry>> {
         Ok(Vec::new())
+    }
+    /// Extracts plain text for each 1-indexed page (`out[page - 1]`).
+    fn extract_page_texts(&self, _pdf_path: &Path) -> PdfResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+    /// Extracts embedded annotations from the PDF file.
+    fn extract_annotations(&self, _pdf_path: &Path) -> PdfResult<Vec<ExtractedPdfAnnotation>> {
+        Ok(Vec::new())
+    }
+    /// Extracts embedded annotations along with diagnostic counts and any non-fatal warnings.
+    fn extract_annotations_report(&self, pdf_path: &Path) -> PdfResult<AnnotationScanReport> {
+        Ok(AnnotationScanReport {
+            annotations: self.extract_annotations(pdf_path)?,
+            ..AnnotationScanReport::default()
+        })
     }
 }

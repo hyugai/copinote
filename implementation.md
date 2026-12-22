@@ -607,3 +607,149 @@ Aligned `copinote`'s Ratatui UI/UX with `../copitask` while preserving `copinote
 - Updated hints across `src/app.rs`, `src/ui/command_bar.rs`, `src/ui/editor.rs`, and `src/ui/confirm.rs`.
 - Updated `tests/annotation_tests.rs` and `tests/command_tests.rs` (added `ex_commands_w_q_qbang_and_wq`, verified `/w` is unknown and `Ctrl+S` no longer saves).
 - Verified with `cargo test` (**35 passed, 0 failed, 0 warnings**) and `cargo build --release` (**0 warnings**).
+
+### Auto-Parse PDF Outline & Lazy Chapter Markdown Linking
+
+- **Cached outline extraction (`src/pdf/cache.rs`):** Added `outline_json_path`, `load_cached_outline`, and `get_or_extract_outline` storing parsed PDF bookmarks in `.cache/outline.json`.
+- **Auto-parse on `/pdf` and `/open` (`src/app.rs`):** Added `ensure_dom_outline_parsed()` and wired both `import_pdf_to_dom()` (`/pdf`, for new and existing DOMs) and `open_dom_pdf()` (`/open`) to extract/cache the outline into `.cache/outline.json` without eagerly writing `.md` files.
+- **Virtual outline chapters (`src/app.rs`, `src/ui/browser.rs`):** Added `EntityRef::OutlineChapter { project_slug, dom_slug, title, page, subsections }` rendered with `(ICON_CHAPTER, Color::DarkGray)` for outline entries that do not yet match a file in `dom.chapters` (via `chapter_rel_slug` / `chapter_rel_matches_slug`).
+- **Lazy creation & logical linking (`src/app.rs`):** Added `ensure_outline_chapter_materialized()` (creates `chapters/*.md` with `page: <N>` frontmatter and `## <Subsection>` headings, updating `dom.toml` without OS symlinks).
+  - Pressing `Enter` on an unannotated `OutlineChapter` creates and links the `.md` file, opens the DOM PDF (if not already open), and jumps straight to its `page` with focus on the PDF viewer.
+  - Running `/edit` on an unannotated `OutlineChapter` creates and links the `.md` file and opens it in `ChapterEditor`.
+- **Updated navigation/UI helpers (`src/app.rs`):** Handled `EntityRef::OutlineChapter` across `reload_tree`, `fuzzy_matches`, `refresh_preview`, `target_breadcrumb`, `active_project_slug`, `selected_dom_context`, `collapse_current`, `execute_confirmed_delete`, `PendingDelete::from_entity`, `edit_selected_entity`, and `expand_or_open_current`.
+- **Tests & Verification:** Fixed missing imports in `tests/pdf_poppler_tests.rs` and ran `cargo test` (**36 passed, 0 failed, 0 warnings**; `auto_parse_outline_on_open_and_lazy_create_on_enter` passing); release build previously passed (`cargo build --release`, 0 warnings).
+
+### Eager Auto-Parse PDF into Structured Chapter Markdown Files
+
+Updated to match the revised `plan.md` spec (replacing lazy virtual outline rows with eager structured chapter generation on `/pdf` and `/open`):
+
+- **PDF page text extraction (`src/pdf/mod.rs`, `src/pdf/poppler.rs`):** Added `PdfBackend::extract_page_texts(&self, pdf_path)` (default `Ok(Vec::new())`) and implemented it in `PopplerBackend` via `pdftotext <pdf> -` split on form-feed (`\x0c`) in `split_pdftotext_pages()`.
+- **Recursive structured chapter builder (`src/domain/chapter.rs`, `src/domain/mod.rs`, `src/storage/repo.rs`):**
+  - Added `ChapterSection`, `extract_paragraphs()`, `Chapter::new_structured()`, and `Repository::create_structured_chapter()`.
+  - Emits YAML `page: <N>` frontmatter, `# <Chapter>`, recursive `## <Section>` / `### <Subsection>` headings (clamped to `######`), and clean extracted paragraphs across each section's page span using a pre-order heading-matching cursor (avoids duplicating or dropping text for same-page siblings).
+  - Appends a `## Annotations` section with `copinote://ul/<id>` blockquotes for any existing `annotations.json` underlines inside the chapter's page range.
+  - Falls back to a clean structural skeleton when a page range has no extractable text (e.g., scanned PDF).
+- **Eager idempotent auto-parse on `/pdf` and `/open` (`src/app.rs`):**
+  - Replaced `ensure_dom_outline_parsed()` / `ensure_outline_chapter_materialized()` with `auto_parse_pdf_chapters()`.
+  - Reuses `.cache/outline.json`; skips `pdftotext` and file writes entirely when all chapter slugs already exist in `dom.chapters` (never overwrites or duplicates user-edited chapters).
+  - When a PDF has no embedded outline bookmarks and no chapters exist yet, creates a single fallback chapter (`01-<dom-title>.md`) covering pages `1..=page_count`.
+- **Cleanup (`src/app.rs`, `src/ui/browser.rs`):** Removed virtual `EntityRef::OutlineChapter`, `chapter_rel_matches_slug`, and unused `load_cached_outline` import.
+- **Tests & Verification:**
+  - Replaced `auto_parse_outline_on_open_and_lazy_create_on_enter` with `auto_parse_chapters_with_sections_subsections_and_paragraphs` in `tests/pdf_poppler_tests.rs` (verifying `split_pdftotext_pages`, recursive `#`/`##`/`###` headings, extracted paragraphs, `## Annotations` linking, idempotency across re-open without overwriting user edits, and no-outline fallback).
+  - Updated `tests/annotation_tests.rs` chapter numbering/order expectations (`01-raft.md` / `01-paper.md` auto-created before manual `/chapter` additions).
+  - Verified with `cargo test` (**36 passed, 0 failed, 0 warnings**) and `cargo build --release` (**0 warnings**).
+
+### Keep Browser Focus When Pressing `Enter` on a Chapter
+
+- Updated `App::open_chapter_in_pdf()` (`src/app.rs`) to keep `self.focus = Focus::Browser` after opening the PDF and jumping to the chapter's page, and to restore the selected chapter row (`select_chapter`) when `open_dom_pdf()` opens the PDF for the first time.
+- Updated `outline_extraction_and_enter_on_chapter_jumps_to_pdf_page` in `tests/pdf_poppler_tests.rs` to assert `Focus::Browser` and preserved chapter selection.
+- Verified with `cargo test` (**36 passed, 0 failed, 0 warnings**) and `cargo build --release` (**0 warnings**).
+
+### `plan.md` Streamlining: XDG Storage, `q` Quit, Remove Live Preview & Hide `DOM` Row
+
+- **XDG storage root (`src/config.rs`, `src/main.rs`):** Added `Config::from_xdg()` and `Config::from_env_values()` resolving `XDG_HOME/copinote` → `XDG_DATA_HOME/copinote` → `$HOME/.local/share/copinote` (fallback to `Config::discover_from(cwd)`). Switched `src/main.rs` to `Config::from_xdg(cwd)` (keeping `Config::for_repo_root` for tests) and deleted the repo-local `.copinote/` directory.
+- **Quit with `q` instead of `/q` (`src/command/mod.rs`, `src/command/handlers.rs`, `src/app.rs`, `src/ui/confirm.rs`, `src/ui/command_bar.rs`):** Removed `Command::Quit`, `"q" | "quit"` command parsing, and the `"q"` entry from `COMMAND_SPECS`. Bound Normal-mode `q` in `src/app.rs` to `self.request_quit()` (prompts on dirty editors; `:q`, `:q!`, `:wq` remain active). Updated Help overlay and command hints.
+- **Removed `Live Preview` panel (`src/ui/mod.rs`, deleted `src/ui/preview.rs`, `src/ui/command_bar.rs`, `src/app.rs`):** Removed `Focus::Preview`, `App::show_preview`, `preview_scroll`, `preview_text`, and vertical left-panel splitting so the Browser always fills 100% of the left column. `Tab` toggles `Browser ↔ RightPanel` when open and skips when hidden.
+- **Hidden intermediate `DOM` row (`src/app.rs`):** Updated `reload_tree()` and `fuzzy_matches()` to display `Project → PDF → Chapters` directly (using `dom.title` as the PDF node label and breadcrumb `Project > <PDF title>`), while keeping existing on-disk `doms/` storage layout compatible and retaining existing auto-parse on `/pdf` and `/open`. Expanding/collapsing chapters now works directly on the PDF node (`l`/`Enter` expand, `h` collapses or jumps back to `Project`, `h` on a chapter jumps back to its parent PDF).
+- **Tests & Verification:**
+  - Added `resolves_xdg_storage_root_precedence` in `tests/storage_tests.rs`.
+  - Updated `tests/command_tests.rs` (`/q` unknown, Normal-mode `q` quits & prompts when dirty), `tests/navigation_tests.rs` (`Project → PDF → Chapter` tree & 2-pane `Tab`), `tests/ui_tests.rs` (removed `Live Preview` assertions/test), and `tests/annotation_tests.rs` (tests `DomEditor` directly).
+  - Verified with `cargo test` (**36 passed, 0 failed, 0 warnings**) and `cargo build --release` (**0 warnings**).
+
+### Restrict App Exit Strictly to Normal-Mode `q`
+
+- Removed accidental `KeyCode::Char('q')` quit arms from Browser `handle_visual_key()` and both `ChapterEditor` (Normal and Visual) handlers in `src/app.rs`.
+- Removed the `Ctrl+C` immediate quit shortcut in `handle_normal_key()` (`src/app.rs`).
+- Updated `:q`, `:q!`, and `:wq` in `src/command/handlers.rs` so they only save/close an active right-panel editor; when no editor is active, they show `"q: exit"` without exiting.
+- Kept only `handle_normal_key` → `KeyCode::Char('q')` as the app exit keybinding (still prompting via `ConfirmQuit` on dirty editors).
+- Extended `ex_commands_w_q_qbang_and_wq` in `tests/command_tests.rs` to verify `:q`/`:q!`:`:wq` (no active editor), `Ctrl+C`, and Visual-mode `q` do not exit, while Normal-mode `q` does.
+- Verified with `cargo test` (**36 passed, 0 failed, 0 warnings**) and `cargo build --release` (**0 warnings**).
+
+### Unwrap `Part` Containers & Filter Front/Back-Matter in Outline Auto-Parse
+
+- **Root cause:** `auto_parse_pdf_chapters()` previously only read top-level (L1) entries from `.cache/outline.json`, turning `Part 1` / `Part 2` wrappers and front-matter (`Table of Contents`, `About this edition`, `About the author`) into chapter files instead of the real nested chapters (`1..16`).
+- **Fix (`src/app.rs`):** Added `is_part_container()`, `is_non_chapter_front_or_back_matter()`, and `extract_chapter_entries()` to recursively flatten `Part ...` container entries into their child chapters and skip common front/back-matter headings (falling back to the raw outline if filtering would drop everything).
+- **Existing DOM reset:** Cleared the 6 old `.md` files and reset `chapters = []` in `~/.local/share/copinote/projects/sr-quantum/doms/docker-deep-dive-zero-to-docker-in-a-single-book/dom.toml` so the next `/open` regenerates all 19 chapter files (`0: About the book`, `1..16`, `What next`, `Terminology`) with exact PDF page numbers.
+- **Tests & Verification:** Added `unwraps_part_containers_and_filters_front_matter` in `tests/pdf_poppler_tests.rs`. Verified with `cargo test` (**37 passed, 0 failed, 0 warnings**) and `cargo build --release` (**0 warnings**).
+
+### `Enter` Toggle on Project/PDF & Focus-Aware `/edit` PDF Routing
+
+- **`Enter` toggles open/close (`src/app.rs`):** Updated `expand_or_open_current()` so pressing `Enter` toggles `expanded_projects` (for `Project`) and `expanded_doms` (for `Pdf` and `Dom`). `l`/`Right` remains idempotent expand and `h`/`Left` remains collapse/jump-to-parent.
+- **Focus-aware & auto-opening `/edit` on PDF (`src/app.rs`):**
+  - Extracted `enter_pdf_annotate_mode(project_slug, dom_slug)` in `App`.
+  - Updated `edit_selected_entity()` to check `self.focus == Focus::RightPanel && matches!(self.right_panel, RightPanelView::OpenDom { .. })` first so `/edit` while focused on the open PDF viewer always enters PDF annotate mode (even if Browser selection rests on a `Chapter` `.md` row).
+  - Updated `/edit` on a closed `EntityRef::Pdf` row to automatically call `open_dom_pdf()` and enter PDF annotate mode in one step instead of refusing until `/open` is run.
+  - `/edit` while focused in the Browser on a `Chapter` `.md` row continues to open `RightEditor::Chapter`.
+- **Tests & Verification:**
+  - Extended `expand_collapse_and_tab_focus_cycling` in `tests/navigation_tests.rs` to assert `Enter` toggles both `Project` and `Pdf` nodes while `l` stays idempotent.
+  - Added `edit_on_closed_pdf_or_focused_pdf_viewer_enters_annotate_mode` in `tests/annotation_tests.rs` covering all three `/edit` routing paths.
+  - Updated `pdf_command_external_picker_outcomes` in `tests/command_tests.rs` for `/edit` auto-opening a closed PDF.
+  - Verified with `cargo test` (**38 passed, 0 failed, 0 warnings**) and `cargo build --release` (**0 warnings**).
+
+### Underline-Only Chapter Markdown & Page-Aware Underline Routing
+
+Updated to match the revised `plan.md` spec (`contain underlined texts only from user`):
+
+- **Underline-only chapter Markdown (`src/domain/chapter.rs`):**
+  - `Chapter::new()` now writes only `# <Title>` (removed placeholder `## Section / ### Subsection / Paragraph annotation.`).
+  - `Chapter::new_structured()` / `Chapter::new_with_outline()` now write only YAML `page: <N>` frontmatter, `# <Title>`, and existing user-created underline blockquotes (`copinote://ul/<id>`) whose page falls in `section.page..=end_page` (no PDF body text dump, no empty outline subsections, no placeholder text).
+  - Removed obsolete heading-matching and page-line slicing helpers (`normalize_heading_match`, `flatten_sections`, `find_heading_line`, `collect_page_lines`).
+- **Faster auto-parse (`src/app.rs`):** `auto_parse_pdf_chapters()` no longer invokes `pdftotext` (`extract_page_texts`) during `/pdf` or `/open`.
+- **Page-aware underline routing & auto-append (`src/app.rs`):**
+  - Added `find_chapter_for_page()` (selects the latest chapter with frontmatter `page <= target_page`, falling back to the first chapter or last if none have frontmatter).
+  - Added `append_underline_to_chapter_if_missing()` (idempotent duplicate guard checking `copinote://ul/<id>)`).
+  - Updated `underline_selection()` (`u`) to link and immediately append the underline blockquote into its owning chapter `.md`.
+  - Updated `cite_active_underline_to_chapter()` (`c`) to use `find_chapter_for_page()` and deduplicate already-cited underlines.
+- **Existing DOM reset:** Removed the 19 old chapter `.md` files and reset `chapters = []` in `~/.local/share/copinote/projects/sr-quantum/doms/docker-deep-dive-zero-to-docker-in-a-single-book/dom.toml`.
+- **Tests & Verification:**
+  - Updated `tests/pdf_poppler_tests.rs` (`outline_extraction_and_enter_on_chapter_jumps_to_pdf_page` and `auto_parse_chapters_with_sections_subsections_and_paragraphs`) to verify underline-only output and absence of PDF body dumps/placeholders.
+  - Updated `tests/annotation_tests.rs` (`pdf_annotate_underline_cite_two_way_jump_and_delete_strips_link`) to verify `u` routes & auto-appends to the owning chapter (`01-paper.md`) and `c` does not duplicate links.
+  - Verified with `cargo test` (**38 passed, 0 failed, 0 warnings**) and `cargo build --release` (**0 warnings**).
+
+### Detect & Import Embedded PDF `/Underline` and `/Highlight` Annotations (`lopdf`)
+
+- **Root cause:** Poppler CLI (`pdfinfo`, `pdftoppm`, `pdftotext`, `pdftohtml`) does not extract PDF `/Annots` entries, so pre-existing embedded `/Highlight` / `/Underline` annotations inside `document.pdf` were never imported into `annotations.json` or chapter `.md` files.
+- **Dependency (`Cargo.toml`):** Added pure-Rust `lopdf v0.48.0`.
+- **Extractor (`src/pdf/annotations.rs`, `src/pdf/mod.rs`, `src/pdf/poppler.rs`):**
+  - Added `ExtractedPdfAnnotation` and `PdfBackend::extract_annotations()`.
+  - Implemented `extract_pdf_annotations()` in `src/pdf/annotations.rs` reading `/Underline` and `/Highlight` entries per page, resolving inherited `/CropBox`/`/MediaBox`, flipping bottom-left `/QuadPoints` (and `/Rect` fallback) to top-left `NormalizedRect`s, mapping `/C` RGB to the nearest Copinote color, and decoding UTF-16BE / UTF-16LE / UTF-8 / PDFDocEncoding `/Contents`.
+  - Delegated `PopplerBackend::extract_annotations()` to it.
+- **Idempotent import & stale-link repair (`src/app.rs`):**
+  - Added `App::import_embedded_pdf_annotations()` (with `normalize_quote`, `rects_nearly_equal`, and `extract_text_for_rects` fallback when `/Contents` is empty).
+  - Always runs at the end of `auto_parse_pdf_chapters()` (even when all chapter `.md` files already exist), deduplicating against existing `annotations.json` entries, appending quotes into each owning chapter `.md`, and repairing stale `chapter` fields on existing underlines.
+- **Tests & Real-PDF Verification:**
+  - Added `embedded_pdf_annotations_coord_math_color_and_idempotent_import` in `tests/pdf_poppler_tests.rs`.
+  - Verified on Docker Deep Dive (`~/.local/share/copinote/projects/sr-quantum/doms/docker-deep-dive-zero-to-docker-in-a-single-book/`): imported all **5** embedded yellow `/Highlight` annotations on pages 14–15 into `chapters/02-1-containers-from-30-000-feet.md`, repaired the **2** stale `chapter` fields (`p.13` → `01-0-about-the-book.md`, `p.26` → `04-3-getting-docker.md`), and confirmed re-running imported **0** duplicates (`7` total underlines).
+  - Verified with `cargo test` (**39 passed, 0 failed, 0 warnings**) and `cargo build --release` (**0 warnings**).
+
+### Add `/refresh` Command for External PDF Underlines & Highlights
+
+- **Command & dispatch (`src/command/mod.rs`, `src/command/handlers.rs`):** Added `Command::Refresh` (`/refresh`, no args), `COMMAND_SPECS` entry, and dispatch to `App::refresh_active_pdf_annotations()`.
+- **Source PDF sync (`src/storage/repo.rs`):** Added `Repository::sync_dom_pdf_from_source()` comparing `dom.source_path`'s SHA-256 against `dom.pdf_sha256`; when changed externally, atomically replaces the managed read-only `document.pdf` and updates `pdf_sha256` in both `dom.toml` and `annotations.json`. Degrades gracefully if `source_path` is missing.
+- **Selective cache clear (`src/pdf/cache.rs`):** Added `clear_rendered_page_pngs()` removing only `.cache/page-*.png` files while preserving `.cache/outline.json` and `.cache/bboxes/`.
+- **Refresh flow (`src/app.rs`):** Added `resolve_refresh_target()` and `refresh_active_pdf_annotations()`:
+  - Syncs `source_path` → `document.pdf` if changed, clears stale rendered PNGs and viewer caches.
+  - Re-runs idempotent `import_embedded_pdf_annotations()` (additive, never deletes existing Copinote underlines/notes).
+  - Reloads the open PDF viewer image/protocol if affected, and reloads any clean (`!dirty`) open `ChapterEditor` buffer for that DOM (leaving dirty buffers intact with a status note).
+- **UI hints (`src/ui/confirm.rs`, `src/ui/command_bar.rs`):** Added `/refresh` to the Help overlay and status bar hint.
+- **Tests & Verification:**
+  - Extended `parses_valid_and_invalid_commands` in `tests/command_tests.rs` (`/refresh`, unexpected args, `/ref` autocomplete).
+  - Added `refresh_command_syncs_external_source_pdf_and_imports_annotations` in `tests/pdf_poppler_tests.rs` covering external PDF mutation, SHA-256 sync, stale PNG clearing, outline cache preservation, idempotent re-run, and missing `source_path`.
+  - Verified with `cargo test` (**40 passed, 0 failed, 0 warnings**) and `cargo build --release` (**0 warnings**).
+
+### General Embedded PDF Annotation Detection (`/Squiggly`, Heuristic `/Line` & `/Ink`, `/Rotate`, Diagnostics)
+
+- **Scan report & diagnostics (`src/pdf/mod.rs`, `src/pdf/annotations.rs`, `src/pdf/poppler.rs`):**
+  - Added `AnnotationScanReport { annotations, unhandled_subtypes, warning }` and `PdfBackend::extract_annotations_report()`.
+  - Stopped silently swallowing `lopdf::Document::load()` errors — surfaces non-fatal parse warnings in `/refresh` and attempts `doc.decrypt("")` for empty-password encrypted PDFs.
+  - Dereferences indirect `/Subtype` objects and counts unhandled non-`/Link`, non-`/Popup` subtypes in `unhandled_subtypes` so `/refresh` reports e.g. `(seen: 1 FreeText)`.
+- **Broader subtype & geometry support (`src/pdf/annotations.rs`):**
+  - Added `/Squiggly` alongside `/Underline` and `/Highlight`.
+  - Added heuristic horizontal underline detection for `/Line` (`line_endpoints_to_underline_rect`: `dx >= 0.02`, `dy <= max(dx * 0.15, 0.015)`) and `/Ink` (`ink_stroke_to_underline_rect`: `dx >= 0.02`, `dy <= max(dx * 0.20, 0.018)`).
+  - Added inherited page `/Rotate` (`0`/`90`/`180`/`270`) support via `resolve_page_rotation()` and `pdf_point_to_norm()`.
+- **Baseline-aware text fallback & `/refresh` feedback (`src/app.rs`):**
+  - Updated `extract_text_for_rects()` to extend the vertical match window upward (`Y_TOP_PAD_THIN = 0.028`) for thin strokes or `"Underline" | "Squiggly" | "Line" | "Ink"` and select the closest line sitting right above the stroke.
+  - Added `import_embedded_pdf_annotations_report()` and surfaced `warning` / `seen: ...` diagnostics in `refresh_active_pdf_annotations()` when 0 new annotations are imported.
+- **Tests & Verification:**
+  - Added `advanced_annotations_rotate_squiggly_line_ink_baseline_and_diagnostics` in `tests/pdf_poppler_tests.rs` (testing rotation math, `/Line` & `/Ink` acceptance/rejection, thin-baseline text fallback, real `lopdf`-generated PDF with indirect `/Subtype /Squiggly`, horizontal `/Line`, horizontal/vertical `/Ink`, `/FreeText`, and corrupt PDF warning).
+  - Verified with `cargo test` (**41 passed, 0 failed, 0 warnings**) and `cargo build --release` (**0 warnings**).

@@ -279,6 +279,42 @@ impl Repository {
         fs::remove_dir_all(&dir)
     }
 
+    /// Compares `dom.source_path`'s SHA-256 against `dom.pdf_sha256` and atomically replaces
+    /// the managed read-only `document.pdf` copy if the external source file changed.
+    /// Returns `(source_found, updated)`.
+    pub fn sync_dom_pdf_from_source(
+        &self,
+        project_slug: &str,
+        dom_slug: &str,
+    ) -> Result<(bool, bool)> {
+        let mut dom = self.load_dom(project_slug, dom_slug)?;
+        let source_path = Path::new(&dom.source_path);
+        if !source_path.exists() {
+            return Ok((false, false));
+        }
+
+        let new_sha = fs::sha256_file(source_path)?;
+        if new_sha == dom.pdf_sha256 {
+            return Ok((true, false));
+        }
+
+        let managed_pdf = self.dom_pdf_path(project_slug, &dom);
+        fs::copy_pdf_readonly(source_path, &managed_pdf)?;
+
+        dom.pdf_sha256 = new_sha.clone();
+        dom.touch();
+        fs::write_toml(&self.dom_manifest_path(project_slug, dom_slug), &dom)?;
+
+        let ann_path = self.dom_annotations_path(project_slug, dom_slug);
+        if ann_path.exists() {
+            let mut anns: AnnotationsFile = fs::read_json(&ann_path)?;
+            anns.pdf_sha256 = new_sha;
+            fs::write_json(&ann_path, &anns)?;
+        }
+
+        Ok((true, true))
+    }
+
     // --- Chapter CRUD ---
 
     pub fn create_chapter(
@@ -309,6 +345,28 @@ impl Repository {
         let mut dom = self.load_dom(project_slug, dom_slug)?;
         let next_index = self.next_chapter_index(&dom);
         let chapter = Chapter::new_with_outline(next_index, title, page, subsections)?;
+        let path = self.chapter_path(project_slug, dom_slug, &chapter.rel_path);
+
+        fs::atomic_write_string(&path, &chapter.content)?;
+        dom.add_chapter_ref(&chapter.rel_path);
+        fs::write_toml(&self.dom_manifest_path(project_slug, dom_slug), &dom)?;
+        Ok(chapter)
+    }
+
+    /// Creates a structured chapter Markdown file from a recursive outline section,
+    /// extracted PDF page text, and optional existing annotations.
+    pub fn create_structured_chapter(
+        &self,
+        project_slug: &str,
+        dom_slug: &str,
+        section: &crate::domain::ChapterSection,
+        end_page: usize,
+        page_texts: &[String],
+        annotations: Option<&AnnotationsFile>,
+    ) -> Result<Chapter> {
+        let mut dom = self.load_dom(project_slug, dom_slug)?;
+        let next_index = self.next_chapter_index(&dom);
+        let chapter = Chapter::new_structured(next_index, section, end_page, page_texts, annotations)?;
         let path = self.chapter_path(project_slug, dom_slug, &chapter.rel_path);
 
         fs::atomic_write_string(&path, &chapter.content)?;

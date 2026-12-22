@@ -147,20 +147,26 @@ fn universal_edit_project_dom_and_chapter_editors() {
     assert_eq!(proj.description, "Papers");
     assert_eq!(proj.tags, vec!["dist", "raft"]);
 
-    // Import PDF and add two chapters.
+    // Import PDF (auto-creates fallback `01-raft.md`) and add two chapters.
     let pdf_path = dir.path().join("raft.pdf");
     fs::write(&pdf_path, b"%PDF-1.4 mock").unwrap();
     execute_raw(&mut app, &format!("/open {}", pdf_path.display()));
     execute_raw(&mut app, "/chapter Intro");
     execute_raw(&mut app, "/chapter Methods");
 
-    // 2) Edit DOM: reorder chapters with Shift+J and save.
-    app.focus = Focus::Browser;
-    app.cursor = 1; // DOM row.
-    execute_raw(&mut app, "/edit");
+    // 2) Edit DOM directly (DOM wrapper is hidden in Browser tree): reorder chapters with Shift+J and save.
+    let initial_dom = app.repo().load_dom("systems", "raft").unwrap();
+    app.active_editor = Some(RightEditor::Dom(copinote::editor::DomEditor::new(
+        "systems".to_owned(),
+        initial_dom.slug.clone(),
+        initial_dom.title.clone(),
+        initial_dom.chapters.clone(),
+    )));
+    app.right_panel = RightPanelView::Edit;
+    app.focus_right_panel();
     assert!(matches!(app.active_editor, Some(RightEditor::Dom(_))));
     app.handle_key_event(key(KeyCode::Tab)); // Switch to chapter list.
-    app.handle_key_event(key(KeyCode::Char('J'))); // Swap Intro & Methods.
+    app.handle_key_event(key(KeyCode::Char('J'))); // Swap 01-raft & 02-intro.
     app.handle_key_event(key(KeyCode::Char(':')));
     app.handle_key_event(key(KeyCode::Char('w')));
     app.handle_key_event(key(KeyCode::Enter));
@@ -168,12 +174,16 @@ fn universal_edit_project_dom_and_chapter_editors() {
     let dom = app.repo().load_dom("systems", "raft").unwrap();
     assert_eq!(
         dom.chapters,
-        vec!["chapters/02-methods.md", "chapters/01-intro.md"]
+        vec![
+            "chapters/02-intro.md",
+            "chapters/01-raft.md",
+            "chapters/03-methods.md"
+        ]
     );
 
     // 3) Edit Chapter: inline Vim editor (o + insert + Esc + :w; ':' in insert writes literal ':').
     app.focus = Focus::Browser;
-    app.select_chapter("systems", "raft", "chapters/01-intro.md");
+    app.select_chapter("systems", "raft", "chapters/02-intro.md");
     execute_raw(&mut app, "/edit");
     assert!(matches!(app.active_editor, Some(RightEditor::Chapter(_))));
     app.handle_key_event(key(KeyCode::Char('o')));
@@ -193,7 +203,7 @@ fn universal_edit_project_dom_and_chapter_editors() {
 
     let saved_md = app
         .repo()
-        .load_chapter("systems", "raft", "chapters/01-intro.md")
+        .load_chapter("systems", "raft", "chapters/02-intro.md")
         .unwrap();
     assert!(saved_md.contains("Hello note"));
 }
@@ -213,23 +223,27 @@ fn pdf_annotate_underline_cite_two_way_jump_and_delete_strips_link() {
     execute_raw(&mut app, "/edit");
     assert!(app.pdf_viewer.as_ref().unwrap().annotate.active);
 
-    // Move to page 2, select "Consensus requires", underline with 'u', cite with 'c'.
+    // Move to page 2, select "Consensus requires", underline with 'u'.
+    // `u` auto-appends into the owning chapter (`01-paper.md`, `page: 1`), and `c` deduplicates.
     app.handle_key_event(key(KeyCode::PageDown));
     assert_eq!(app.pdf_viewer.as_ref().unwrap().current_page, 2);
     app.handle_key_event(key(KeyCode::Char('v')));
     app.handle_key_event(key(KeyCode::Char('l')));
     app.handle_key_event(key(KeyCode::Char('u')));
-    app.handle_key_event(key(KeyCode::Char('c')));
 
     let anns = app.repo().load_annotations("reading", "paper").unwrap();
     assert_eq!(anns.underlines.len(), 1);
     let ul = &anns.underlines[0];
     assert_eq!(ul.page, 2);
     assert_eq!(ul.quote, "Consensus requires");
+    assert_eq!(ul.chapter.as_deref(), Some("chapters/01-paper.md"));
+
+    // Pressing `c` again does not duplicate the link.
+    app.handle_key_event(key(KeyCode::Char('c')));
 
     let ch_md = app
         .repo()
-        .load_chapter("reading", "paper", "chapters/01-notes.md")
+        .load_chapter("reading", "paper", "chapters/01-paper.md")
         .unwrap();
     let links = extract_underline_links(&ch_md);
     assert_eq!(links.len(), 1);
@@ -239,7 +253,7 @@ fn pdf_annotate_underline_cite_two_way_jump_and_delete_strips_link() {
     app.pdf_goto_page(1);
     assert_eq!(app.pdf_viewer.as_ref().unwrap().current_page, 1);
     app.focus = Focus::Browser;
-    app.select_chapter("reading", "paper", "chapters/01-notes.md");
+    app.select_chapter("reading", "paper", "chapters/01-paper.md");
     execute_raw(&mut app, "/edit");
     app.handle_key_event(key(KeyCode::Char('G'))); // Last line has the link.
     app.handle_key_event(key(KeyCode::Enter));
@@ -276,7 +290,53 @@ fn pdf_annotate_underline_cite_two_way_jump_and_delete_strips_link() {
         .is_empty());
     let updated_md = app
         .repo()
-        .load_chapter("reading", "paper", "chapters/01-notes.md")
+        .load_chapter("reading", "paper", "chapters/01-paper.md")
         .unwrap();
     assert!(extract_underline_links(&updated_md).is_empty());
+}
+
+#[test]
+fn edit_on_closed_pdf_or_focused_pdf_viewer_enters_annotate_mode() {
+    let (dir, mut app) = setup_mock_app();
+    execute_raw(&mut app, "/project Docs");
+    let pdf_path = dir.path().join("guide.pdf");
+    fs::write(&pdf_path, b"%PDF-1.4 mock").unwrap();
+    let dom = app
+        .repo()
+        .create_dom_from_pdf("docs", "Guide", &pdf_path, 2)
+        .unwrap();
+    app.repo()
+        .create_chapter("docs", &dom.slug, "Intro")
+        .unwrap();
+    app.expand_dom("docs", &dom.slug);
+    app.reload_tree().unwrap();
+
+    // 1) `/edit` on a closed PDF row auto-opens the PDF and enters annotate mode.
+    app.focus = Focus::Browser;
+    app.select_pdf("docs", &dom.slug);
+    assert_eq!(app.right_panel, RightPanelView::Hidden);
+    execute_raw(&mut app, "/edit");
+    assert!(matches!(app.right_panel, RightPanelView::OpenDom { .. }));
+    assert!(app.active_editor.is_none());
+    assert!(app.pdf_viewer.as_ref().unwrap().annotate.active);
+    assert_eq!(app.focus, Focus::RightPanel);
+
+    // Exit annotate mode (Esc keeps PDF viewer open in read-only mode).
+    app.handle_key_event(key(KeyCode::Esc));
+    assert!(!app.pdf_viewer.as_ref().unwrap().annotate.active);
+
+    // 2) Select a Chapter `.md` row in Browser, focus open PDF viewer, run `/edit` ->
+    //    must annotate the open PDF rather than opening the Chapter Markdown editor.
+    app.select_chapter("docs", &dom.slug, "chapters/01-intro.md");
+    app.focus = Focus::RightPanel;
+    execute_raw(&mut app, "/edit");
+    assert!(matches!(app.right_panel, RightPanelView::OpenDom { .. }));
+    assert!(app.active_editor.is_none());
+    assert!(app.pdf_viewer.as_ref().unwrap().annotate.active);
+
+    // 3) Focus Browser on Chapter `.md` row and run `/edit` -> opens Chapter Markdown editor.
+    app.focus = Focus::Browser;
+    app.select_chapter("docs", &dom.slug, "chapters/01-intro.md");
+    execute_raw(&mut app, "/edit");
+    assert!(matches!(app.active_editor, Some(RightEditor::Chapter(_))));
 }

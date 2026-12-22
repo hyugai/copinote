@@ -101,9 +101,15 @@ fn parses_valid_and_invalid_commands() {
             title: "Leader Election".into()
         }
     );
+    assert_eq!(parse_command("/refresh").unwrap(), Command::Refresh);
+    assert!(matches!(
+        parse_command("/refresh extra"),
+        Err(CommandError::UnexpectedArg { command: "refresh", .. })
+    ));
+    assert!(suggest_commands("/ref").iter().any(|(u, _)| *u == "refresh"));
     assert_eq!(parse_command("/del").unwrap(), Command::Del);
     assert_eq!(parse_command("/w"), Err(CommandError::Unknown("w".into())));
-    assert_eq!(parse_command("/q").unwrap(), Command::Quit);
+    assert_eq!(parse_command("/q"), Err(CommandError::Unknown("q".into())));
     assert_eq!(parse_command("/help").unwrap(), Command::Help);
 
     assert_eq!(parse_command("   "), Err(CommandError::Empty));
@@ -181,8 +187,8 @@ fn command_mode_project_chapter_edit_del_and_quit() {
     app.handle_key_event(key(KeyCode::Esc));
     assert_eq!(app.mode, Mode::Normal);
 
-    // /q exits.
-    type_command(&mut app, "q");
+    // Normal-mode q exits (instead of /q).
+    app.handle_key_event(key(KeyCode::Char('q')));
     assert!(app.should_quit);
 }
 
@@ -244,10 +250,12 @@ fn pdf_command_external_picker_outcomes() {
     app.handle_key_event(key(KeyCode::Char('l')));
     assert_eq!(app.right_panel, RightPanelView::Hidden);
 
-    // /edit on unopened PDF refuses until /open is run.
+    // /edit on unopened PDF opens the PDF directly (into annotate mode or scanned notice).
     execute_raw(&mut app, "/edit");
+    assert!(matches!(app.right_panel, RightPanelView::OpenDom { .. }));
+    assert!(app.active_editor.is_none());
+    app.force_close_right_panel();
     assert_eq!(app.right_panel, RightPanelView::Hidden);
-    assert!(app.status.as_ref().unwrap().text.contains("/open"));
 
     // /open on selected Project is rejected; /open on selected PDF opens right panel.
     app.select_project("inbox");
@@ -284,7 +292,10 @@ fn dirty_editor_prompts_before_quit() {
     app.handle_key_event(key(KeyCode::Char('!'))); // Make project name dirty.
     assert!(app.is_dirty());
 
-    execute_raw(&mut app, "/q");
+    // Return focus to Browser, then Normal-mode q prompts before quit.
+    app.handle_key_event(key(KeyCode::Esc));
+    assert_eq!(app.focus, Focus::Browser);
+    app.handle_key_event(key(KeyCode::Char('q')));
     assert_eq!(app.mode, Mode::ConfirmQuit);
     assert!(!app.should_quit);
 
@@ -294,7 +305,7 @@ fn dirty_editor_prompts_before_quit() {
     assert!(!app.should_quit);
 
     // Save & quit persists change and exits.
-    execute_raw(&mut app, "/q");
+    app.handle_key_event(key(KeyCode::Char('q')));
     app.handle_key_event(key(KeyCode::Char('s')));
     assert!(app.should_quit);
     assert_eq!(app.repo().list_projects().unwrap()[0].name, "Notes!");
@@ -324,4 +335,24 @@ fn ex_commands_w_q_qbang_and_wq() {
     execute_raw(&mut app, ":wq");
     assert!(!app.has_right_panel());
     assert_eq!(app.repo().list_projects().unwrap()[0].name, "Alpha?");
+
+    // With no active editor, :q / :q! / :wq and Ctrl+C do not exit the app.
+    for cmd in [":q", ":q!", ":wq"] {
+        execute_raw(&mut app, cmd);
+        assert!(!app.should_quit);
+        assert_eq!(app.status.as_ref().unwrap().text, "q: exit");
+    }
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert!(!app.should_quit);
+
+    // Visual mode q does not exit either.
+    app.handle_key_event(key(KeyCode::Char('v')));
+    assert_eq!(app.mode, Mode::Visual);
+    app.handle_key_event(key(KeyCode::Char('q')));
+    assert!(!app.should_quit);
+    app.handle_key_event(key(KeyCode::Esc));
+
+    // Only Normal-mode q exits.
+    app.handle_key_event(key(KeyCode::Char('q')));
+    assert!(app.should_quit);
 }

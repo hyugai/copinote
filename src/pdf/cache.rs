@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::error::PdfError;
-use crate::pdf::{PageBBoxes, PdfBackend, PdfResult};
+use crate::pdf::{OutlineEntry, PageBBoxes, PdfBackend, PdfResult};
 
 pub const DEFAULT_RENDER_DPI: u16 = 200;
 
@@ -12,6 +12,46 @@ pub fn page_png_path(cache_dir: &Path, page: usize, dpi: u16) -> PathBuf {
 
 pub fn bboxes_json_path(cache_dir: &Path) -> PathBuf {
     cache_dir.join("bboxes.json")
+}
+
+pub fn outline_json_path(cache_dir: &Path) -> PathBuf {
+    cache_dir.join("outline.json")
+}
+
+/// Loads cached outline entries from `.cache/outline.json` without invoking any PDF tool.
+pub fn load_cached_outline(cache_dir: &Path) -> Vec<OutlineEntry> {
+    let path = outline_json_path(cache_dir);
+    let Ok(content) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<OutlineEntry>>(&content).unwrap_or_default()
+}
+
+/// Loads cached outline from `.cache/outline.json`, extracting via `backend` if missing.
+pub fn get_or_extract_outline(
+    backend: &dyn PdfBackend,
+    pdf_path: &Path,
+    cache_dir: &Path,
+) -> PdfResult<Vec<OutlineEntry>> {
+    let path = outline_json_path(cache_dir);
+    if path.exists() {
+        let content = fs::read_to_string(&path).map_err(|source| PdfError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        if let Ok(parsed) = serde_json::from_str::<Vec<OutlineEntry>>(&content) {
+            return Ok(parsed);
+        }
+    }
+
+    let outline = backend.extract_outline(pdf_path)?;
+    fs::create_dir_all(cache_dir).map_err(|source| PdfError::Io {
+        path: cache_dir.to_path_buf(),
+        source,
+    })?;
+    let encoded = serde_json::to_string(&outline)?;
+    fs::write(&path, encoded).map_err(|source| PdfError::Io { path, source })?;
+    Ok(outline)
 }
 
 pub fn bboxes_dir(cache_dir: &Path) -> PathBuf {
@@ -133,4 +173,21 @@ pub fn get_or_extract_bboxes(
         source,
     })?;
     Ok(pages)
+}
+
+/// Removes cached rendered `page-*.png` images inside `.cache/`, preserving
+/// `.cache/outline.json` and `.cache/bboxes/`.
+pub fn clear_rendered_page_pngs(cache_dir: &Path) {
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && name.starts_with("page-")
+            && name.ends_with(".png")
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }

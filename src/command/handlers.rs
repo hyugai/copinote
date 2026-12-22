@@ -32,7 +32,7 @@ pub fn execute_ex(app: &mut App, input: &str) {
                     app.close_right_panel();
                 }
             } else {
-                app.request_quit();
+                app.set_status(StatusLevel::Info, "q: exit");
             }
         }
         "q!" => {
@@ -40,7 +40,7 @@ pub fn execute_ex(app: &mut App, input: &str) {
                 app.force_close_right_panel();
                 app.set_status(StatusLevel::Info, "Discarded unsaved changes");
             } else {
-                app.should_quit = true;
+                app.set_status(StatusLevel::Info, "q: exit");
             }
         }
         "wq" => {
@@ -50,7 +50,7 @@ pub fn execute_ex(app: &mut App, input: &str) {
                     app.close_right_panel();
                 }
             } else {
-                app.request_quit();
+                app.set_status(StatusLevel::Info, "q: exit");
             }
         }
         other => {
@@ -124,6 +124,9 @@ pub fn execute(app: &mut App, cmd: Command) {
                 }
             },
         },
+        Command::Refresh => {
+            app.refresh_active_pdf_annotations();
+        }
         Command::Edit => {
             app.edit_selected_entity();
         }
@@ -140,9 +143,6 @@ pub fn execute(app: &mut App, cmd: Command) {
             };
             let pending = PendingDelete::from_entity(entity);
             app.open_confirm_delete(pending);
-        }
-        Command::Quit => {
-            app.request_quit();
         }
         Command::Help => {
             app.toggle_help();
