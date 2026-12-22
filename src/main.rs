@@ -40,13 +40,16 @@ fn desired_cursor_shape(app: &App) -> CursorShape {
     match app.mode {
         Mode::Command | Mode::FuzzySearch => CursorShape::Bar,
         Mode::Visual | Mode::VisualBlock => CursorShape::Block,
+        Mode::Normal if app.focus == Focus::LiveNote => CursorShape::Default,
         Mode::Normal
             if app.focus == Focus::RightPanel
                 && matches!(app.right_panel, RightPanelView::Edit) =>
         {
             match &app.active_editor {
-                Some(RightEditor::Chapter(ch)) if ch.insert_mode => CursorShape::Bar,
-                Some(RightEditor::Chapter(_)) => CursorShape::Block,
+                Some(RightEditor::Chapter(ch)) | Some(RightEditor::Note(ch)) if ch.insert_mode => {
+                    CursorShape::Bar
+                }
+                Some(RightEditor::Chapter(_)) | Some(RightEditor::Note(_)) => CursorShape::Block,
                 Some(RightEditor::Project(_)) => CursorShape::Bar,
                 Some(RightEditor::Dom(dom)) if dom.editing_title => CursorShape::Bar,
                 _ => CursorShape::Default,
@@ -68,8 +71,63 @@ fn restore_terminal() {
 fn main() -> anyhow::Result<()> {
     let cwd = env::current_dir()?;
     let config = Config::from_xdg(cwd);
-    let repo = Repository::init(config)?;
+    let repo = Repository::init(config.clone())?;
+
+    if let Some(subcmd) = env::args().nth(1) {
+        match subcmd.as_str() {
+            "login" => {
+                copinote::remote::oauth::login_interactive(&config.storage_root)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                println!("Signed in to Google Drive.");
+                if let Some(client) =
+                    copinote::remote::gdrive::GoogleDriveClient::from_storage_root(
+                        &config.storage_root,
+                    )
+                {
+                    match copinote::remote::sync::reconcile_once(&config.storage_root, &client) {
+                        Ok(s) => println!(
+                            "Initial sync complete (pushed: {}, pulled: {}, conflicts: {}).",
+                            s.pushed, s.pulled, s.conflicts
+                        ),
+                        Err(err) => eprintln!("Initial sync skipped (using local fallback): {err}"),
+                    }
+                }
+                return Ok(());
+            }
+            "logout" => {
+                copinote::remote::oauth::delete_token(&config.storage_root)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                copinote::remote::sync::SyncStateFile::delete(&config.storage_root)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                println!("Signed out from Google Drive (local files kept).");
+                return Ok(());
+            }
+            "sync" => {
+                let Some(client) = copinote::remote::gdrive::GoogleDriveClient::from_storage_root(
+                    &config.storage_root,
+                ) else {
+                    anyhow::bail!("Not signed in to Google Drive. Run `copinote login` first.");
+                };
+                let s = copinote::remote::sync::reconcile_once(&config.storage_root, &client)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                println!(
+                    "Synced (pushed: {}, pulled: {}, deleted_remote: {}, conflicts: {}).",
+                    s.pushed, s.pulled, s.deleted_remote, s.conflicts
+                );
+                return Ok(());
+            }
+            other => {
+                anyhow::bail!("Unknown subcommand: {other} (expected login, logout, or sync)");
+            }
+        }
+    }
+
     let mut app = App::new(repo)?;
+    if let Some(client) =
+        copinote::remote::gdrive::GoogleDriveClient::from_storage_root(&config.storage_root)
+    {
+        app.enable_remote_sync(std::sync::Arc::new(client));
+    }
 
     let prev_hook = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
@@ -119,6 +177,9 @@ fn main() -> anyhow::Result<()> {
     let run_result = (|| -> anyhow::Result<()> {
         loop {
             if app.poll_prefetch_results() {
+                needs_redraw = true;
+            }
+            if app.poll_sync_status() {
                 needs_redraw = true;
             }
 

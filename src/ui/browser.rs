@@ -12,6 +12,7 @@ const ICON_FOLDER_EMPTY: &str = "\u{f114}";
 const ICON_DOM: &str = "\u{f02d}";
 const ICON_PDF: &str = "\u{f1c1}";
 const ICON_CHAPTER: &str = "\u{f15c}";
+const ICON_NOTE: &str = "\u{f249}";
 
 fn entity_icon_and_color(node: &BrowserNode) -> (&'static str, Color) {
     match &node.entity {
@@ -24,6 +25,18 @@ fn entity_icon_and_color(node: &BrowserNode) -> (&'static str, Color) {
                 ICON_FOLDER_CLOSED
             };
             (icon, Color::Blue)
+        }
+        EntityRef::Note { .. } => {
+            let icon = if node.expandable {
+                if node.expanded {
+                    ICON_FOLDER_OPEN
+                } else {
+                    ICON_FOLDER_CLOSED
+                }
+            } else {
+                ICON_NOTE
+            };
+            (icon, Color::Cyan)
         }
         EntityRef::Dom { .. } => (ICON_DOM, Color::Yellow),
         EntityRef::Pdf { .. } => (ICON_PDF, Color::Magenta),
@@ -110,6 +123,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         let (icon, base_color) = entity_icon_and_color(node);
         let label = match &node.entity {
             EntityRef::Project { name, .. } => name.as_str(),
+            EntityRef::Note { display_name, .. } => display_name.as_str(),
             EntityRef::Dom { title, .. } => title.as_str(),
             EntityRef::Pdf { filename, .. } => filename.as_str(),
             EntityRef::Chapter { display_name, .. } => display_name.as_str(),

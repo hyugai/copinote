@@ -125,65 +125,52 @@ fn universal_edit_project_dom_and_chapter_editors() {
     let (dir, mut app) = setup_mock_app();
     execute_raw(&mut app, "/project Systems");
 
-    // 1) Edit Project: change description and tags, Esc to Browser, save with :w.
+    // 1) /edit is restricted to notes and PDFs (rejects Project).
     execute_raw(&mut app, "/edit");
-    assert!(matches!(app.active_editor, Some(RightEditor::Project(_))));
-    app.handle_key_event(key(KeyCode::Down)); // Description field.
-    for ch in "Papers".chars() {
+    assert!(app.active_editor.is_none());
+    assert!(app
+        .status
+        .as_ref()
+        .unwrap()
+        .text
+        .contains("effective for notes and PDFs"));
+
+    // Create standalone & nested notes via /note, then edit with Vim :w.
+    execute_raw(&mut app, "/note Overview");
+    execute_raw(&mut app, "/note Details");
+    assert!(app.repo().note_path("systems", "notes/overview.md").exists());
+    assert!(app
+        .repo()
+        .note_path("systems", "notes/overview/details.md")
+        .exists());
+    execute_raw(&mut app, "/edit");
+    assert!(matches!(app.active_editor, Some(RightEditor::Note(_))));
+    app.handle_key_event(key(KeyCode::Char('o')));
+    for ch in "Nested note body".chars() {
         app.handle_key_event(key(KeyCode::Char(ch)));
     }
-    app.handle_key_event(key(KeyCode::Down)); // Tags field.
-    for ch in "dist, raft".chars() {
-        app.handle_key_event(key(KeyCode::Char(ch)));
-    }
-    assert!(app.is_dirty());
     app.handle_key_event(key(KeyCode::Esc));
+    assert!(app.is_dirty());
     app.handle_key_event(key(KeyCode::Char(':')));
     app.handle_key_event(key(KeyCode::Char('w')));
     app.handle_key_event(key(KeyCode::Enter));
     assert!(!app.is_dirty());
+    assert!(app
+        .repo()
+        .load_note("systems", "notes/overview/details.md")
+        .unwrap()
+        .contains("Nested note body"));
 
-    let proj = app.repo().load_project("systems").unwrap();
-    assert_eq!(proj.description, "Papers");
-    assert_eq!(proj.tags, vec!["dist", "raft"]);
-
-    // Import PDF (auto-creates fallback `01-raft.md`) and add two chapters.
+    // Import PDF (auto-creates fallback `c1.raft.md`) and add two chapters.
     let pdf_path = dir.path().join("raft.pdf");
     fs::write(&pdf_path, b"%PDF-1.4 mock").unwrap();
     execute_raw(&mut app, &format!("/open {}", pdf_path.display()));
     execute_raw(&mut app, "/chapter Intro");
     execute_raw(&mut app, "/chapter Methods");
 
-    // 2) Edit DOM directly (DOM wrapper is hidden in Browser tree): reorder chapters with Shift+J and save.
-    let initial_dom = app.repo().load_dom("systems", "raft").unwrap();
-    app.active_editor = Some(RightEditor::Dom(copinote::editor::DomEditor::new(
-        "systems".to_owned(),
-        initial_dom.slug.clone(),
-        initial_dom.title.clone(),
-        initial_dom.chapters.clone(),
-    )));
-    app.right_panel = RightPanelView::Edit;
-    app.focus_right_panel();
-    assert!(matches!(app.active_editor, Some(RightEditor::Dom(_))));
-    app.handle_key_event(key(KeyCode::Tab)); // Switch to chapter list.
-    app.handle_key_event(key(KeyCode::Char('J'))); // Swap 01-raft & 02-intro.
-    app.handle_key_event(key(KeyCode::Char(':')));
-    app.handle_key_event(key(KeyCode::Char('w')));
-    app.handle_key_event(key(KeyCode::Enter));
-
-    let dom = app.repo().load_dom("systems", "raft").unwrap();
-    assert_eq!(
-        dom.chapters,
-        vec![
-            "chapters/02-intro.md",
-            "chapters/01-raft.md",
-            "chapters/03-methods.md"
-        ]
-    );
-
-    // 3) Edit Chapter: inline Vim editor (o + insert + Esc + :w; ':' in insert writes literal ':').
+    // 2) Edit Chapter note: inline Vim editor (o + insert + Esc + :w; Ctrl-s no longer saves).
     app.focus = Focus::Browser;
-    app.select_chapter("systems", "raft", "chapters/02-intro.md");
+    app.select_chapter("systems", "raft", "chapters/intro.md");
     execute_raw(&mut app, "/edit");
     assert!(matches!(app.active_editor, Some(RightEditor::Chapter(_))));
     app.handle_key_event(key(KeyCode::Char('o')));
@@ -203,7 +190,7 @@ fn universal_edit_project_dom_and_chapter_editors() {
 
     let saved_md = app
         .repo()
-        .load_chapter("systems", "raft", "chapters/02-intro.md")
+        .load_chapter("systems", "raft", "chapters/intro.md")
         .unwrap();
     assert!(saved_md.contains("Hello note"));
 }
@@ -227,35 +214,79 @@ fn pdf_annotate_underline_cite_two_way_jump_and_delete_strips_link() {
     // `u` auto-appends into the owning chapter (`01-paper.md`, `page: 1`), and `c` deduplicates.
     app.handle_key_event(key(KeyCode::PageDown));
     assert_eq!(app.pdf_viewer.as_ref().unwrap().current_page, 2);
+
+    // Annotate UI is minimal: no [CUR] or [VIS] footer line inside the PDF panel.
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 26)).unwrap();
+    terminal
+        .draw(|frame| copinote::ui::render(frame, &mut app))
+        .unwrap();
+    let cur_screen: String = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(!cur_screen.contains("[CUR]"));
+
     app.handle_key_event(key(KeyCode::Char('v')));
+    terminal
+        .draw(|frame| copinote::ui::render(frame, &mut app))
+        .unwrap();
+    let vis_screen: String = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(!vis_screen.contains("[VIS]"));
+
     app.handle_key_event(key(KeyCode::Char('l')));
     app.handle_key_event(key(KeyCode::Char('u')));
+
+    // Underlines are staged in memory until `:w` (dirty `*` shown in viewer title).
+    assert!(app.is_dirty());
+    assert!(app.pdf_viewer.as_ref().unwrap().dirty);
+    assert!(app
+        .repo()
+        .load_annotations("reading", "paper")
+        .unwrap()
+        .underlines
+        .is_empty());
+
+    // :w persists staged underlines and links the owning chapter (`c1.paper.md`).
+    execute_raw(&mut app, ":w");
+    assert!(!app.is_dirty());
+    assert!(!app.pdf_viewer.as_ref().unwrap().dirty);
 
     let anns = app.repo().load_annotations("reading", "paper").unwrap();
     assert_eq!(anns.underlines.len(), 1);
     let ul = &anns.underlines[0];
     assert_eq!(ul.page, 2);
     assert_eq!(ul.quote, "Consensus requires");
-    assert_eq!(ul.chapter.as_deref(), Some("chapters/01-paper.md"));
+    assert_eq!(ul.chapter.as_deref(), Some("chapters/paper.md"));
 
     // Pressing `c` again does not duplicate the link.
     app.handle_key_event(key(KeyCode::Char('c')));
 
     let ch_md = app
         .repo()
-        .load_chapter("reading", "paper", "chapters/01-paper.md")
+        .load_chapter("reading", "paper", "chapters/paper.md")
         .unwrap();
-    let links = extract_underline_links(&ch_md);
-    assert_eq!(links.len(), 1);
-    assert_eq!(links[0].underline_id, ul.id);
+    assert!(ch_md.contains("> Consensus requires"));
+    assert!(!ch_md.contains("copinote://ul/"));
+    assert!(!ch_md.contains("[p.2]"));
+    assert_eq!(ch_md.matches("> Consensus requires").count(), 1);
+    assert!(extract_underline_links(&ch_md).is_empty());
 
     // Reset to page 1, open chapter editor, jump back to underline via Enter!
     app.pdf_goto_page(1);
     assert_eq!(app.pdf_viewer.as_ref().unwrap().current_page, 1);
     app.focus = Focus::Browser;
-    app.select_chapter("reading", "paper", "chapters/01-paper.md");
+    app.select_chapter("reading", "paper", "chapters/paper.md");
     execute_raw(&mut app, "/edit");
-    app.handle_key_event(key(KeyCode::Char('G'))); // Last line has the link.
+    app.handle_key_event(key(KeyCode::Char('G'))); // Last line has the quote.
     app.handle_key_event(key(KeyCode::Enter));
     assert!(matches!(app.right_panel, RightPanelView::OpenDom { .. }));
     assert_eq!(app.pdf_viewer.as_ref().unwrap().current_page, 2);
@@ -269,7 +300,7 @@ fn pdf_annotate_underline_cite_two_way_jump_and_delete_strips_link() {
         Some(ul.id.as_str())
     );
 
-    // Re-enter annotate mode and /del active underline -> warns about link & strips on 'y'.
+    // Re-enter annotate mode and /del active underline -> warns about link & strips quote on 'y'.
     app.pdf_viewer.as_mut().unwrap().annotate.active = true;
     app.focus = Focus::RightPanel;
     execute_raw(&mut app, "/del");
@@ -290,8 +321,9 @@ fn pdf_annotate_underline_cite_two_way_jump_and_delete_strips_link() {
         .is_empty());
     let updated_md = app
         .repo()
-        .load_chapter("reading", "paper", "chapters/01-paper.md")
+        .load_chapter("reading", "paper", "chapters/paper.md")
         .unwrap();
+    assert!(!updated_md.contains("> Consensus requires"));
     assert!(extract_underline_links(&updated_md).is_empty());
 }
 
@@ -327,7 +359,7 @@ fn edit_on_closed_pdf_or_focused_pdf_viewer_enters_annotate_mode() {
 
     // 2) Select a Chapter `.md` row in Browser, focus open PDF viewer, run `/edit` ->
     //    must annotate the open PDF rather than opening the Chapter Markdown editor.
-    app.select_chapter("docs", &dom.slug, "chapters/01-intro.md");
+    app.select_chapter("docs", &dom.slug, "chapters/intro.md");
     app.focus = Focus::RightPanel;
     execute_raw(&mut app, "/edit");
     assert!(matches!(app.right_panel, RightPanelView::OpenDom { .. }));
@@ -336,7 +368,269 @@ fn edit_on_closed_pdf_or_focused_pdf_viewer_enters_annotate_mode() {
 
     // 3) Focus Browser on Chapter `.md` row and run `/edit` -> opens Chapter Markdown editor.
     app.focus = Focus::Browser;
-    app.select_chapter("docs", &dom.slug, "chapters/01-intro.md");
+    app.select_chapter("docs", &dom.slug, "chapters/intro.md");
     execute_raw(&mut app, "/edit");
     assert!(matches!(app.active_editor, Some(RightEditor::Chapter(_))));
+}
+
+#[test]
+fn chapter_editor_w_and_b_word_motions_wrap_and_support_counts() {
+    let (dir, mut app) = setup_mock_app();
+    execute_raw(&mut app, "/project Docs");
+    let pdf_path = dir.path().join("guide.pdf");
+    fs::write(&pdf_path, b"%PDF-1.4 stub").unwrap();
+    execute_raw(&mut app, &format!("/open {}", pdf_path.display()));
+    execute_raw(&mut app, "/chapter Notes");
+
+    let sample = "alpha beta: gamma\n\ndelta epsilon";
+    app.repo()
+        .save_chapter("docs", "guide", "chapters/notes.md", sample)
+        .unwrap();
+    app.focus = Focus::Browser;
+    app.select_chapter("docs", "guide", "chapters/notes.md");
+    execute_raw(&mut app, "/edit");
+
+    let pos = |app: &App| match app.active_editor.as_ref().unwrap() {
+        RightEditor::Chapter(ch) => (ch.row, ch.col),
+        _ => panic!("expected ChapterEditor"),
+    };
+
+    assert_eq!(pos(&app), (0, 0)); // 'a' in alpha
+
+    // w -> beta, 2w -> ':' (punct token), w -> gamma
+    app.handle_key_event(key(KeyCode::Char('w')));
+    assert_eq!(pos(&app), (0, 6));
+    app.handle_key_event(key(KeyCode::Char('2')));
+    app.handle_key_event(key(KeyCode::Char('w')));
+    assert_eq!(pos(&app), (0, 12)); // 'gamma' (skips ':' via count 2: ':' then 'gamma')
+
+    // w from gamma crosses empty line (row 1, col 0), next w lands on 'delta' (row 2, col 0)
+    app.handle_key_event(key(KeyCode::Char('w')));
+    assert_eq!(pos(&app), (1, 0));
+    app.handle_key_event(key(KeyCode::Char('w')));
+    assert_eq!(pos(&app), (2, 0));
+    app.handle_key_event(key(KeyCode::Char('w')));
+    assert_eq!(pos(&app), (2, 6)); // 'epsilon'
+
+    // b -> delta, b -> empty line, b -> gamma, 2b -> beta
+    app.handle_key_event(key(KeyCode::Char('b')));
+    assert_eq!(pos(&app), (2, 0));
+    app.handle_key_event(key(KeyCode::Char('b')));
+    assert_eq!(pos(&app), (1, 0));
+    app.handle_key_event(key(KeyCode::Char('b')));
+    assert_eq!(pos(&app), (0, 12));
+    app.handle_key_event(key(KeyCode::Char('2')));
+    app.handle_key_event(key(KeyCode::Char('b')));
+    assert_eq!(pos(&app), (0, 6)); // 'beta'
+
+    // Clamps cleanly at (0, 0).
+    app.handle_key_event(key(KeyCode::Char('9')));
+    app.handle_key_event(key(KeyCode::Char('b')));
+    assert_eq!(pos(&app), (0, 0));
+}
+
+#[test]
+fn refresh_targets_focused_chapter_editor_and_reloads_clean_buffer() {
+    use copinote::pdf::{AnnotationScanReport, ExtractedPdfAnnotation};
+
+    struct AnnotMockBackend {
+        page: PageBBoxes,
+        annots: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl PdfBackend for AnnotMockBackend {
+        fn page_count(&self, _pdf_path: &Path) -> PdfResult<usize> {
+            Ok(1)
+        }
+        fn render_page(
+            &self,
+            _pdf_path: &Path,
+            _page: usize,
+            _dpi: u16,
+            out_png: &Path,
+        ) -> PdfResult<PathBuf> {
+            if let Some(parent) = out_png.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            DynamicImage::ImageRgba8(RgbaImage::from_pixel(
+                100,
+                100,
+                Rgba([255, 255, 255, 255]),
+            ))
+            .save(out_png)
+            .unwrap();
+            Ok(out_png.to_path_buf())
+        }
+        fn extract_bboxes(&self, _pdf_path: &Path) -> PdfResult<Vec<PageBBoxes>> {
+            Ok(vec![self.page.clone()])
+        }
+        fn extract_annotations_report(&self, _pdf_path: &Path) -> PdfResult<AnnotationScanReport> {
+            if self.annots.load(std::sync::atomic::Ordering::SeqCst) {
+                Ok(AnnotationScanReport {
+                    annotations: vec![ExtractedPdfAnnotation {
+                        page: 1,
+                        subtype: "Underline".into(),
+                        rects: vec![NormalizedRect::new(0.1, 0.1, 0.55, 0.13).unwrap()],
+                        quote: "External underline quote".into(),
+                        color: "yellow".into(),
+                    }],
+                    ..AnnotationScanReport::default()
+                })
+            } else {
+                Ok(AnnotationScanReport::default())
+            }
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let repo = Repository::init(Config::for_repo_root(dir.path())).unwrap();
+    let has_annot = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let backend = Arc::new(AnnotMockBackend {
+        page: sample_page(1),
+        annots: Arc::clone(&has_annot),
+    });
+    let mut app = App::with_pdf_backend(repo, backend).unwrap();
+
+    execute_raw(&mut app, "/project Alpha");
+    let pdf_path = dir.path().join("paper.pdf");
+    fs::write(&pdf_path, b"%PDF-1.4 v1").unwrap();
+    execute_raw(&mut app, &format!("/open {}", pdf_path.display()));
+    execute_raw(&mut app, "/project Other");
+
+    // Open Alpha's chapter in the right-panel editor while keeping Browser cursor on `Other`.
+    app.expand_dom("alpha", "paper");
+    app.reload_tree().unwrap();
+    app.focus = Focus::Browser;
+    app.select_chapter("alpha", "paper", "chapters/paper.md");
+    execute_raw(&mut app, "/edit");
+    app.select_project("other");
+    app.focus = Focus::RightPanel; // Focused inside ChapterEditor, not Browser!
+
+    // External annotation appears; /refresh must resolve ChapterEditor's DOM (alpha/paper).
+    has_annot.store(true, std::sync::atomic::Ordering::SeqCst);
+    copinote::command::handlers::execute_raw(&mut app, "/refresh");
+
+    let anns = app.repo().load_annotations("alpha", "paper").unwrap();
+    assert_eq!(anns.underlines.len(), 1);
+    assert_eq!(anns.underlines[0].quote, "External underline quote");
+
+    // Clean ChapterEditor buffer should be reloaded with the new quote.
+    let editor_md = match app.active_editor.as_ref().unwrap() {
+        RightEditor::Chapter(ch) => ch.to_markdown(),
+        _ => panic!("expected ChapterEditor"),
+    };
+    assert!(editor_md.contains("External underline quote"));
+}
+
+#[test]
+fn open_pdf_shows_live_note_with_normal_insert_and_i_enters_pdf_insert_mode() {
+    let (dir, mut app) = setup_mock_app();
+    execute_raw(&mut app, "/project Study");
+    let pdf_path = dir.path().join("book.pdf");
+    fs::write(&pdf_path, b"%PDF-1.4 book").unwrap();
+    execute_raw(&mut app, &format!("/open {}", pdf_path.display()));
+
+    // Live note auto-loaded on /open alongside PDF.
+    assert!(app.live_note.is_some());
+    assert_eq!(app.focus, Focus::RightPanel);
+
+    // Pressing `i` in read-only PDF Normal mode enters PDF INSERT (underline) mode.
+    app.handle_key_event(key(KeyCode::Char('i')));
+    assert!(app.pdf_viewer.as_ref().unwrap().annotate.active);
+
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 28)).unwrap();
+    terminal
+        .draw(|frame| copinote::ui::render(frame, &mut app))
+        .unwrap();
+    let pdf_insert_screen: String = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(pdf_insert_screen.contains("[INSERT]"));
+    assert!(pdf_insert_screen.contains(" INSERT "));
+    assert!(pdf_insert_screen.contains("chapters/book.md"));
+
+    // Esc exits PDF INSERT back to read-only NORMAL.
+    app.handle_key_event(key(KeyCode::Esc));
+    assert!(!app.pdf_viewer.as_ref().unwrap().annotate.active);
+
+    // Tab cycles RightPanel -> Browser -> LiveNote -> RightPanel.
+    app.handle_key_event(key(KeyCode::Tab));
+    assert_eq!(app.focus, Focus::Browser);
+    app.handle_key_event(key(KeyCode::Tab));
+    assert_eq!(app.focus, Focus::LiveNote);
+
+    // Live Note shows NORMAL (not VIM NORMAL) and is strictly read-only (j/k only; `i` ignored).
+    terminal
+        .draw(|frame| copinote::ui::render(frame, &mut app))
+        .unwrap();
+    let live_screen: String = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(live_screen.contains(" NORMAL "));
+    assert!(live_screen.contains("[NORMAL]"));
+    assert!(!live_screen.contains("VIM NORMAL"));
+
+    app.handle_key_event(key(KeyCode::Char('i')));
+    assert!(!app.live_note.as_ref().unwrap().insert_mode);
+    app.handle_key_event(key(KeyCode::Char('j')));
+    assert_eq!(app.live_note.as_ref().unwrap().row, 1);
+    app.handle_key_event(key(KeyCode::Char('k')));
+    assert_eq!(app.live_note.as_ref().unwrap().row, 0);
+    // Non-j/k edit keys are ignored inside Live Note.
+    app.handle_key_event(key(KeyCode::Char('d')));
+    app.handle_key_event(key(KeyCode::Char('d')));
+    assert!(!app.live_note.as_ref().unwrap().dirty);
+
+    // Edit via /edit -> VIM NORMAL / VIM INSERT badges work.
+    app.handle_key_event(key(KeyCode::Tab)); // Back to RightPanel
+    app.handle_key_event(key(KeyCode::Tab)); // Browser
+    app.select_chapter("study", "book", "chapters/book.md");
+    execute_raw(&mut app, "/edit");
+    terminal
+        .draw(|frame| copinote::ui::render(frame, &mut app))
+        .unwrap();
+    let edit_normal_screen: String = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(edit_normal_screen.contains(" VIM NORMAL "));
+    assert!(edit_normal_screen.contains("[VIM NORMAL]"));
+
+    app.handle_key_event(key(KeyCode::Char('i')));
+    terminal
+        .draw(|frame| copinote::ui::render(frame, &mut app))
+        .unwrap();
+    let edit_insert_screen: String = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(edit_insert_screen.contains(" VIM INSERT "));
+    assert!(edit_insert_screen.contains("[VIM INSERT]"));
+    for ch in "Quick note".chars() {
+        app.handle_key_event(key(KeyCode::Char(ch)));
+    }
+    app.handle_key_event(key(KeyCode::Esc));
+    assert!(app.is_dirty());
+    execute_raw(&mut app, ":w");
+    assert!(!app.is_dirty());
+
+    let saved = app
+        .repo()
+        .load_chapter("study", "book", "chapters/book.md")
+        .unwrap();
+    assert!(saved.contains("Quick note"));
 }

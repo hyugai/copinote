@@ -6,5 +6,6 @@ pub mod editor;
 pub mod error;
 pub mod pdf;
 pub mod picker;
+pub mod remote;
 pub mod storage;
 pub mod ui;

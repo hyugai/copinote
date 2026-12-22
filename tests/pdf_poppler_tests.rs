@@ -141,16 +141,16 @@ fn overlay_draws_underline_pixels_at_scaled_coordinates() {
     let ul = Underline::new(1, vec![rect], "sample", "cyan", None).unwrap();
 
     let composited = apply_underlines(&base, &[&ul], None).to_rgba8();
-    // x in 20..=100, y around 40.
-    assert_eq!(*composited.get_pixel(50, 40), color_from_name("cyan"));
+    // All underlines render in red (x in 20..=100, y around 40).
+    assert_eq!(*composited.get_pixel(50, 40), color_from_name("red"));
     // Unrelated pixel stays white.
     assert_eq!(*composited.get_pixel(10, 10), white);
     assert_eq!(*composited.get_pixel(150, 40), white);
 
-    // Active underline uses bright orange highlight.
+    // Active underline uses brighter thicker red.
     let active = apply_underlines(&base, &[&ul], Some(&ul.id)).to_rgba8();
-    assert_eq!(*active.get_pixel(50, 40), Rgba([255, 110, 0, 255]));
-    assert_eq!(*active.get_pixel(50, 42), Rgba([255, 110, 0, 255]));
+    assert_eq!(*active.get_pixel(50, 40), Rgba([255, 50, 50, 255]));
+    assert_eq!(*active.get_pixel(50, 42), Rgba([255, 50, 50, 255]));
 }
 
 #[test]
@@ -199,9 +199,11 @@ fn poppler_smoke_test_and_app_open_flow() {
     app.handle_key_event(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
     assert_eq!(app.pdf_viewer.as_ref().unwrap().current_page, 2);
 
-    // Jump back to page 1 with gg.
+    // gg is disabled in read-only PDF view; Up returns to page 1.
     app.handle_key_event(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
     app.handle_key_event(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+    assert_eq!(app.pdf_viewer.as_ref().unwrap().current_page, 2);
+    app.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
     assert_eq!(app.pdf_viewer.as_ref().unwrap().current_page, 1);
 
     // Re-opening the same PDF reuses existing DOM (no duplicate created).
@@ -324,14 +326,21 @@ fn protocol_override_crop_math_and_text_fallback_guard() {
         }
         screen_sx.push('\n');
     }
-    assert!(screen_sx.contains("Proto: Sixel 8x16 raw"));
-    assert!(screen_sx.contains("Fit-Width 100%"));
-    assert!(screen_sx.contains("Up/Dn:pg +/-"));
+    assert!(!screen_sx.contains("Proto:"));
+    assert!(!screen_sx.contains("Opened '"));
 
     // w/b in read-only Sixel mode leaves current_bboxes unloaded and word_idx unchanged.
     app_sx.handle_key_event(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
     assert!(app_sx.pdf_viewer.as_ref().unwrap().current_bboxes.is_none());
     assert_eq!(app_sx.pdf_viewer.as_ref().unwrap().annotate.word_idx, 0);
+
+    // Read-only PDF view shows NORMAL badge (not PANEL) and restricts extra movement keys.
+    assert!(screen_sx.contains(" NORMAL "));
+    assert!(!screen_sx.contains(" PANEL "));
+    app_sx.handle_key_event(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE));
+    app_sx.handle_key_event(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+    app_sx.handle_key_event(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE));
+    assert_eq!(app_sx.pdf_viewer.as_ref().unwrap().current_page, 1);
 
     app_sx.pdf_viewer.as_mut().unwrap().invalidate_protocol_cache();
     assert!(app_sx.pdf_viewer.as_ref().unwrap().protocol_cache.is_empty());
@@ -656,9 +665,11 @@ fn auto_parse_chapters_with_sections_subsections_and_paragraphs() {
         .unwrap();
     assert!(deep_md.contains("page: 3"));
     assert!(deep_md.contains("# Deep Dive"));
-    assert!(deep_md.contains("Core algorithm description."));
+    assert!(deep_md.contains("> Core algorithm description."));
     assert!(!deep_md.contains("Closing deep dive remarks."));
-    assert!(deep_md.contains(&format!("copinote://ul/{ul_id}")));
+    assert!(!deep_md.contains("copinote://ul/"));
+    assert!(!deep_md.contains("[p.3]"));
+    let _ = ul_id;
 
     // Only real Chapter nodes exist in the browser tree.
     let chapter_count = app
@@ -923,19 +934,19 @@ fn embedded_pdf_annotations_coord_math_color_and_idempotent_import() {
     let anns = app.repo().load_annotations("study", &dom.slug).unwrap();
     assert_eq!(anns.underlines.len(), 2);
     assert_eq!(anns.underlines[0].quote, "Pre-existing highlight");
-    assert_eq!(anns.underlines[0].chapter.as_deref(), Some("chapters/01-1-first.md"));
+    assert_eq!(anns.underlines[0].chapter.as_deref(), Some("chapters/1-first.md"));
     assert_eq!(anns.underlines[1].quote, "BBox Fallback");
     assert_eq!(anns.underlines[1].color, "green");
-    assert_eq!(anns.underlines[1].chapter.as_deref(), Some("chapters/02-2-second.md"));
+    assert_eq!(anns.underlines[1].chapter.as_deref(), Some("chapters/2-second.md"));
 
     let ch1 = app
         .repo()
-        .load_chapter("study", &dom.slug, "chapters/01-1-first.md")
+        .load_chapter("study", &dom.slug, "chapters/1-first.md")
         .unwrap();
     assert!(ch1.contains("Pre-existing highlight"));
     let ch2 = app
         .repo()
-        .load_chapter("study", &dom.slug, "chapters/02-2-second.md")
+        .load_chapter("study", &dom.slug, "chapters/2-second.md")
         .unwrap();
     assert!(ch2.contains("BBox Fallback"));
 
@@ -1042,11 +1053,11 @@ fn refresh_command_syncs_external_source_pdf_and_imports_annotations() {
     assert_eq!(anns.pdf_sha256, dom_v2.pdf_sha256);
     assert_eq!(anns.underlines.len(), 1);
     assert_eq!(anns.underlines[0].quote, "Externally highlighted sentence");
-    assert_eq!(anns.underlines[0].chapter.as_deref(), Some("chapters/01-1-intro.md"));
+    assert_eq!(anns.underlines[0].chapter.as_deref(), Some("chapters/1-intro.md"));
 
     let ch_md = app
         .repo()
-        .load_chapter("notes", "external", "chapters/01-1-intro.md")
+        .load_chapter("notes", "external", "chapters/1-intro.md")
         .unwrap();
     assert!(ch_md.contains("Externally highlighted sentence"));
 
@@ -1195,14 +1206,16 @@ fn advanced_annotations_rotate_squiggly_line_ink_baseline_and_diagnostics() {
 
     let report = extract_pdf_annotations_report(&pdf_path).unwrap();
     assert!(report.warning.is_none());
-    assert_eq!(report.annotations.len(), 3);
+    assert_eq!(report.annotations.len(), 4);
     assert_eq!(report.annotations[0].subtype, "Squiggly");
     assert_eq!(report.annotations[0].quote, "Entangled state");
     assert_eq!(report.annotations[0].color, "red");
     assert_eq!(report.annotations[1].subtype, "Line");
     assert_eq!(report.annotations[2].subtype, "Ink");
+    assert_eq!(report.annotations[3].subtype, "FreeText");
+    assert_eq!(report.annotations[3].quote, "Margin note");
     assert_eq!(report.unhandled_subtypes.get("Ink"), Some(&1)); // rejected vertical stroke
-    assert_eq!(report.unhandled_subtypes.get("FreeText"), Some(&1));
+    assert_eq!(report.unhandled_subtypes.get("FreeText"), None);
 
     // 5) Non-PDF / corrupt stub surfaces a clear non-fatal warning.
     let bad_path = dir.path().join("bad.pdf");
@@ -1210,4 +1223,63 @@ fn advanced_annotations_rotate_squiggly_line_ink_baseline_and_diagnostics() {
     let bad_report = extract_pdf_annotations_report(&bad_path).unwrap();
     assert!(bad_report.annotations.is_empty());
     assert!(bad_report.warning.is_some());
+}
+
+#[test]
+fn extracts_strikeout_and_text_notes_skipping_empty_notes() {
+    use copinote::pdf::annotations::extract_pdf_annotations_report;
+    use lopdf::{Document, Object, StringFormat, dictionary};
+
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+
+    let a_strikeout = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "StrikeOut",
+        "Rect" => vec![50.into(), 700.into(), 200.into(), 720.into()],
+        "Contents" => Object::String(b"Obsolete claim".to_vec(), StringFormat::Literal),
+    });
+    let a_text_with_body = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Text",
+        "Rect" => vec![50.into(), 600.into(), 74.into(), 624.into()],
+        "Contents" => Object::String(b"Check equation 3".to_vec(), StringFormat::Literal),
+    });
+    let a_text_empty = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Text",
+        "Rect" => vec![80.into(), 600.into(), 104.into(), 624.into()],
+    });
+
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 500.into(), 1000.into()],
+        "Annots" => vec![a_strikeout.into(), a_text_with_body.into(), a_text_empty.into()],
+    });
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+
+    let dir = TempDir::new().unwrap();
+    let pdf_path = dir.path().join("notes.pdf");
+    doc.save(&pdf_path).unwrap();
+
+    let report = extract_pdf_annotations_report(&pdf_path).unwrap();
+    assert!(report.warning.is_none());
+    assert_eq!(report.annotations.len(), 2);
+    assert_eq!(report.annotations[0].subtype, "StrikeOut");
+    assert_eq!(report.annotations[0].quote, "Obsolete claim");
+    assert_eq!(report.annotations[1].subtype, "Text");
+    assert_eq!(report.annotations[1].quote, "Check equation 3");
 }

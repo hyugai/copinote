@@ -1,14 +1,18 @@
 pub mod annotation;
 pub mod chapter;
 pub mod dom;
+pub mod note;
 pub mod project;
 
 pub use annotation::{AnnotationsFile, NormalizedRect, Underline};
 pub use chapter::{
-    Chapter, ChapterSection, UnderlineLink, extract_paragraphs, extract_underline_links,
-    format_underline_quote, parse_chapter_frontmatter_page, resolve_chapter_page,
+    Chapter, ChapterSection, UnderlineLink, contains_underline_quote, count_underline_quote_refs,
+    extract_paragraphs, extract_underline_links, format_chapter_rel_path, format_underline_quote,
+    normalize_blockquote_text, parse_chapter_frontmatter_page, parse_chapter_index,
+    parse_legacy_chapter_rename, remove_underline_quote, resolve_chapter_page,
 };
 pub use dom::Dom;
+pub use note::{Note, derive_note_title, note_child_dir_rel};
 pub use project::Project;
 
 use crate::error::DomainError;

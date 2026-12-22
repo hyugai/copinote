@@ -7,15 +7,19 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use crate::app::{App, Focus, Mode, RightPanelView, StatusLevel};
 use crate::command::{autocomplete_candidate, command_takes_args, suggest_commands};
 use crate::editor::{EditorVisualKind, RightEditor};
+use crate::remote::SyncStatus;
 
 pub fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
     let chapter_visual = match &app.active_editor {
-        Some(RightEditor::Chapter(ch)) => ch.visual.as_ref().map(|v| v.kind),
+        Some(RightEditor::Chapter(ch)) | Some(RightEditor::Note(ch)) => {
+            ch.visual.as_ref().map(|v| v.kind)
+        }
         _ => None,
     };
+    let is_live_note = app.focus == Focus::LiveNote && app.live_note.is_some();
     let is_chapter_insert = matches!(
         app.active_editor,
-        Some(RightEditor::Chapter(ref ch)) if ch.insert_mode
+        Some(RightEditor::Chapter(ref ch)) | Some(RightEditor::Note(ref ch)) if ch.insert_mode
     );
     let is_editing = app.focus == Focus::RightPanel
         && matches!(app.right_panel, RightPanelView::Edit)
@@ -31,6 +35,7 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
 
     let (mode_label, mode_color) = match app.mode {
         Mode::Command => (" COMMAND ", Color::Yellow),
+        Mode::FuzzySearch if app.global_search_only => (" SEARCH ", Color::Cyan),
         Mode::FuzzySearch => (" FUZZY ", Color::Cyan),
         Mode::Visual => (" VIM VISUAL ", Color::LightMagenta),
         Mode::VisualBlock => (" VIM V-BLOCK ", Color::LightMagenta),
@@ -45,14 +50,22 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
             (" VIM VISUAL ", Color::LightMagenta)
         }
         Mode::Normal if is_editing => (" VIM NORMAL ", Color::Magenta),
+        Mode::Normal if is_live_note => (" NORMAL ", Color::Cyan),
         Mode::Normal if is_annotate_visual => (" VIM VISUAL ", Color::LightMagenta),
-        Mode::Normal if is_annotating => (" ANNOTATE ", Color::Magenta),
+        Mode::Normal if is_annotating => (" INSERT ", Color::Green),
+        Mode::Normal
+            if app.focus == Focus::RightPanel
+                && matches!(app.right_panel, RightPanelView::OpenDom { .. }) =>
+        {
+            (" NORMAL ", Color::Cyan)
+        }
         Mode::Normal if app.focus == Focus::RightPanel => (" PANEL ", Color::Cyan),
         Mode::Normal => (" NORMAL ", Color::Cyan),
     };
 
     let breadcrumb = app.cached_breadcrumb.as_str();
 
+    let (sync_label, sync_style) = remote_sync_indicator(app.sync_status);
     let mut spans = vec![
         Span::styled(
             mode_label,
@@ -61,6 +74,8 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
                 .fg(Color::Black)
                 .add_modifier(Modifier::BOLD),
         ),
+        Span::raw(" "),
+        Span::styled(sync_label, sync_style),
         Span::raw(" "),
         Span::styled(breadcrumb, Style::default().fg(Color::White)),
     ];
@@ -81,16 +96,18 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
         ));
     } else if app.pending_g {
         spans.push(Span::styled(" [g]", Style::default().fg(Color::Yellow)));
+    } else if app.pending_d {
+        spans.push(Span::styled(" [d]", Style::default().fg(Color::Yellow)));
     } else if app.pending_f {
         spans.push(Span::styled(" [f]", Style::default().fg(Color::Yellow)));
     }
 
-    if let Some(msg) = &app.status {
-        let style = if msg.level == StatusLevel::Error {
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(Color::Green)
-        };
+    if let Some(msg) = app
+        .status
+        .as_ref()
+        .filter(|m| m.level == StatusLevel::Error)
+    {
+        let style = Style::default().fg(Color::Red).add_modifier(Modifier::BOLD);
         spans.push(Span::raw("  |  "));
         spans.push(Span::styled(msg.text.as_str(), style));
     } else {
@@ -107,8 +124,9 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
             Mode::Normal if is_editing && chapter_visual.is_some() => {
                 "  |  h/j/k/l 0/$ gg/G  y: yank  d/x: del  o: swap  Esc: normal"
             }
+            Mode::Normal if is_live_note => "  |  j/k: scroll  Tab: panel  /: cmd",
             Mode::Normal if is_editing => {
-                "  |  i/a/o: insert  v/Ctrl+Q: visual  :w/:q/:wq  Esc: browser"
+                "  |  i/a/o: insert  v/Ctrl+Q: visual  f/F: search  :w/:q/:wq  Esc: browser"
             }
             Mode::Normal if is_annotating => {
                 "  |  h/j/k/l: span  v: visual  u: underline  c: cite  Esc: read-only"
@@ -122,6 +140,16 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
     }
 
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn remote_sync_indicator(status: SyncStatus) -> (&'static str, Style) {
+    let (label, color) = match status {
+        SyncStatus::Unauthenticated => ("[Local]", Color::Gray),
+        SyncStatus::Syncing => ("[Syncing]", Color::Yellow),
+        SyncStatus::Synced => ("[GDrive]", Color::Green),
+        SyncStatus::Offline => ("[Local]", Color::Red),
+    };
+    (label, Style::default().fg(color).add_modifier(Modifier::BOLD))
 }
 
 /// Renders the persistent 3-line bordered bottom Command input box
@@ -159,7 +187,11 @@ pub fn render_command_box(frame: &mut Frame, area: Rect, app: &App) {
         }
         Mode::FuzzySearch => (
             Style::default().fg(Color::Cyan),
-            " Fuzzy Search (Tab/S-Tab: move | Enter: jump | Esc: cancel) ",
+            if app.global_search_only {
+                " Global Note Search (Tab/S-Tab: move | Enter: jump | Esc: cancel) "
+            } else {
+                " Fuzzy Search (Tab/S-Tab: move | Enter: jump | Esc: cancel) "
+            },
             Line::from(vec![
                 Span::styled(
                     "> ",
@@ -346,11 +378,22 @@ pub fn render_fuzzy_popup(frame: &mut Frame, command_area: Rect, app: &App) {
         let items: Vec<ListItem> = matches
             .iter()
             .map(|m| {
-                ListItem::new(Line::from(vec![
+                let mut spans = vec![
                     Span::styled(m.name.clone(), Style::default().fg(Color::White)),
                     Span::raw("  "),
                     Span::styled(m.breadcrumb.clone(), Style::default().fg(Color::DarkGray)),
-                ]))
+                ];
+                if let (Some(line_idx), Some(snippet)) = (m.matched_line, m.snippet.as_deref()) {
+                    spans.push(Span::styled(
+                        format!(":{}  ", line_idx + 1),
+                        Style::default().fg(Color::Yellow),
+                    ));
+                    spans.push(Span::styled(
+                        snippet.to_owned(),
+                        Style::default().fg(Color::Gray),
+                    ));
+                }
+                ListItem::new(Line::from(spans))
             })
             .collect();
         let mut list_state = ListState::default();

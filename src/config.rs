@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 pub const STORAGE_DIR_NAME: &str = ".copinote";
 pub const PROJECTS_DIR_NAME: &str = "projects";
+pub const NOTES_DIR_NAME: &str = "notes";
 pub const DOMS_DIR_NAME: &str = "doms";
 pub const CHAPTERS_DIR_NAME: &str = "chapters";
 pub const CACHE_DIR_NAME: &str = ".cache";

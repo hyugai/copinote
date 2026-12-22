@@ -51,6 +51,10 @@ pub enum StorageError {
         dom: String,
         chapter: String,
     },
+    #[error("note not found: {project}/{note}")]
+    NoteNotFound { project: String, note: String },
+    #[error("note already exists: {project}/{note}")]
+    NoteAlreadyExists { project: String, note: String },
     #[error("underline not found: {0}")]
     UnderlineNotFound(String),
     #[error("source PDF not found: {0}")]

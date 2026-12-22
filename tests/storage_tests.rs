@@ -42,6 +42,63 @@ fn discovers_repo_root_from_nested_directory() {
 }
 
 #[test]
+fn nested_notes_crud_and_legacy_chapter_rename_migration() {
+    let (dir, repo) = setup_repo();
+    let project = repo.create_project("Notes Proj", "").unwrap();
+
+    // Standalone + nested notes on disk under notes/.
+    let root_note = repo.create_note(&project.slug, None, "Overview").unwrap();
+    assert_eq!(root_note.rel_path, "notes/overview.md");
+    let child_note = repo
+        .create_note(&project.slug, Some(&root_note.rel_path), "Details")
+        .unwrap();
+    assert_eq!(child_note.rel_path, "notes/overview/details.md");
+
+    let tree = repo.list_notes(&project.slug).unwrap();
+    assert_eq!(tree.len(), 1);
+    assert_eq!(tree[0].children.len(), 1);
+    assert_eq!(tree[0].children[0].rel_path, "notes/overview/details.md");
+
+    // Delete parent cascades to nested child folder.
+    repo.delete_note(&project.slug, &root_note.rel_path).unwrap();
+    assert!(repo.list_notes(&project.slug).unwrap().is_empty());
+
+    // Legacy `chapters/01-intro.md` and `chapters/c2.methods.md` migrate to `chapters/<slug>.md`.
+    let pdf_path = write_fake_pdf(&dir, "old.pdf", b"%PDF-1.4 legacy");
+    let mut dom = repo
+        .create_dom_from_pdf(&project.slug, "Old Book", &pdf_path, 5)
+        .unwrap();
+    let legacy_rel = "chapters/01-intro.md".to_owned();
+    let legacy_c_rel = "chapters/c2.methods.md".to_owned();
+    fs::write(
+        repo.chapter_path(&project.slug, &dom.slug, &legacy_rel),
+        "# Intro\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.chapter_path(&project.slug, &dom.slug, &legacy_c_rel),
+        "# Methods\n",
+    )
+    .unwrap();
+    dom.chapters = vec![legacy_rel.clone(), legacy_c_rel.clone()];
+    copinote::storage::fs::write_toml(
+        &repo.dom_manifest_path(&project.slug, &dom.slug),
+        &dom,
+    )
+    .unwrap();
+
+    let migrated = repo.load_dom(&project.slug, &dom.slug).unwrap();
+    assert_eq!(
+        migrated.chapters,
+        vec!["chapters/intro.md", "chapters/methods.md"]
+    );
+    assert!(repo.chapter_path(&project.slug, &dom.slug, "chapters/intro.md").exists());
+    assert!(repo.chapter_path(&project.slug, &dom.slug, "chapters/methods.md").exists());
+    assert!(!repo.chapter_path(&project.slug, &dom.slug, &legacy_rel).exists());
+    assert!(!repo.chapter_path(&project.slug, &dom.slug, &legacy_c_rel).exists());
+}
+
+#[test]
 fn resolves_xdg_storage_root_precedence() {
     let dir = TempDir::new().unwrap();
     let xdg_home = dir.path().join("xdg_home");
@@ -162,8 +219,8 @@ fn chapter_and_underline_linking_round_trip() {
     let ch2 = repo
         .create_chapter(&project.slug, &dom.slug, "Methods")
         .unwrap();
-    assert_eq!(ch1.rel_path, "chapters/01-intro.md");
-    assert_eq!(ch2.rel_path, "chapters/02-methods.md");
+    assert_eq!(ch1.rel_path, "chapters/intro.md");
+    assert_eq!(ch2.rel_path, "chapters/methods.md");
 
     let dom_reloaded = repo.load_dom(&project.slug, &dom.slug).unwrap();
     assert_eq!(dom_reloaded.chapters, vec![ch1.rel_path.clone(), ch2.rel_path.clone()]);
@@ -183,30 +240,32 @@ fn chapter_and_underline_linking_round_trip() {
     .unwrap();
     let ul = repo.add_underline(&project.slug, &dom.slug, ul).unwrap();
 
-    // Persist a chapter reference linking back to the underline.
+    // Persist a chapter blockquote without the [p.N](copinote://ul/...) line.
     let mut content = repo.load_chapter(&project.slug, &dom.slug, &ch2.rel_path).unwrap();
     content.push('\n');
-    content.push_str(&format_underline_quote(3, &ul.id, &ul.quote));
+    let formatted = format_underline_quote(3, &ul.id, &ul.quote);
+    assert_eq!(formatted, "> Exact extracted text span\n");
+    assert!(!formatted.contains("copinote://ul/"));
+    assert!(!formatted.contains("[p.3]"));
+    content.push_str(&formatted);
     repo.save_chapter(&project.slug, &dom.slug, &ch2.rel_path, &content)
         .unwrap();
 
-    let links = extract_underline_links(&content);
-    assert_eq!(links.len(), 1);
-    assert_eq!(links[0].label, "p.3");
-    assert_eq!(links[0].underline_id, ul.id);
+    assert!(extract_underline_links(&content).is_empty());
 
     let refs = repo
         .find_underline_references(&project.slug, &dom.slug, &ul.id)
         .unwrap();
     assert_eq!(refs, vec![(ch2.rel_path.clone(), 1)]);
 
-    // Delete underline and strip references from chapters.
+    // Delete underline and strip matching blockquote from chapters.
     let (_removed, stripped) = repo
         .delete_underline(&project.slug, &dom.slug, &ul.id, true)
         .unwrap();
     assert_eq!(stripped, 1);
 
     let updated_content = repo.load_chapter(&project.slug, &dom.slug, &ch2.rel_path).unwrap();
+    assert!(!updated_content.contains("> Exact extracted text span"));
     assert!(extract_underline_links(&updated_content).is_empty());
     assert!(repo
         .load_annotations(&project.slug, &dom.slug)

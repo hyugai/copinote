@@ -12,7 +12,7 @@ pub fn color_from_name(name: &str) -> Rgba<u8> {
         "green" => Rgba([40, 180, 80, 255]),
         "red" => Rgba([220, 60, 60, 255]),
         "magenta" => Rgba([200, 70, 200, 255]),
-        _ => Rgba([230, 180, 0, 255]),
+        _ => Rgba([220, 60, 60, 255]),
     }
 }
 
@@ -112,9 +112,9 @@ fn paint_underlines(rgba: &mut RgbaImage, underlines: &[&Underline], active_id: 
     for ul in underlines {
         let is_active = active_id == Some(ul.id.as_str());
         let color = if is_active {
-            Rgba([255, 110, 0, 255])
+            Rgba([255, 50, 50, 255])
         } else {
-            color_from_name(&ul.color)
+            Rgba([220, 60, 60, 255])
         };
         let thickness = if is_active {
             ACTIVE_UNDERLINE_THICKNESS

@@ -22,7 +22,7 @@ pub fn execute_ex(app: &mut App, input: &str) {
             app.save_active_editor();
         }
         "q" => {
-            if app.active_editor.is_some() {
+            if app.active_editor.is_some() || app.has_dirty_pdf() {
                 if app.is_dirty() {
                     app.set_status(
                         StatusLevel::Error,
@@ -36,7 +36,7 @@ pub fn execute_ex(app: &mut App, input: &str) {
             }
         }
         "q!" => {
-            if app.active_editor.is_some() {
+            if app.active_editor.is_some() || app.has_dirty_pdf() {
                 app.force_close_right_panel();
                 app.set_status(StatusLevel::Info, "Discarded unsaved changes");
             } else {
@@ -44,7 +44,7 @@ pub fn execute_ex(app: &mut App, input: &str) {
             }
         }
         "wq" => {
-            if app.active_editor.is_some() {
+            if app.active_editor.is_some() || app.has_dirty_pdf() {
                 app.save_active_editor();
                 if !app.is_dirty() {
                     app.close_right_panel();
@@ -70,6 +70,7 @@ pub fn execute(app: &mut App, cmd: Command) {
                     return;
                 }
                 app.select_project(&slug);
+                app.trigger_auto_sync();
                 app.set_status(
                     StatusLevel::Info,
                     format!("Created project '{}' ({})", project.name, slug),
@@ -77,6 +78,9 @@ pub fn execute(app: &mut App, cmd: Command) {
             }
             Err(err) => app.set_status(StatusLevel::Error, err.to_string()),
         },
+        Command::Note { title } => {
+            app.create_note(&title);
+        }
         Command::Chapter { title } => {
             let Some((project_slug, dom_slug)) = app.selected_dom_context() else {
                 app.set_status(
@@ -93,6 +97,7 @@ pub fn execute(app: &mut App, cmd: Command) {
                         return;
                     }
                     app.select_chapter(&project_slug, &dom_slug, &chapter.rel_path);
+                    app.trigger_auto_sync();
                     app.set_status(
                         StatusLevel::Info,
                         format!("Created chapter {}", chapter.rel_path),

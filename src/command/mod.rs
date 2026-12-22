@@ -4,11 +4,12 @@ use thiserror::Error;
 
 pub const COMMAND_SPECS: &[(&str, &str)] = &[
     ("project <name>", "Create a new project"),
+    ("note <title>", "Create a note under project or selected note"),
     ("pdf [start-dir]", "Open external file explorer to pick a PDF"),
     ("open [pdf-path]", "Open PDF in read-only view (creates/reuses DOM)"),
     ("refresh", "Sync & detect external PDF underlines/highlights"),
-    ("edit", "Edit selected entity in right panel"),
-    ("chapter <title>", "Add a new chapter markdown file"),
+    ("edit", "Edit selected note or PDF in right panel"),
+    ("chapter <title>", "Add a new chapter note to selected PDF"),
     ("del", "Delete selected entity (or active underline)"),
     ("help", "Toggle keybindings & command help"),
 ];
@@ -74,6 +75,7 @@ pub fn command_takes_args(cmd_name: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Project { name: String },
+    Note { title: String },
     Pdf { start_dir: Option<String> },
     Open { path: Option<String> },
     Refresh,
@@ -121,6 +123,18 @@ pub fn parse_command(input: &str) -> Result<Command, CommandError> {
             } else {
                 Ok(Command::Project {
                     name: rest.to_owned(),
+                })
+            }
+        }
+        "note" => {
+            if rest.is_empty() {
+                Err(CommandError::MissingArg {
+                    command: "note",
+                    expected: "<title>",
+                })
+            } else {
+                Ok(Command::Note {
+                    title: rest.to_owned(),
                 })
             }
         }

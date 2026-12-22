@@ -140,12 +140,18 @@ fn command_mode_project_chapter_edit_del_and_quit() {
     assert_eq!(app.nodes.len(), 1);
     assert_eq!(app.command_history, vec!["/project Systems".to_owned()]);
 
-    // Universal /edit targets Project in right panel; Esc returns focus to Browser.
+    // `/edit` is restricted to notes and PDFs (rejects Project).
+    execute_raw(&mut app, "/edit");
+    assert!(app.active_editor.is_none());
+    assert_eq!(app.focus, Focus::Browser);
+
+    // Create a note and verify /edit opens it in RightPanel; Tab returns focus to Browser.
+    execute_raw(&mut app, "/note Scratch");
     execute_raw(&mut app, "/edit");
     assert_eq!(app.focus, Focus::RightPanel);
     assert_eq!(app.right_panel, RightPanelView::Edit);
-    assert!(matches!(app.active_editor, Some(RightEditor::Project(_))));
-    app.handle_key_event(key(KeyCode::Esc));
+    assert!(matches!(app.active_editor, Some(RightEditor::Note(_))));
+    app.handle_key_event(key(KeyCode::Tab));
     assert_eq!(app.focus, Focus::Browser);
 
     // Create DOM and add chapter via /chapter.
@@ -157,11 +163,11 @@ fn command_mode_project_chapter_edit_del_and_quit() {
         .unwrap();
     app.expand_project("systems");
     app.reload_tree().unwrap();
-    app.cursor = 1; // Select DOM.
+    app.select_pdf("systems", &dom.slug);
 
     type_command(&mut app, "chapter Overview");
     let reloaded = app.repo().load_dom("systems", &dom.slug).unwrap();
-    assert_eq!(reloaded.chapters, vec!["chapters/01-overview.md".to_owned()]);
+    assert_eq!(reloaded.chapters, vec!["chapters/overview.md".to_owned()]);
 
     // /del opens confirm modal; 'n' cancels.
     type_command(&mut app, "del");
@@ -288,13 +294,15 @@ fn pdf_command_external_picker_outcomes() {
 fn dirty_editor_prompts_before_quit() {
     let (_dir, mut app) = setup_app();
     execute_raw(&mut app, "/project Notes");
+    execute_raw(&mut app, "/note Scratch");
     execute_raw(&mut app, "/edit");
-    app.handle_key_event(key(KeyCode::Char('!'))); // Make project name dirty.
+    app.handle_key_event(key(KeyCode::Char('o')));
+    app.handle_key_event(key(KeyCode::Char('!'))); // Make note dirty.
+    app.handle_key_event(key(KeyCode::Esc));
     assert!(app.is_dirty());
 
     // Return focus to Browser, then Normal-mode q prompts before quit.
-    app.handle_key_event(key(KeyCode::Esc));
-    assert_eq!(app.focus, Focus::Browser);
+    app.focus = Focus::Browser;
     app.handle_key_event(key(KeyCode::Char('q')));
     assert_eq!(app.mode, Mode::ConfirmQuit);
     assert!(!app.should_quit);
@@ -308,15 +316,22 @@ fn dirty_editor_prompts_before_quit() {
     app.handle_key_event(key(KeyCode::Char('q')));
     app.handle_key_event(key(KeyCode::Char('s')));
     assert!(app.should_quit);
-    assert_eq!(app.repo().list_projects().unwrap()[0].name, "Notes!");
+    assert!(app
+        .repo()
+        .load_note("notes", "notes/scratch.md")
+        .unwrap()
+        .contains('!'));
 }
 
 #[test]
 fn ex_commands_w_q_qbang_and_wq() {
     let (_dir, mut app) = setup_app();
     execute_raw(&mut app, "/project Alpha");
+    execute_raw(&mut app, "/note Draft");
     execute_raw(&mut app, "/edit");
-    app.handle_key_event(key(KeyCode::Char('!'))); // Dirty project editor.
+    app.handle_key_event(key(KeyCode::Char('o')));
+    app.handle_key_event(key(KeyCode::Char('!')));
+    app.handle_key_event(key(KeyCode::Esc));
     assert!(app.is_dirty());
 
     // :q refuses while dirty.
@@ -327,14 +342,24 @@ fn ex_commands_w_q_qbang_and_wq() {
     // :q! discards and closes editor.
     execute_raw(&mut app, ":q!");
     assert!(!app.has_right_panel());
-    assert_eq!(app.repo().list_projects().unwrap()[0].name, "Alpha");
+    assert!(!app
+        .repo()
+        .load_note("alpha", "notes/draft.md")
+        .unwrap()
+        .contains('!'));
 
     // :wq saves and closes editor.
     execute_raw(&mut app, "/edit");
+    app.handle_key_event(key(KeyCode::Char('o')));
     app.handle_key_event(key(KeyCode::Char('?')));
+    app.handle_key_event(key(KeyCode::Esc));
     execute_raw(&mut app, ":wq");
     assert!(!app.has_right_panel());
-    assert_eq!(app.repo().list_projects().unwrap()[0].name, "Alpha?");
+    assert!(app
+        .repo()
+        .load_note("alpha", "notes/draft.md")
+        .unwrap()
+        .contains('?'));
 
     // With no active editor, :q / :q! / :wq and Ctrl+C do not exit the app.
     for cmd in [":q", ":q!", ":wq"] {
@@ -355,4 +380,65 @@ fn ex_commands_w_q_qbang_and_wq() {
     // Only Normal-mode q exits.
     app.handle_key_event(key(KeyCode::Char('q')));
     assert!(app.should_quit);
+}
+
+#[test]
+fn exiting_note_or_chapter_edit_restores_last_opened_chapter_or_attached_pdf() {
+    let (_dir, mut app) = setup_app();
+    execute_raw(&mut app, "/project Study");
+    let pdf_path = _dir.path().join("book.pdf");
+    std::fs::write(&pdf_path, b"%PDF-1.4 stub").unwrap();
+    let dom = app
+        .repo()
+        .create_dom_from_pdf("study", "Book", &pdf_path, 3)
+        .unwrap();
+    let ch1 = app.repo().create_chapter("study", &dom.slug, "One").unwrap();
+    let ch2 = app.repo().create_chapter("study", &dom.slug, "Two").unwrap();
+    execute_raw(&mut app, "/note Scratch");
+    app.expand_project("study");
+    app.expand_dom("study", &dom.slug);
+    app.reload_tree().unwrap();
+
+    // Case 1: No prior /open -> /edit standalone note -> :q closes to Hidden.
+    app.select_note("study", "notes/scratch.md");
+    execute_raw(&mut app, "/edit");
+    execute_raw(&mut app, ":q");
+    assert_eq!(app.right_panel, RightPanelView::Hidden);
+
+    // Case 2: No prior /open -> /edit chapter note directly -> :wq opens attached chapter PDF.
+    app.select_chapter("study", &dom.slug, &ch2.rel_path);
+    execute_raw(&mut app, "/edit");
+    app.handle_key_event(key(KeyCode::Char('o')));
+    app.handle_key_event(key(KeyCode::Char('!')));
+    app.handle_key_event(key(KeyCode::Esc));
+    execute_raw(&mut app, ":wq");
+    assert!(matches!(
+        &app.right_panel,
+        RightPanelView::OpenDom {
+            project_slug,
+            dom_slug,
+        } if project_slug == "study" && dom_slug == &dom.slug
+    ));
+    assert_eq!(
+        app.live_note.as_ref().map(|n| n.rel_path.as_str()),
+        Some(ch2.rel_path.as_str())
+    );
+    assert!(app.live_note.as_ref().unwrap().to_markdown().contains('!'));
+
+    // Case 3: Most recently opened chapter is ch1 -> /edit standalone note -> :q restores ch1.
+    app.open_chapter_in_pdf("study", &dom.slug, &ch1.rel_path, "One");
+    app.select_note("study", "notes/scratch.md");
+    execute_raw(&mut app, "/edit");
+    execute_raw(&mut app, ":q");
+    assert!(matches!(
+        &app.right_panel,
+        RightPanelView::OpenDom {
+            project_slug,
+            dom_slug,
+        } if project_slug == "study" && dom_slug == &dom.slug
+    ));
+    assert_eq!(
+        app.live_note.as_ref().map(|n| n.rel_path.as_str()),
+        Some(ch1.rel_path.as_str())
+    );
 }

@@ -8,7 +8,7 @@ pub mod right_panel;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout};
 
-use crate::app::{App, Mode, RightPanelView};
+use crate::app::{App, Focus, Mode, RightPanelView};
 
 pub fn render(frame: &mut Frame, app: &mut App) {
     let root_chunks = Layout::default()
@@ -32,7 +32,24 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         }
     };
 
-    browser::render(frame, left_area, app);
+    if matches!(app.right_panel, RightPanelView::OpenDom { .. })
+        && let Some(live) = app.live_note.as_ref()
+    {
+        let left_panels = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+            .split(left_area);
+        browser::render(frame, left_panels[0], app);
+        let live_focused = app.focus == Focus::LiveNote;
+        let live_border = if !live_focused {
+            ratatui::style::Style::default().fg(ratatui::style::Color::DarkGray)
+        } else {
+            ratatui::style::Style::default().fg(ratatui::style::Color::Cyan)
+        };
+        editor::render_chapter_editor(frame, left_panels[1], live_border, live, live_focused, true);
+    } else {
+        browser::render(frame, left_area, app);
+    }
 
     command_bar::render_status_bar(frame, root_chunks[1], app);
     if matches!(app.mode, Mode::FuzzySearch) {

@@ -424,6 +424,74 @@ Aligned `copinote`'s Ratatui UI/UX with `../copitask` while preserving `copinote
 - Removed `App::pdf_fullscreen`, `toggle_pdf_fullscreen()`, the `z` keybinding, and fullscreen branches from `src/app.rs` (`Tab` / `Esc` / `force_close_right_panel`) and `src/ui/mod.rs`.
 - Removed `z:full` / `Fullscreen` references from `src/ui/pdf_view.rs`, `src/ui/confirm.rs`, and `tests/pdf_poppler_tests.rs`.
 - PDF viewer now always renders in the standard split view layout.
+
+### `/refresh` Subtypes & Chapter Editor `w`/`b` Motions
+
+- Extended `src/pdf/annotations.rs` (using existing `lopdf`) to also extract `/StrikeOut`, `/Text`, and `/FreeText` annotations (skipping note annotations without `/Contents`) alongside `/Underline`, `/Highlight`, `/Squiggly`, and heuristic horizontal `/Line` / `/Ink`.
+- Added Vim word-forward (`w`) and word-backward (`b`) motions with `<number>w`/`<number>b` count support and cross-line wrapping to `ChapterEditor` in `src/editor.rs` (`move_word_forward` / `move_word_backward`).
+- Wired `w`/`b` inside `handle_right_editor_key` for `RightEditor::Chapter` (Normal and Visual modes) in `src/app.rs` — leaving Browser and Read-only PDF untouched (existing PDF annotate `w`/`b` preserved).
+- Updated help text in `src/ui/confirm.rs` and added tests in `tests/annotation_tests.rs` and `tests/pdf_poppler_tests.rs`.
+- Updated `resolve_refresh_target()` in `src/app.rs` to also resolve focused `RightEditor::Chapter` and `RightEditor::Dom` editors, and extracted `ensure_dom_chapters()` so `/refresh` creates missing chapter `.md` files on updated/empty-chapter DOMs without double-scanning annotations (preserving `outline.json`).
+- Removed the `[CUR]` / `[VIS]` annotate footer line in `src/ui/pdf_view.rs` for a minimal PDF annotate UI (errors still render if present), and added `w/b` to the Chapter editor footer hint in `src/ui/editor.rs`.
+
+### Nested `note` Entities, `c<n>.<slug>.md` Chapters & Staged PDF `:w`
+
+- Added `src/domain/note.rs` and recursive `notes/` CRUD in `src/storage/repo.rs` (`projects/<slug>/notes/<note>.md` with child folder `notes/<note>/<child>.md` and cascading `/del`).
+- Wired `/note <title>` (effective on selected `Project` or `Note`), `EntityRef::Note` in the Browser tree (`src/ui/browser.rs`, `src/app.rs`), fuzzy search jump, and `RightEditor::Note(ChapterEditor)` in `src/editor.rs` / `src/ui/editor.rs`.
+- Switched chapter-note filenames to `chapters/c<number>.<lowercase-dashed-name>.md` (`src/domain/chapter.rs`) with automatic migration of legacy `NN-<slug>.md` files and `annotations.json` chapter back-references inside `load_dom` / `list_doms` (`src/storage/repo.rs`).
+- Narrowed `/edit` to `note` (standalone/nested & chapter) and `pdf` (rejecting `Project` / `DOM`).
+- Kept `:` as direct ex-command trigger (`:w`, `:q`, `:q!`, `:wq`) while `/` stays the CRUD Command mode trigger.
+- Staged PDF underlines in memory (`PdfViewerState.pending_annotations` + `dirty`) showing `*` in the PDF viewer title until `:w` commits `annotations.json` and links owning chapter notes (`:q` warns while dirty; `:q!` discards).
+
+### Plain `<slug>.md` Chapters, Read-Only PDF Movement Restriction & `NORMAL` Badge
+
+- Dropped the `c<n>.` prefix from chapter-note filenames (`src/domain/chapter.rs`, `src/storage/repo.rs`) so chapters are stored as `chapters/<lowercase-dashed-name>.md` (with `-2`, `-3` collision deduplication).
+- Extended `migrate_legacy_chapters()` to automatically rename both `c<n>.<slug>.md` and `<nn>-<slug>.md` files to `<slug>.md` and update `dom.toml` + `annotations.json` references.
+- Restricted Normal-mode movement in read-only PDF view (`src/app.rs`) to `j`/`k` (with counts) and `Up`/`Down`, disabling `PgDn`/`PgUp`, `[`/`]`, `Ctrl-d`/`Ctrl-u`, `gg`/`G`, `h`/`Left`, `l`/`Right`, and `Enter`.
+- Updated `src/ui/command_bar.rs` to show `NORMAL` instead of `PANEL` when focused on the read-only PDF viewer and to never render green `StatusLevel::Info` status messages globally (red errors stay visible; subtle dark-gray key hints show otherwise).
+- Removed the `"Proto: ..."` footer line from normal image mode in `src/ui/pdf_view.rs`.
+- Cleared the green `"Opened ..."` status message in `open_dom_pdf()` and `open_chapter_in_pdf()` (`src/app.rs`) while keeping SHA-256 mismatch errors and the missing-page-metadata fallback notice.
+
+### Phase A: Left-Panel `Live Note` & PDF `Insert` Mode
+
+- Added `Focus::LiveNote` and `App::live_note: Option<ChapterEditor>` (`src/app.rs`), auto-loaded with the selected chapter/standalone note (or open PDF's first chapter) whenever a PDF is open.
+- Split the left column vertically (`Browser` 45% top / `Live Note` 55% bottom) in `src/ui/mod.rs` using `editor::render_chapter_editor`, with full Normal/Insert/Visual, `w`/`b`, relative line numbers, and `:w` saving (and auto-reloading when clean after committing PDF annotations).
+- Wired **`i`** in read-only PDF Normal mode to enter PDF underline **`INSERT`** mode (`Esc` returns to read-only `NORMAL`), keeping `/edit` as an alias. Updated badges in `src/ui/command_bar.rs` and `src/ui/pdf_view.rs`, and cursor shape handling in `src/main.rs`.
+- Added `open_pdf_shows_live_note_with_normal_insert_and_i_enters_pdf_insert_mode` in `tests/annotation_tests.rs`.
+- Phase B (Google Drive sign-in/sync) remains pending credentials & sync model confirmation.
+
+### Phase B: Google Drive Sign-In & Implicit Auto-Sync
+
+- Added `ureq` (`2.12`, JSON + rustls) and `base64` (`0.21`) in `Cargo.toml`.
+- Added `src/remote/`:
+  - `mod.rs`: `RemoteStorage` trait, `RemoteFileMeta`, `SyncStatus`, and `should_sync_rel_path` (syncs `projects/`, skips `.cache/`).
+  - `oauth.rs`: OAuth 2.0 Authorization Code + PKCE (`S256`) loopback sign-in (`xdg-open`), scope `https://www.googleapis.com/auth/drive.file`, credentials from `COPINOTE_GDRIVE_CLIENT_ID`/`COPINOTE_GDRIVE_CLIENT_SECRET` or `$XDG_HOME/copinote/config.toml`, automatic refresh, and `0600` token persistence (`gdrive_token.json`).
+  - `gdrive.rs`: Google Drive REST API v3 client storing files in a visible `copinote/` folder with `appProperties.copinote_path` and `appProperties.copinote_sha256`.
+  - `sync.rs`: `reconcile_once` bidirectional reconciliation with `.conflict.md` backups on divergent Markdown edits, plus non-blocking `AutoSyncWorker` that coalesces writes and falls back quietly to local `$XDG_HOME/copinote` when offline/unauthenticated.
+- Added CLI subcommands `copinote login`, `copinote logout`, and `copinote sync` in `src/main.rs` and wired implicit `trigger_auto_sync()` hooks on local mutations (`/project`, `/note`, `/chapter`, `/open`, `/refresh`, `/del`, `:w`).
+- Added offline tests in `tests/remote_tests.rs` (PKCE, `0600` token file, `.cache/` skip, `.conflict.md` backup, delete propagation, implicit auto-sync, and offline fallback).
+
+### Installed on `PATH`
+
+- Symlinked `/home/cookies/.local/bin/copinote` → `/home/cookies/repos/copinote/target/release/copinote` so rebuilding with `cargo build --release` keeps `copinote` up to date on `PATH`.
+
+### Interactive Google Drive Credential Prompt
+
+- Added `save_credentials()` (atomic write, preserves unrelated `config.toml` keys, `0600` permissions on Unix) and `prompt_credentials_from()` in `src/remote/oauth.rs`.
+- When credentials are missing during `copinote login`, prompts for `Client ID` (required) and optional `Client Secret`, saves them under `[gdrive]` in `$XDG_HOME/copinote/config.toml`, and proceeds straight into the browser OAuth PKCE flow.
+- Added `prompt_and_save_credentials_preserves_config_and_permissions` in `tests/remote_tests.rs`.
+
+### Remote Storage Indicator
+
+- Added a compact right-aligned remote storage indicator inside `render_status_bar()` (`src/ui/command_bar.rs`) using a horizontal split: `[Local]` (DarkGray when unauthenticated, Red when offline fallback), `[Syncing]` (Yellow), and `[GDrive]` (Cyan).
+- Added `renders_remote_sync_indicator_states` in `tests/ui_tests.rs`.
+
+### Google Drive Upload 403 Fix
+
+- Moved `rel_path` out of `appProperties.copinote_path` (which hits Google Drive's 124-byte key+value limit on long chapter paths) into `description: "copinote:<rel_path>"` in `src/remote/gdrive.rs` (keeping `appProperties.copinote_sha256` at 79 bytes and falling back to legacy `appProperties.copinote_path` on reads).
+- Cached `rel_path -> remote_id` from `list_files()` to eliminate the redundant per-file lookup GET on upload.
+- Added `format_ureq_error()` to surface Google Drive's full HTTP error body and `with_retry()` backoff (up to 3 attempts) for transient `429` / `userRateLimitExceeded` / `rateLimitExceeded` / `5xx` responses.
+- Added `gdrive_long_path_description_encoding_and_retry_classification` in `tests/remote_tests.rs`.
 - Removed the static yellow `/` prefix in `src/ui/command_bar.rs`, rendering `app.command_input` directly in `Color::White` and positioning the cursor at `app.command_cursor`.
 - Updated `tests/command_tests.rs` and `tests/ui_tests.rs` (including assertions for `Color::White` on `/` and deleting `/` with `Backspace`), and verified with `cargo test` (**28 passed, 0 failed, 0 warnings**).
 
@@ -753,3 +821,64 @@ Updated to match the revised `plan.md` spec (`contain underlined texts only from
 - **Tests & Verification:**
   - Added `advanced_annotations_rotate_squiggly_line_ink_baseline_and_diagnostics` in `tests/pdf_poppler_tests.rs` (testing rotation math, `/Line` & `/Ink` acceptance/rejection, thin-baseline text fallback, real `lopdf`-generated PDF with indirect `/Subtype /Squiggly`, horizontal `/Line`, horizontal/vertical `/Ink`, `/FreeText`, and corrupt PDF warning).
   - Verified with `cargo test` (**41 passed, 0 failed, 0 warnings**) and `cargo build --release` (**0 warnings**).
+
+### Remote Sync Indicator Placement & Color
+
+- Placed `[Local]` / `[Syncing]` / `[GDrive]` directly next to the mode badge (e.g., `NORMAL`) in `render_status_bar` (`src/ui/command_bar.rs`), removing it from the `Command` box top border.
+- Changed `[GDrive]` (`SyncStatus::Synced`) foreground color to `Color::Green` (bold), keeping `Gray` (`Unauthenticated`), `Red` (`Offline`), and `Yellow` (`Syncing`).
+- Updated `renders_remote_sync_indicator_states` in `tests/ui_tests.rs` to verify position directly after `NORMAL`, color, and bold modifier.
+
+### Soft-Wrapping Underlined Quotes & Normal-Mode Deletion
+
+- **Soft-wrapping in `render_chapter_editor()` (`src/ui/editor.rs`):**
+  - Added `wrap_line_ranges()` to wrap long lines at word boundaries (falling back to character boundaries for long tokens/URLs) within `sections[0].width - gutter_width`, keeping the relative line-number gutter on the first visual row and blank padding on continuation rows.
+  - Preserved Visual selection highlighting across wrapped rows, switched vertical scrolling to visual rows, and updated cursor placement to exact wrapped `(screen_x, screen_y)` coordinates.
+  - Fixes clipped underlined blockquotes and `copinote://ul/...` links in both the right-panel Note/Chapter editor and the left-bottom `Live Note` panel.
+- **Normal-mode deletion (`src/editor.rs`, `src/app.rs`, `src/ui/command_bar.rs`):**
+  - Added `pending_d` and `yank_linewise` to `ChapterEditor` with `delete_lines()` (`dd` with counts, linewise `p`/`P`), `delete_word_forward()` (`dw` with counts), and `delete_to_line_end()` (`D`), wired in both `handle_live_note_key` and `handle_right_editor_key`.
+  - Added `pending_d` to `App` (with `[d]` status indicator) and wired `dd` in Browser Normal mode to trigger inline `ConfirmDelete` for the selected entity.
+- **Tests (`tests/ui_tests.rs`):** Added `chapter_editor_soft_wraps_long_underlined_quote_with_continuation_gutter` and `normal_mode_deletion_dd_dw_d_end_and_browser_dd`.
+
+### Remove `[p.<n>](copinote://ul/<id>)` Line From Underlined Quotes
+
+- Updated `format_underline_quote()` (`src/domain/chapter.rs`) to emit only `> <quote>\n` without the trailing `> — [p.<n>](copinote://ul/<id>)` line.
+- Added `normalize_blockquote_text()`, `count_underline_quote_refs()`, `contains_underline_quote()`, and `remove_underline_quote()` (re-exported in `src/domain/mod.rs`).
+- Updated `append_underline_to_chapter_if_missing()` (`src/app.rs`) to deduplicate by normalized blockquote text as well as legacy `copinote://ul/<id>` links.
+- Updated `Repository::find_underline_references()` and `Repository::delete_underline()` (`src/storage/repo.rs`) to fall back to matching blockquote text when no legacy link exists.
+- Added `App::find_underline_id_for_line()` (`src/app.rs`) so `Enter` on a quote line in `Live Note` or chapter editor still jumps to the PDF page and highlights the underline.
+- Updated `tests/annotation_tests.rs`, `tests/pdf_poppler_tests.rs`, `tests/storage_tests.rs`, and `tests/ui_tests.rs`.
+
+### Live Note Read-Only (`NORMAL`), `/edit` Vim Badges, and Inline Search (`f`/`F`)
+
+- **Read-only `Live Note` during `/open` (`src/app.rs`, `src/ui/mod.rs`, `src/ui/editor.rs`, `src/ui/command_bar.rs`, `src/main.rs`):**
+  - Restricted `handle_live_note_key()` to `j`/`k` (`Up`/`Down` with counts), `Tab`, `/`, `:`, and `Esc` (removed `i` and all edit/visual/motion keys; editing is via `/edit`).
+  - Displayed `NORMAL` (`Cyan` badge and border) with no edit cursor in `Live Note`.
+- **Restored `/edit` Vim badges (`src/ui/command_bar.rs`, `src/ui/editor.rs`):**
+  - Restored `VIM NORMAL` (`Magenta`), `VIM INSERT` (`Green`), `VIM VISUAL`, and `VIM V-BLOCK` for `/edit` right-panel `Chapter` and `Note` editors (also fixed `Note` visual badge lookup in `command_bar.rs`).
+- **Inline search inside `/edit` (`src/editor.rs`, `src/app.rs`, `src/ui/editor.rs`):**
+  - Added `search_input`, `search_query`, `search_forward`, `start_search()`, `search_matches_in_line()`, `find_next_match()`, and `clear_search()` on `ChapterEditor`.
+  - Wired `f` (forward) / `F` (backward) search prompt, `Enter` jump (wrapping), `n`/`N` repeat, `Esc` clear, and yellow match highlighting (preserving wrapped lines).
+- **Tests:** Updated `open_pdf_shows_live_note_with_normal_insert_and_i_enters_pdf_insert_mode` (`tests/annotation_tests.rs`) and added `chapter_editor_inline_search_f_forward_f_backward_and_highlights` (`tests/ui_tests.rs`).
+
+### Global Note-Content Search (`/` during `/edit`)
+
+- Added `global_search_only`, `FuzzyMatch::{matched_line, snippet}`, and `App::global_note_matches()` (`src/app.rs`) scanning all standalone/nested notes and DOM chapter `.md` files case-insensitively by content line.
+- Pressing `/` inside `/edit` (`RightEditor::Chapter` / `RightEditor::Note`, Normal mode) opens `Mode::FuzzySearch` in global note search mode (` SEARCH ` badge, `Global Note Search` prompt, snippet with line number `:N`), while keeping `ff` fuzzy search untouched.
+- Selecting a result with `Enter` expands parent nodes, opens `/edit` on the target note/chapter, jumps cursor directly to the matched line/column, and sets `search_query` for highlighting and `n`/`N` navigation.
+- Updated `refresh_targets_focused_chapter_editor_and_reloads_clean_buffer` (`tests/annotation_tests.rs`) to invoke `/refresh` via `handlers::execute_raw`, and added `slash_during_edit_opens_global_note_search_and_jumps_to_line` (`tests/ui_tests.rs`).
+
+### Red Underlines & Removed Selected-Line Background Outside Browser
+
+- Changed default underline color to `"red"` in `src/app.rs` and `src/pdf/annotations.rs`.
+- Updated `paint_underlines()` and `color_from_name()` fallback (`src/pdf/overlay.rs`) to render all underlines in red (`Rgba([220, 60, 60, 255])`) and active underlines in brighter/thicker red (`Rgba([255, 50, 50, 255])`).
+- Removed `Color::DarkGray` selected-line background from `render_chapter_editor()`, `render_dom_editor()`, and `render_project_editor()` (`src/ui/editor.rs`), keeping `src/ui/browser.rs` untouched.
+- Updated `overlay_draws_underline_pixels_at_scaled_coordinates` (`tests/pdf_poppler_tests.rs`) and added background assertion in `chapter_editor_soft_wraps_long_underlined_quote_with_continuation_gutter` (`tests/ui_tests.rs`).
+
+### Re-attach Right Panel on Exit From `/edit` Note or Chapter
+
+- Added `last_opened_chapter: Option<(String, String, String)>` on `App` (`src/app.rs`), updated in `open_dom_pdf()` and `open_chapter_in_pdf()` (also keeping `live_note` synced to the opened chapter).
+- Updated `force_close_right_panel()` so exiting `RightEditor::Chapter` or `RightEditor::Note` (`:q`, `:wq`, `:q!`, `Esc`):
+  1. Re-attaches the right panel to `last_opened_chapter`'s PDF view (preserving the current page if already loaded and reloading `live_note` from disk).
+  2. Otherwise, when exiting a `RightEditor::Chapter`, calls `open_chapter_in_pdf()` to open the chapter's attached PDF.
+  3. Otherwise (standalone/nested `Note` with no opened chapter, or closing PDF viewer/Project/DOM directly), closes to `RightPanelView::Hidden`.
+- Added `exiting_note_or_chapter_edit_restores_last_opened_chapter_or_attached_pdf` in `tests/command_tests.rs`.

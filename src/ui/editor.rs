@@ -18,7 +18,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, editor: &RightEditor) {
     match editor {
         RightEditor::Project(proj) => render_project_editor(frame, area, border_style, proj),
         RightEditor::Dom(dom) => render_dom_editor(frame, area, border_style, dom),
-        RightEditor::Chapter(ch) => render_chapter_editor(frame, area, border_style, ch, focused),
+        RightEditor::Chapter(ch) | RightEditor::Note(ch) => {
+            render_chapter_editor(frame, area, border_style, ch, focused, false)
+        }
     }
 }
 
@@ -50,11 +52,7 @@ fn render_project_editor(
         } else {
             Style::default().fg(Color::Gray)
         };
-        let value_style = if active {
-            Style::default().bg(Color::DarkGray).fg(Color::White)
-        } else {
-            Style::default().fg(Color::White)
-        };
+        let value_style = Style::default().fg(Color::White);
         let cursor = if active { "█" } else { "" };
         Line::from(vec![
             Span::styled(format!("{label:<14}: "), label_style),
@@ -136,7 +134,6 @@ fn render_dom_editor(frame: &mut Frame, area: Rect, border_style: Style, editor:
             };
             let text_style = if idx == editor.selected_chapter && !editor.editing_title {
                 Style::default()
-                    .bg(Color::DarkGray)
                     .fg(Color::White)
                     .add_modifier(Modifier::BOLD)
             } else {
@@ -158,14 +155,50 @@ fn render_dom_editor(frame: &mut Frame, area: Rect, border_style: Style, editor:
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
-fn render_chapter_editor(
+fn wrap_line_ranges(text: &str, max_width: usize) -> Vec<(usize, usize)> {
+    let width = max_width.max(1);
+    let chars: Vec<char> = text.chars().collect();
+    let total = chars.len();
+    if total == 0 {
+        return vec![(0, 0)];
+    }
+
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    while start < total {
+        let remaining = total - start;
+        if remaining <= width {
+            ranges.push((start, total));
+            break;
+        }
+        let hard_end = start + width;
+        // Prefer breaking immediately after the last whitespace inside the window
+        // so visual chunks remain contiguous and char columns map 1:1.
+        let mut break_at = None;
+        for i in (start + 1..hard_end).rev() {
+            if chars[i].is_whitespace() {
+                break_at = Some(i + 1);
+                break;
+            }
+        }
+        let end = break_at.unwrap_or(hard_end);
+        ranges.push((start, end));
+        start = end;
+    }
+    ranges
+}
+
+pub fn render_chapter_editor(
     frame: &mut Frame,
     area: Rect,
     border_style: Style,
     editor: &ChapterEditor,
     focused: bool,
+    is_live_note: bool,
 ) {
-    let submode = if editor.insert_mode {
+    let submode = if is_live_note {
+        "NORMAL"
+    } else if editor.insert_mode {
         "VIM INSERT"
     } else if let Some(vis) = &editor.visual {
         match vis.kind {
@@ -190,81 +223,162 @@ fn render_chapter_editor(
 
     let visible_height = sections[0].height as usize;
     let total = editor.lines.len();
-    let scroll_offset = if editor.row >= visible_height && visible_height > 0 {
-        editor.row + 1 - visible_height
+    let gutter_width = format_gutter_cell(0, editor.row, total).text.len();
+    let blank_gutter = " ".repeat(gutter_width);
+    let content_width = (sections[0].width as usize).saturating_sub(gutter_width).max(1);
+
+    let mut visual_lines: Vec<Line> = Vec::new();
+    let mut cursor_vrow = 0usize;
+    let mut cursor_vcol = 0usize;
+
+    for (idx, text) in editor.lines.iter().enumerate() {
+        let gutter = format_gutter_cell(idx, editor.row, total);
+        let g_style = if gutter.is_current {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        let t_style = Style::default().fg(Color::White);
+        let sel_style = Style::default().bg(Color::Blue).fg(Color::White);
+        let search_style = Style::default().bg(Color::Yellow).fg(Color::Black);
+        let active_query = if is_live_note {
+            ""
+        } else {
+            editor
+                .search_input
+                .as_ref()
+                .map(|(q, _)| q.as_str())
+                .unwrap_or(editor.search_query.as_str())
+        };
+        let search_matches = ChapterEditor::search_matches_in_line(text, active_query);
+        let vis_span = if is_live_note {
+            None
+        } else {
+            editor.visual_span_for_row(idx)
+        };
+        let chunks = wrap_line_ranges(text, content_width);
+        let chunk_count = chunks.len();
+
+        for (c_idx, (cs, ce)) in chunks.into_iter().enumerate() {
+            if idx == editor.row
+                && ((editor.col >= cs && editor.col < ce)
+                    || (c_idx + 1 == chunk_count && editor.col >= cs))
+            {
+                cursor_vrow = visual_lines.len();
+                cursor_vcol = editor.col.saturating_sub(cs).min(content_width.saturating_sub(1));
+            }
+
+            let mut spans = if c_idx == 0 {
+                vec![Span::styled(gutter.text.clone(), g_style)]
+            } else {
+                vec![Span::styled(blank_gutter.clone(), g_style)]
+            };
+
+            let cb_start = ChapterEditor::byte_index(text, cs);
+            let cb_end = ChapterEditor::byte_index(text, ce);
+            let chunk_text = &text[cb_start..cb_end];
+
+            if chunk_text.is_empty() && c_idx == 0 && vis_span.is_some() {
+                spans.push(Span::styled(" ", sel_style));
+            } else if vis_span.is_none() && search_matches.is_empty() {
+                spans.push(Span::styled(chunk_text.to_owned(), t_style));
+            } else {
+                // Render chunk runs grouped by style (Visual > Search match > normal).
+                let mut run_start = cs;
+                let mut run_style = t_style;
+                let mut col = cs;
+                while col < ce {
+                    let in_vis = vis_span.is_some_and(|(vs, ve)| col >= vs && col < ve);
+                    let in_search = !in_vis
+                        && search_matches.iter().any(|&(ms, me)| col >= ms && col < me);
+                    let style = if in_vis {
+                        sel_style
+                    } else if in_search {
+                        search_style
+                    } else {
+                        t_style
+                    };
+                    if col == cs {
+                        run_style = style;
+                    } else if style != run_style {
+                        let b0 = ChapterEditor::byte_index(text, run_start);
+                        let b1 = ChapterEditor::byte_index(text, col);
+                        spans.push(Span::styled(text[b0..b1].to_owned(), run_style));
+                        run_start = col;
+                        run_style = style;
+                    }
+                    col += 1;
+                }
+                if run_start < ce {
+                    let b0 = ChapterEditor::byte_index(text, run_start);
+                    let b1 = ChapterEditor::byte_index(text, ce);
+                    spans.push(Span::styled(text[b0..b1].to_owned(), run_style));
+                }
+            }
+
+            visual_lines.push(Line::from(spans));
+        }
+    }
+
+    let scroll_offset = if cursor_vrow >= visible_height && visible_height > 0 {
+        cursor_vrow + 1 - visible_height
     } else {
         0
     };
-
-    let mut gutter_width = 4usize;
-    let rendered_lines: Vec<Line> = editor
-        .lines
-        .iter()
-        .enumerate()
+    let rendered_lines: Vec<Line> = visual_lines
+        .into_iter()
         .skip(scroll_offset)
         .take(visible_height)
-        .map(|(idx, text)| {
-            let gutter = format_gutter_cell(idx, editor.row, total);
-            gutter_width = gutter.text.len();
-            let g_style = if gutter.is_current {
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::DarkGray)
-            };
-            let t_style = if gutter.is_current && focused {
-                Style::default().bg(Color::DarkGray).fg(Color::White)
-            } else {
-                Style::default().fg(Color::White)
-            };
-            let mut spans = vec![Span::styled(gutter.text, g_style)];
-            if let Some((sc, ec)) = editor.visual_span_for_row(idx) {
-                let sel_style = Style::default().bg(Color::Blue).fg(Color::White);
-                if text.is_empty() {
-                    spans.push(Span::styled(" ", sel_style));
-                } else {
-                    let sb = ChapterEditor::byte_index(text, sc);
-                    let eb = ChapterEditor::byte_index(text, ec);
-                    if sb > 0 {
-                        spans.push(Span::styled(text[..sb].to_owned(), t_style));
-                    }
-                    if eb > sb {
-                        spans.push(Span::styled(text[sb..eb].to_owned(), sel_style));
-                    }
-                    if eb < text.len() {
-                        spans.push(Span::styled(text[eb..].to_owned(), t_style));
-                    }
-                }
-            } else {
-                spans.push(Span::styled(text.as_str(), t_style));
-            }
-            Line::from(spans)
-        })
         .collect();
 
     frame.render_widget(Paragraph::new(rendered_lines), sections[0]);
 
-    let hint = if editor.insert_mode {
+    if let Some((q, forward)) = editor.search_input.as_ref().filter(|_| !is_live_note) {
+        let label = if *forward {
+            format!("Search forward: {q}")
+        } else {
+            format!("Search backward: {q}")
+        };
+        frame.render_widget(
+            Paragraph::new(label.as_str()).style(Style::default().fg(Color::Yellow)),
+            sections[1],
+        );
+        if focused {
+            let x = sections[1]
+                .x
+                .saturating_add(label.chars().count() as u16)
+                .min(sections[1].right().saturating_sub(1));
+            frame.set_cursor_position((x, sections[1].y));
+        }
+        return;
+    }
+
+    let hint = if is_live_note {
+        "j/k: scroll | Tab: panel | /: cmd"
+    } else if editor.insert_mode {
         "VIM INSERT | Esc: Vim normal"
     } else if editor.visual.is_some() {
         "VISUAL | h/j/k/l 0/$ gg/G | y: yank | d/x: delete | o: swap | Esc: normal"
+    } else if !editor.search_query.is_empty() {
+        "f/F: search | n/N: next/prev | /: global | Esc: clear | :w :q"
     } else {
-        "h/j/k/l, gg/G | i/a/o: insert | v/Ctrl-q: visual | p/P: paste | :w :q :q! :wq"
+        "h/j/k/l, w/b | f/F: find | /: global | dd/dw/D/x: del | i/a/o: ins | :w :q"
     };
     frame.render_widget(
         Paragraph::new(hint).style(Style::default().fg(Color::DarkGray)),
         sections[1],
     );
 
-    if focused {
+    if focused && !is_live_note {
         let screen_y = sections[0]
             .y
-            .saturating_add(editor.row.saturating_sub(scroll_offset) as u16);
+            .saturating_add(cursor_vrow.saturating_sub(scroll_offset) as u16);
         let screen_x = sections[0]
             .x
             .saturating_add(gutter_width as u16)
-            .saturating_add(editor.col as u16)
+            .saturating_add(cursor_vcol as u16)
             .min(sections[0].right().saturating_sub(1));
         if screen_y < sections[0].bottom() {
             frame.set_cursor_position((screen_x, screen_y));

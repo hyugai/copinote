@@ -11,7 +11,8 @@ use ratatui_image::{FilterType, Resize};
 
 use crate::command::{autocomplete_candidate, command_takes_args, handlers, suggest_commands};
 use crate::domain::{
-    ChapterSection, Underline, format_underline_quote, resolve_chapter_page, slugify,
+    ChapterSection, Underline, contains_underline_quote, format_underline_quote,
+    normalize_blockquote_text, resolve_chapter_page, slugify,
 };
 use crate::editor::{
     ChapterEditor, DomEditor, EditorVisualKind, PdfAnnotateState, ProjectEditor, RightEditor,
@@ -26,6 +27,8 @@ use crate::pdf::poppler::PopplerBackend;
 use crate::pdf::sixel::{FastSixel, should_use_tmux_passthrough};
 use crate::pdf::{OutlineEntry, PageBBoxes, PdfBackend};
 use crate::picker::{FilePicker, PickOutcome, SystemFilePicker};
+use crate::remote::sync::AutoSyncWorker;
+use crate::remote::{RemoteStorage, SyncStatus};
 use crate::storage::{Repository, fs as storage_fs};
 use image::Rgba;
 
@@ -59,13 +62,15 @@ impl Mode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
     Browser,
+    LiveNote,
     RightPanel,
 }
 
 impl Focus {
     pub fn next(self) -> Self {
         match self {
-            Self::Browser => Self::RightPanel,
+            Self::Browser => Self::LiveNote,
+            Self::LiveNote => Self::RightPanel,
             Self::RightPanel => Self::Browser,
         }
     }
@@ -73,6 +78,7 @@ impl Focus {
     pub fn label(self) -> &'static str {
         match self {
             Self::Browser => "Browser",
+            Self::LiveNote => "Live Note",
             Self::RightPanel => "Panel",
         }
     }
@@ -95,6 +101,11 @@ pub enum EntityRef {
     Project {
         slug: String,
         name: String,
+    },
+    Note {
+        project_slug: String,
+        rel_path: String,
+        display_name: String,
     },
     Dom {
         project_slug: String,
@@ -270,8 +281,20 @@ pub fn extract_text_for_rects(
 
 fn chapter_rel_slug(rel_path: &str) -> Option<String> {
     let file = rel_path.rsplit('/').next()?.strip_suffix(".md")?;
+    if let Some(rest) = file.strip_prefix('c')
+        && let Some((prefix, slug)) = rest.split_once('.')
+        && !prefix.is_empty()
+        && prefix.chars().all(|c| c.is_ascii_digit())
+        && !slug.is_empty()
+    {
+        return Some(slug.to_owned());
+    }
     let slug = match file.split_once('-') {
-        Some((prefix, rest)) if prefix.chars().all(|c| c.is_ascii_digit()) && !rest.is_empty() => {
+        Some((prefix, rest))
+            if prefix.len() >= 2
+                && prefix.chars().all(|c| c.is_ascii_digit())
+                && !rest.is_empty() =>
+        {
             rest
         }
         _ => file,
@@ -283,6 +306,7 @@ impl EntityRef {
     pub fn display_kind(&self) -> &'static str {
         match self {
             Self::Project { .. } => "Project",
+            Self::Note { .. } => "Note",
             Self::Dom { .. } => "DOM",
             Self::Pdf { .. } => "PDF",
             Self::Chapter { .. } => "Chapter",
@@ -292,6 +316,7 @@ impl EntityRef {
     pub fn display_name(&self) -> &str {
         match self {
             Self::Project { name, .. } => name,
+            Self::Note { display_name, .. } => display_name,
             Self::Dom { title, .. } => title,
             Self::Pdf { filename, .. } => filename,
             Self::Chapter { display_name, .. } => display_name,
@@ -323,6 +348,8 @@ pub struct FuzzyMatch {
     pub breadcrumb: String,
     pub entity: EntityRef,
     pub score: usize,
+    pub matched_line: Option<usize>,
+    pub snippet: Option<String>,
 }
 
 fn byte_index_at_char(s: &str, char_idx: usize) -> usize {
@@ -609,6 +636,8 @@ pub struct PdfViewerState {
     pub loading_page: bool,
     pub page_underline_count: usize,
     pub annotate: PdfAnnotateState,
+    pub pending_annotations: Option<crate::domain::AnnotationsFile>,
+    pub dirty: bool,
     pub last_error: Option<String>,
 }
 
@@ -713,6 +742,9 @@ impl PendingDelete {
             EntityRef::Project { name, slug } => {
                 format!("Delete project '{name}' ({slug}) and all its DOMs? [y/N]")
             }
+            EntityRef::Note { rel_path, .. } => {
+                format!("Delete note '{rel_path}' and any nested child notes? [y/N]")
+            }
             EntityRef::Dom { title, slug, .. } => {
                 format!("Delete DOM '{title}' ({slug}), PDF, and all chapters? [y/N]")
             }
@@ -792,6 +824,7 @@ pub struct App {
     picker: Picker,
     pub pdf_viewer: Option<PdfViewerState>,
     pub active_editor: Option<RightEditor>,
+    pub live_note: Option<ChapterEditor>,
     pub mode: Mode,
     pub focus: Focus,
     pub should_quit: bool,
@@ -800,21 +833,27 @@ pub struct App {
     pub count_buffer: String,
     pub pending_g: bool,
     pub pending_f: bool,
+    pub pending_d: bool,
     pub visual_anchor: Option<usize>,
     pub command_input: String,
     pub command_cursor: usize,
     pub fuzzy_input: String,
     pub fuzzy_cursor: usize,
     pub fuzzy_selected: usize,
+    pub global_search_only: bool,
     pub command_history: Vec<String>,
     history_index: Option<usize>,
     pub status: Option<StatusMessage>,
     pub cached_breadcrumb: String,
     pub right_panel: RightPanelView,
     pub right_scroll: usize,
+    pub last_opened_chapter: Option<(String, String, String)>,
     pub pending_delete: Option<PendingDelete>,
     pub expanded_projects: HashSet<String>,
+    pub expanded_notes: HashSet<(String, String)>,
     pub expanded_doms: HashSet<(String, String)>,
+    sync_worker: Option<AutoSyncWorker>,
+    pub sync_status: SyncStatus,
 }
 
 impl App {
@@ -841,6 +880,7 @@ impl App {
             picker: Picker::from_fontsize((8, 16)),
             pdf_viewer: None,
             active_editor: None,
+            live_note: None,
             mode: Mode::Normal,
             focus: Focus::Browser,
             should_quit: false,
@@ -849,21 +889,27 @@ impl App {
             count_buffer: String::new(),
             pending_g: false,
             pending_f: false,
+            pending_d: false,
             visual_anchor: None,
             command_input: String::new(),
             command_cursor: 0,
             fuzzy_input: String::new(),
             fuzzy_cursor: 0,
             fuzzy_selected: 0,
+            global_search_only: false,
             command_history: Vec::new(),
             history_index: None,
             status: None,
             cached_breadcrumb: "No selection".to_owned(),
             right_panel: RightPanelView::Hidden,
             right_scroll: 0,
+            last_opened_chapter: None,
             pending_delete: None,
             expanded_projects: HashSet::new(),
+            expanded_notes: HashSet::new(),
             expanded_doms: HashSet::new(),
+            sync_worker: None,
+            sync_status: SyncStatus::Unauthenticated,
         };
         app.reload_tree()?;
         Ok(app)
@@ -871,6 +917,46 @@ impl App {
 
     pub fn repo(&self) -> &Repository {
         &self.repo
+    }
+
+    /// Attaches a remote storage backend and starts the non-blocking implicit auto-sync worker,
+    /// immediately queueing an initial reconciliation pass.
+    pub fn enable_remote_sync(&mut self, remote: Arc<dyn RemoteStorage>) {
+        let root = self.repo.config().storage_root.clone();
+        let initial_status = if remote.is_authenticated() {
+            SyncStatus::Syncing
+        } else {
+            SyncStatus::Unauthenticated
+        };
+        let worker = AutoSyncWorker::spawn(root, remote);
+        if initial_status == SyncStatus::Syncing {
+            worker.trigger();
+        }
+        self.sync_status = initial_status;
+        self.sync_worker = Some(worker);
+    }
+
+    /// Enqueues an implicit background sync pass if remote storage is configured.
+    /// Safe no-op when unauthenticated or offline (local `$XDG_HOME/copinote` always succeeds).
+    pub fn trigger_auto_sync(&self) {
+        if let Some(worker) = &self.sync_worker {
+            worker.trigger();
+        }
+    }
+
+    /// Polls sync status updates from the background worker without blocking.
+    pub fn poll_sync_status(&mut self) -> bool {
+        let Some(worker) = &self.sync_worker else {
+            return false;
+        };
+        let mut changed = false;
+        while let Ok(status) = worker.rx.try_recv() {
+            if self.sync_status != status {
+                self.sync_status = status;
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn set_picker(&mut self, picker: Picker) {
@@ -1025,10 +1111,185 @@ impl App {
         }
     }
 
+    pub fn has_dirty_pdf(&self) -> bool {
+        self.pdf_viewer.as_ref().is_some_and(|v| v.dirty)
+    }
+
     pub fn is_dirty(&self) -> bool {
         self.active_editor
             .as_ref()
             .is_some_and(RightEditor::is_dirty)
+            || self.live_note.as_ref().is_some_and(|n| n.dirty)
+            || self.has_dirty_pdf()
+    }
+
+    /// Loads the selected chapter/standalone note (or the open PDF's first chapter) into `live_note`
+    /// when a PDF is open, without overwriting unsaved edits.
+    pub fn sync_live_note(&mut self) {
+        if !matches!(self.right_panel, RightPanelView::OpenDom { .. }) {
+            return;
+        }
+        if self.live_note.as_ref().is_some_and(|n| n.dirty) {
+            return;
+        }
+
+        let target: Option<(String, String, String)> = match self.selected_entity() {
+            Some(EntityRef::Chapter {
+                project_slug,
+                dom_slug,
+                rel_path,
+                ..
+            }) => Some((project_slug, dom_slug, rel_path)),
+            Some(EntityRef::Note {
+                project_slug,
+                rel_path,
+                ..
+            }) => Some((project_slug, String::new(), rel_path)),
+            _ => {
+                if let Some(viewer) = self.pdf_viewer.as_ref()
+                    && let Ok(dom) = self.repo.load_dom(&viewer.project_slug, &viewer.dom_slug)
+                    && let Some(first_ch) = dom.chapters.first()
+                {
+                    Some((
+                        viewer.project_slug.clone(),
+                        viewer.dom_slug.clone(),
+                        first_ch.clone(),
+                    ))
+                } else {
+                    None
+                }
+            }
+        };
+
+        let Some((project_slug, dom_slug, rel_path)) = target else {
+            return;
+        };
+
+        let already_same = self.live_note.as_ref().is_some_and(|n| {
+            n.project_slug == project_slug && n.dom_slug == dom_slug && n.rel_path == rel_path
+        });
+        if already_same {
+            return;
+        }
+
+        let loaded = if dom_slug.is_empty() {
+            self.repo.load_note(&project_slug, &rel_path)
+        } else {
+            self.repo.load_chapter(&project_slug, &dom_slug, &rel_path)
+        };
+        if let Ok(content) = loaded {
+            self.live_note = Some(ChapterEditor::new(project_slug, dom_slug, rel_path, &content));
+        }
+    }
+
+    pub fn reload_live_note_if_clean(&mut self) {
+        let Some(live) = self.live_note.as_ref() else {
+            return;
+        };
+        if live.dirty {
+            return;
+        }
+        let (p, d, r, prev_row) = (
+            live.project_slug.clone(),
+            live.dom_slug.clone(),
+            live.rel_path.clone(),
+            live.row,
+        );
+        let loaded = if d.is_empty() {
+            self.repo.load_note(&p, &r)
+        } else {
+            self.repo.load_chapter(&p, &d, &r)
+        };
+        if let Ok(content) = loaded {
+            let mut reloaded = ChapterEditor::new(p, d, r, &content);
+            reloaded.row = prev_row.min(reloaded.lines.len().saturating_sub(1));
+            self.live_note = Some(reloaded);
+        }
+    }
+
+    pub fn save_live_note(&mut self) {
+        let Some(mut note_ed) = self.live_note.clone() else {
+            return;
+        };
+        let md = note_ed.to_markdown();
+        let res = if note_ed.dom_slug.is_empty() {
+            self.repo
+                .save_note(&note_ed.project_slug, &note_ed.rel_path, &md)
+        } else {
+            self.repo.save_chapter(
+                &note_ed.project_slug,
+                &note_ed.dom_slug,
+                &note_ed.rel_path,
+                &md,
+            )
+        };
+        match res {
+            Ok(()) => {
+                note_ed.dirty = false;
+                self.live_note = Some(note_ed.clone());
+                self.trigger_auto_sync();
+                self.set_status(StatusLevel::Info, format!("Saved {}", note_ed.rel_path));
+            }
+            Err(err) => self.set_status(StatusLevel::Error, err.to_string()),
+        }
+    }
+
+    /// Creates a standalone note under the active project, or nests a child note under the selected note.
+    pub fn create_note(&mut self, title: &str) {
+        let (project_slug, parent_rel) = match self.selected_entity() {
+            Some(EntityRef::Project { slug, .. }) => (slug, None),
+            Some(EntityRef::Note {
+                project_slug,
+                rel_path,
+                ..
+            }) => (project_slug, Some(rel_path)),
+            _ => {
+                self.set_status(
+                    StatusLevel::Error,
+                    "Select a project or note before running /note",
+                );
+                return;
+            }
+        };
+
+        match self
+            .repo
+            .create_note(&project_slug, parent_rel.as_deref(), title)
+        {
+            Ok(note) => {
+                self.expand_project(&project_slug);
+                if let Some(parent) = parent_rel {
+                    self.expanded_notes.insert((project_slug.clone(), parent));
+                }
+                if let Err(err) = self.reload_tree() {
+                    self.set_status(StatusLevel::Error, format!("Reload failed: {err}"));
+                    return;
+                }
+                self.select_note(&project_slug, &note.rel_path);
+                self.trigger_auto_sync();
+                self.set_status(
+                    StatusLevel::Info,
+                    format!("Created note {}", note.rel_path),
+                );
+            }
+            Err(err) => self.set_status(StatusLevel::Error, err.to_string()),
+        }
+    }
+
+    pub fn select_note(&mut self, project_slug: &str, rel_path: &str) {
+        if let Some(idx) = self.nodes.iter().position(|n| {
+            matches!(
+                &n.entity,
+                EntityRef::Note {
+                    project_slug: p,
+                    rel_path: r,
+                    ..
+                } if p == project_slug && r == rel_path
+            )
+        }) {
+            self.cursor = idx;
+            self.refresh_preview();
+        }
     }
 
     /// Universal `/edit` command: activates the right-panel editor for the selected entity.
@@ -1051,33 +1312,29 @@ impl App {
         };
 
         match entity {
-            EntityRef::Project { slug, .. } => match self.repo.load_project(&slug) {
-                Ok(project) => {
-                    self.active_editor = Some(RightEditor::Project(ProjectEditor::from_project(&project)));
-                    self.right_panel = RightPanelView::Edit;
-                    self.focus_right_panel();
-                    self.set_status(
-                        StatusLevel::Info,
-                        format!("EDIT [Project]: {} (:w to save, :q to close)", project.name),
-                    );
-                }
-                Err(err) => self.set_status(StatusLevel::Error, err.to_string()),
-            },
-            EntityRef::Dom {
-                project_slug, slug, ..
-            } => match self.repo.load_dom(&project_slug, &slug) {
-                Ok(dom) => {
-                    self.active_editor = Some(RightEditor::Dom(DomEditor::new(
+            EntityRef::Project { .. } | EntityRef::Dom { .. } => {
+                self.set_status(
+                    StatusLevel::Error,
+                    "/edit is effective for notes and PDFs",
+                );
+            }
+            EntityRef::Note {
+                project_slug,
+                rel_path,
+                ..
+            } => match self.repo.load_note(&project_slug, &rel_path) {
+                Ok(content) => {
+                    self.active_editor = Some(RightEditor::Note(ChapterEditor::new(
                         project_slug,
-                        dom.slug.clone(),
-                        dom.title.clone(),
-                        dom.chapters.clone(),
+                        String::new(),
+                        rel_path.clone(),
+                        &content,
                     )));
                     self.right_panel = RightPanelView::Edit;
                     self.focus_right_panel();
                     self.set_status(
                         StatusLevel::Info,
-                        format!("EDIT [DOM]: {} (Tab: chapters, :w to save, :q to close)", dom.title),
+                        format!("EDIT [Note]: {rel_path} (i: insert, w/b: word, :w to save, :wq to save & close)"),
                     );
                 }
                 Err(err) => self.set_status(StatusLevel::Error, err.to_string()),
@@ -1152,8 +1409,28 @@ impl App {
     }
 
     pub fn save_active_editor(&mut self) {
+        if self.focus == Focus::LiveNote && self.live_note.is_some() {
+            self.save_live_note();
+            return;
+        }
+        if self.has_dirty_pdf()
+            && (matches!(self.right_panel, RightPanelView::OpenDom { .. })
+                || self.active_editor.is_none())
+        {
+            self.save_pending_pdf_annotations();
+            return;
+        }
+        if self.live_note.as_ref().is_some_and(|n| n.dirty) && self.active_editor.is_none() {
+            self.save_live_note();
+            return;
+        }
+
         let Some(editor) = self.active_editor.clone() else {
-            self.set_status(StatusLevel::Info, "No active editor to save");
+            if self.pdf_viewer.is_some() {
+                self.set_status(StatusLevel::Info, "PDF annotations already saved");
+            } else {
+                self.set_status(StatusLevel::Info, "No active editor to save");
+            }
             return;
         };
 
@@ -1247,12 +1524,77 @@ impl App {
                     Ok(()) => {
                         ch_ed.dirty = false;
                         self.active_editor = Some(RightEditor::Chapter(ch_ed.clone()));
+                        self.trigger_auto_sync();
                         self.refresh_preview();
                         self.set_status(StatusLevel::Info, format!("Saved {}", ch_ed.rel_path));
                     }
                     Err(err) => self.set_status(StatusLevel::Error, err.to_string()),
                 }
             }
+            RightEditor::Note(mut note_ed) => {
+                let md = note_ed.to_markdown();
+                match self
+                    .repo
+                    .save_note(&note_ed.project_slug, &note_ed.rel_path, &md)
+                {
+                    Ok(()) => {
+                        note_ed.dirty = false;
+                        self.active_editor = Some(RightEditor::Note(note_ed.clone()));
+                        self.trigger_auto_sync();
+                        self.refresh_preview();
+                        self.set_status(StatusLevel::Info, format!("Saved {}", note_ed.rel_path));
+                    }
+                    Err(err) => self.set_status(StatusLevel::Error, err.to_string()),
+                }
+            }
+        }
+    }
+
+    /// Commits staged in-memory PDF underlines to `annotations.json` and appends links to owning chapters.
+    pub fn save_pending_pdf_annotations(&mut self) {
+        let Some((project_slug, dom_slug, pending)) = self.pdf_viewer.as_ref().and_then(|v| {
+            v.pending_annotations
+                .clone()
+                .map(|p| (v.project_slug.clone(), v.dom_slug.clone(), p))
+        }) else {
+            self.set_status(StatusLevel::Info, "No unsaved PDF annotations");
+            return;
+        };
+
+        if let Err(err) = self
+            .repo
+            .save_annotations(&project_slug, &dom_slug, &pending)
+        {
+            self.set_status(StatusLevel::Error, format!("Failed to save annotations: {err}"));
+            return;
+        }
+
+        let mut append_err: Option<String> = None;
+        for ul in &pending.underlines {
+            if let Some(rel) = ul.chapter.as_deref()
+                && let Err(err) =
+                    self.append_underline_to_chapter_if_missing(&project_slug, &dom_slug, rel, ul)
+            {
+                append_err = Some(err);
+            }
+        }
+
+        if let Some(v) = self.pdf_viewer.as_mut() {
+            v.pending_annotations = None;
+            v.dirty = false;
+            v.annotations_rev = v.annotations_rev.wrapping_add(1);
+            v.invalidate_protocol_cache();
+        }
+        self.reload_live_note_if_clean();
+        self.trigger_auto_sync();
+        self.refresh_preview();
+        if let Some(err) = append_err {
+            self.set_status(
+                StatusLevel::Error,
+                format!("Saved annotations but failed to link chapter: {err}"),
+            );
+        } else {
+            self.set_status(StatusLevel::Info, "Saved PDF annotations");
         }
     }
 
@@ -1326,7 +1668,7 @@ impl App {
             .load_chapter(project_slug, dom_slug, chapter_rel)
             .map_err(|e| e.to_string())?;
         let needle = format!("copinote://ul/{})", ul.id);
-        if content.contains(&needle) {
+        if content.contains(&needle) || contains_underline_quote(&content, &ul.quote) {
             return Ok(false);
         }
         if !content.ends_with('\n') {
@@ -1362,7 +1704,7 @@ impl App {
         let page_num = viewer.current_page;
         let chapter_ref = self.find_chapter_for_page(&project_slug, &dom_slug, page_num);
 
-        let ul = match Underline::new(page_num, rects, quote.clone(), "yellow", chapter_ref.clone())
+        let ul = match Underline::new(page_num, rects, quote.clone(), "red", chapter_ref.clone())
         {
             Ok(u) => u,
             Err(err) => {
@@ -1371,44 +1713,34 @@ impl App {
             }
         };
 
-        match self.repo.add_underline(&project_slug, &dom_slug, ul) {
-            Ok(saved) => {
-                let mut append_err: Option<String> = None;
-                if let Some(rel) = chapter_ref.as_deref()
-                    && let Err(err) = self.append_underline_to_chapter_if_missing(
-                        &project_slug,
-                        &dom_slug,
-                        rel,
-                        &saved,
-                    )
-                {
-                    append_err = Some(err);
-                }
-                if let Some(v) = self.pdf_viewer.as_mut() {
-                    v.annotate.active_underline_id = Some(saved.id.clone());
-                    v.annotate.visual_anchor = None;
-                    v.invalidate_protocol_cache();
-                }
-                self.reload_pdf_page_image();
-                self.refresh_preview();
-                if let Some(err) = append_err {
-                    self.set_status(
-                        StatusLevel::Error,
-                        format!("Underlined ({}) but failed to link chapter: {err}", saved.id),
-                    );
-                } else if let Some(rel) = chapter_ref {
-                    self.set_status(
-                        StatusLevel::Info,
-                        format!("Underlined \"{quote}\" -> {rel}"),
-                    );
-                } else {
-                    self.set_status(
-                        StatusLevel::Info,
-                        format!("Underlined \"{quote}\" ({})", saved.id),
-                    );
-                }
-            }
-            Err(err) => self.set_status(StatusLevel::Error, err.to_string()),
+        let mut staged = viewer
+            .pending_annotations
+            .clone()
+            .or_else(|| self.repo.load_annotations(&project_slug, &dom_slug).ok())
+            .unwrap_or_else(|| crate::domain::AnnotationsFile::new(String::new()));
+        let saved_id = ul.id.clone();
+        staged.add(ul);
+
+        if let Some(v) = self.pdf_viewer.as_mut() {
+            v.pending_annotations = Some(staged);
+            v.dirty = true;
+            v.annotations_rev = v.annotations_rev.wrapping_add(1);
+            v.annotate.active_underline_id = Some(saved_id.clone());
+            v.annotate.visual_anchor = None;
+            v.invalidate_protocol_cache();
+        }
+        self.reload_pdf_page_image();
+        self.refresh_preview();
+        if let Some(rel) = chapter_ref {
+            self.set_status(
+                StatusLevel::Info,
+                format!("Staged underline \"{quote}\" -> {rel} (:w to save)"),
+            );
+        } else {
+            self.set_status(
+                StatusLevel::Info,
+                format!("Staged underline \"{quote}\" ({saved_id}, :w to save)"),
+            );
         }
     }
 
@@ -1428,7 +1760,12 @@ impl App {
 
         let project_slug = viewer.project_slug.clone();
         let dom_slug = viewer.dom_slug.clone();
-        let annotations = match self.repo.load_annotations(&project_slug, &dom_slug) {
+        let annotations = match viewer
+            .pending_annotations
+            .clone()
+            .map(Ok)
+            .unwrap_or_else(|| self.repo.load_annotations(&project_slug, &dom_slug))
+        {
             Ok(a) => a,
             Err(err) => {
                 self.set_status(StatusLevel::Error, err.to_string());
@@ -1473,6 +1810,36 @@ impl App {
         }
     }
 
+    /// Matches a blockquote line against `annotations.json` quotes for two-way jump fallback
+    /// when no legacy `copinote://ul/<id>` link line is present.
+    fn find_underline_id_for_line(
+        &self,
+        project_slug: &str,
+        dom_slug: &str,
+        line: &str,
+    ) -> Option<String> {
+        if !line.trim_start().starts_with('>') {
+            return None;
+        }
+        let target = normalize_blockquote_text(line);
+        if target.is_empty() {
+            return None;
+        }
+        let annotations = self.repo.load_annotations(project_slug, dom_slug).ok()?;
+        annotations
+            .underlines
+            .iter()
+            .find(|ul| {
+                let norm = normalize_blockquote_text(&ul.quote);
+                norm == target
+                    || ul
+                        .quote
+                        .lines()
+                        .any(|ql| normalize_blockquote_text(ql) == target)
+            })
+            .map(|ul| ul.id.clone())
+    }
+
     /// Two-way navigation: jumps from a `copinote://ul/<id>` link to the PDF page and highlights it.
     pub fn jump_to_underline(&mut self, project_slug: &str, dom_slug: &str, underline_id: &str) {
         let annotations = match self.repo.load_annotations(project_slug, dom_slug) {
@@ -1507,7 +1874,8 @@ impl App {
     pub fn active_project_slug(&self) -> Option<String> {
         match self.selected_entity() {
             Some(EntityRef::Project { slug, .. }) => Some(slug),
-            Some(EntityRef::Dom { project_slug, .. })
+            Some(EntityRef::Note { project_slug, .. })
+            | Some(EntityRef::Dom { project_slug, .. })
             | Some(EntityRef::Pdf { project_slug, .. })
             | Some(EntityRef::Chapter { project_slug, .. }) => Some(project_slug),
             None => {
@@ -1622,7 +1990,7 @@ impl App {
     /// Existing chapters in `dom.toml` matching a section slug are never overwritten.
     /// When a PDF has no outline bookmarks and no chapters exist yet, creates a single
     /// fallback chapter covering pages `1..=page_count`.
-    pub fn auto_parse_pdf_chapters(&self, project_slug: &str, dom_slug: &str) -> usize {
+    fn ensure_dom_chapters(&self, project_slug: &str, dom_slug: &str) -> usize {
         let Ok(dom) = self.repo.load_dom(project_slug, dom_slug) else {
             return 0;
         };
@@ -1707,6 +2075,11 @@ impl App {
             }
         }
 
+        created_count
+    }
+
+    pub fn auto_parse_pdf_chapters(&self, project_slug: &str, dom_slug: &str) -> usize {
+        let created_count = self.ensure_dom_chapters(project_slug, dom_slug);
         // Always sync embedded PDF annotations (`/Underline` and `/Highlight`) and repair
         // any stale `chapter` references, even when all chapter `.md` files already exist.
         let _ = self.import_embedded_pdf_annotations(project_slug, dom_slug);
@@ -1826,13 +2199,25 @@ impl App {
     }
 
     fn resolve_refresh_target(&self) -> Option<(String, String)> {
-        if self.focus == Focus::RightPanel
-            && let RightPanelView::OpenDom {
+        if self.focus == Focus::RightPanel {
+            if let RightPanelView::OpenDom {
                 project_slug,
                 dom_slug,
             } = &self.right_panel
-        {
-            return Some((project_slug.clone(), dom_slug.clone()));
+            {
+                return Some((project_slug.clone(), dom_slug.clone()));
+            }
+            if matches!(self.right_panel, RightPanelView::Edit) {
+                match self.active_editor.as_ref() {
+                    Some(RightEditor::Chapter(ch)) | Some(RightEditor::Note(ch)) => {
+                        return Some((ch.project_slug.clone(), ch.dom_slug.clone()));
+                    }
+                    Some(RightEditor::Dom(dom)) => {
+                        return Some((dom.project_slug.clone(), dom.original_slug.clone()));
+                    }
+                    _ => {}
+                }
+            }
         }
         if let Some(ctx) = self.selected_dom_context() {
             return Some(ctx);
@@ -1843,8 +2228,8 @@ impl App {
     }
 
     /// `/refresh`: syncs updated bytes from `dom.source_path` (if changed externally),
-    /// clears stale rendered page PNGs, re-scans embedded `/Underline` and `/Highlight`
-    /// annotations, reloads a clean open `ChapterEditor` if affected, and refreshes the viewer.
+    /// clears stale rendered page PNGs, re-scans embedded/external annotations,
+    /// reloads a clean open `ChapterEditor` if affected, and refreshes the viewer.
     pub fn refresh_active_pdf_annotations(&mut self) {
         let Some((project_slug, dom_slug)) = self.resolve_refresh_target() else {
             self.set_status(
@@ -1877,6 +2262,20 @@ impl App {
         {
             viewer.current_bboxes = None;
             viewer.invalidate_protocol_cache();
+        }
+
+        let chapters_empty = self
+            .repo
+            .load_dom(&project_slug, &dom_slug)
+            .map(|d| d.chapters.is_empty())
+            .unwrap_or(false);
+        let created_chapters = if pdf_updated || chapters_empty {
+            self.ensure_dom_chapters(&project_slug, &dom_slug)
+        } else {
+            0
+        };
+        if created_chapters > 0 {
+            let _ = self.reload_tree();
         }
 
         let (imported, scan_report) =
@@ -1913,6 +2312,9 @@ impl App {
         }
 
         self.refresh_preview();
+        if pdf_updated || imported > 0 || created_chapters > 0 {
+            self.trigger_auto_sync();
+        }
 
         let diag_suffix = if imported == 0 {
             if let Some(warn) = &scan_report.warning {
@@ -1977,7 +2379,7 @@ impl App {
         let pdf_path = self.repo.dom_pdf_path(project_slug, &dom);
         let cache_dir = self.repo.dom_cache_dir(project_slug, &dom.slug);
         // Auto-parse PDF into structured chapter Markdown files on `/open` as well.
-        let created_chapters = self.auto_parse_pdf_chapters(project_slug, &dom.slug);
+        let _created_chapters = self.auto_parse_pdf_chapters(project_slug, &dom.slug);
 
         let sha_mismatch = storage_fs::sha256_file(&pdf_path)
             .map(|h| h != dom.pdf_sha256)
@@ -2034,6 +2436,8 @@ impl App {
             loading_page: false,
             page_underline_count: 0,
             annotate: PdfAnnotateState::default(),
+            pending_annotations: None,
+            dirty: false,
             last_error: None,
         });
 
@@ -2045,6 +2449,17 @@ impl App {
             project_slug: project_slug.to_owned(),
             dom_slug: dom.slug.clone(),
         };
+        self.sync_live_note();
+        if let Some(live) = self.live_note.as_ref()
+            && !live.dom_slug.is_empty()
+        {
+            self.last_opened_chapter = Some((
+                live.project_slug.clone(),
+                live.dom_slug.clone(),
+                live.rel_path.clone(),
+            ));
+        }
+        self.trigger_auto_sync();
         self.focus_right_panel();
 
         if sha_mismatch {
@@ -2055,19 +2470,8 @@ impl App {
                     dom.title
                 ),
             );
-        } else if created_chapters > 0 {
-            self.set_status(
-                StatusLevel::Info,
-                format!(
-                    "Opened '{}' (page 1/{page_count}, {created_chapters} chapters parsed)",
-                    dom.title
-                ),
-            );
         } else {
-            self.set_status(
-                StatusLevel::Info,
-                format!("Opened '{}' (page 1/{page_count}, read-only)", dom.title),
-            );
+            self.status = None;
         }
     }
 
@@ -2105,10 +2509,14 @@ impl App {
             }
         };
 
-        let annotations = self
-            .repo
-            .load_annotations(&viewer.project_slug, &viewer.dom_slug)
-            .ok();
+        let annotations = viewer
+            .pending_annotations
+            .clone()
+            .or_else(|| {
+                self.repo
+                    .load_annotations(&viewer.project_slug, &viewer.dom_slug)
+                    .ok()
+            });
         let page_underlines = annotations
             .as_ref()
             .map(|a| a.for_page(viewer.current_page))
@@ -2207,10 +2615,14 @@ impl App {
             return;
         };
 
-        let annotations = self
-            .repo
-            .load_annotations(&viewer.project_slug, &viewer.dom_slug)
-            .ok();
+        let annotations = viewer
+            .pending_annotations
+            .clone()
+            .or_else(|| {
+                self.repo
+                    .load_annotations(&viewer.project_slug, &viewer.dom_slug)
+                    .ok()
+            });
         let project_slug = viewer.project_slug.clone();
         let dom_slug = viewer.dom_slug.clone();
         let pdf_path = viewer.pdf_path.clone();
@@ -2386,15 +2798,80 @@ impl App {
     }
 
     pub fn force_close_right_panel(&mut self) {
+        let exited = self.active_editor.take();
+        let exited_note_or_chapter = matches!(
+            exited,
+            Some(RightEditor::Chapter(_) | RightEditor::Note(_))
+        );
+        let exited_chapter = match exited {
+            Some(RightEditor::Chapter(ch)) => Some((ch.project_slug, ch.dom_slug, ch.rel_path)),
+            _ => None,
+        };
+
+        if exited_note_or_chapter {
+            if let Some((p, d, rel)) = self.last_opened_chapter.clone() {
+                let same_pdf_loaded = self
+                    .pdf_viewer
+                    .as_ref()
+                    .is_some_and(|v| v.project_slug == p && v.dom_slug == d);
+                if same_pdf_loaded {
+                    if let Some(viewer) = self.pdf_viewer.as_mut() {
+                        viewer.annotate.active = false;
+                        viewer.pending_annotations = None;
+                        viewer.dirty = false;
+                        viewer.invalidate_protocol_cache();
+                        if viewer.display_mode == PdfDisplayMode::Image {
+                            viewer.current_bboxes = None;
+                        }
+                    }
+                    self.right_panel = RightPanelView::OpenDom {
+                        project_slug: p.clone(),
+                        dom_slug: d.clone(),
+                    };
+                    if let Ok(content) = self.repo.load_chapter(&p, &d, &rel) {
+                        self.live_note = Some(ChapterEditor::new(p, d, rel, &content));
+                    } else {
+                        self.sync_live_note();
+                    }
+                    self.focus = Focus::Browser;
+                    return;
+                }
+                let display = rel
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(rel.as_str())
+                    .strip_suffix(".md")
+                    .unwrap_or(rel.as_str())
+                    .to_owned();
+                self.open_chapter_in_pdf(&p, &d, &rel, &display);
+                return;
+            }
+            if let Some((p, d, rel)) = exited_chapter {
+                let display = rel
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(rel.as_str())
+                    .strip_suffix(".md")
+                    .unwrap_or(rel.as_str())
+                    .to_owned();
+                self.open_chapter_in_pdf(&p, &d, &rel, &display);
+                return;
+            }
+        }
+
         self.right_panel = RightPanelView::Hidden;
-        self.active_editor = None;
+        self.live_note = None;
+        self.last_opened_chapter = None;
         if let Some(viewer) = self.pdf_viewer.as_mut() {
             viewer.annotate.active = false;
+            viewer.pending_annotations = None;
+            viewer.dirty = false;
+            viewer.invalidate_protocol_cache();
             if viewer.display_mode == PdfDisplayMode::Image {
                 viewer.current_bboxes = None;
             }
         }
-        if self.focus == Focus::RightPanel {
+        if matches!(self.focus, Focus::RightPanel | Focus::LiveNote) {
             self.focus = Focus::Browser;
         }
     }
@@ -2405,6 +2882,18 @@ impl App {
         };
         match entity {
             EntityRef::Project { name, .. } => name,
+            EntityRef::Note {
+                project_slug,
+                display_name,
+                ..
+            } => {
+                let p_name = self
+                    .repo
+                    .load_project(&project_slug)
+                    .map(|p| p.name)
+                    .unwrap_or(project_slug);
+                format!("{p_name} > {display_name}")
+            }
             EntityRef::Dom {
                 project_slug,
                 title,
@@ -2452,7 +2941,112 @@ impl App {
 
     /// Returns ranked fuzzy matches across all projects, DOMs, PDFs, and chapters
     /// (including nodes inside collapsed parents).
+    /// Searches case-insensitively inside all standalone/nested note and DOM chapter `.md` files.
+    pub fn global_note_matches(&self) -> Vec<FuzzyMatch> {
+        let query = self.fuzzy_input.trim();
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let query_lower = query.to_lowercase();
+        let mut out = Vec::new();
+        let Ok(projects) = self.repo.list_projects() else {
+            return out;
+        };
+        for project in projects {
+            if let Ok(notes) = self.repo.list_notes(&project.slug) {
+                for note in notes {
+                    let Ok(content) = self.repo.load_note(&project.slug, &note.rel_path) else {
+                        continue;
+                    };
+                    let display_name = note
+                        .rel_path
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(note.rel_path.as_str())
+                        .strip_suffix(".md")
+                        .unwrap_or(note.rel_path.as_str())
+                        .to_owned();
+                    let crumb = format!("{} > {}", project.name, note.rel_path);
+                    for (line_idx, line) in content.lines().enumerate() {
+                        if line.to_lowercase().contains(&query_lower) {
+                            let snippet = line.trim().to_owned();
+                            let score = if display_name.to_lowercase().contains(&query_lower) {
+                                200
+                            } else {
+                                100
+                            };
+                            out.push(FuzzyMatch {
+                                name: display_name.clone(),
+                                breadcrumb: crumb.clone(),
+                                entity: EntityRef::Note {
+                                    project_slug: project.slug.clone(),
+                                    rel_path: note.rel_path.clone(),
+                                    display_name: display_name.clone(),
+                                },
+                                score,
+                                matched_line: Some(line_idx),
+                                snippet: Some(snippet),
+                            });
+                        }
+                    }
+                }
+            }
+            let Ok(doms) = self.repo.list_doms(&project.slug) else {
+                continue;
+            };
+            for dom in doms {
+                let dom_crumb = format!("{} > {}", project.name, dom.title);
+                for rel_path in &dom.chapters {
+                    let Ok(content) = self.repo.load_chapter(&project.slug, &dom.slug, rel_path)
+                    else {
+                        continue;
+                    };
+                    let display_name = rel_path
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(rel_path.as_str())
+                        .strip_suffix(".md")
+                        .unwrap_or(rel_path.as_str())
+                        .to_owned();
+                    for (line_idx, line) in content.lines().enumerate() {
+                        if line.to_lowercase().contains(&query_lower) {
+                            let snippet = line.trim().to_owned();
+                            let score = if display_name.to_lowercase().contains(&query_lower) {
+                                200
+                            } else {
+                                100
+                            };
+                            out.push(FuzzyMatch {
+                                name: display_name.clone(),
+                                breadcrumb: dom_crumb.clone(),
+                                entity: EntityRef::Chapter {
+                                    project_slug: project.slug.clone(),
+                                    dom_slug: dom.slug.clone(),
+                                    rel_path: rel_path.clone(),
+                                    display_name: display_name.clone(),
+                                },
+                                score,
+                                matched_line: Some(line_idx),
+                                snippet: Some(snippet),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| a.matched_line.cmp(&b.matched_line))
+        });
+        out
+    }
+
     pub fn fuzzy_matches(&self) -> Vec<FuzzyMatch> {
+        if self.global_search_only {
+            return self.global_note_matches();
+        }
         if self.fuzzy_input.is_empty() {
             return Vec::new();
         }
@@ -2471,6 +3065,8 @@ impl App {
                         name: project.name.clone(),
                     },
                     score,
+                    matched_line: None,
+                    snippet: None,
                 });
             }
             let Ok(doms) = self.repo.list_doms(&project.slug) else {
@@ -2490,6 +3086,8 @@ impl App {
                             filename: pdf_name,
                         },
                         score,
+                        matched_line: None,
+                        snippet: None,
                     });
                 }
                 for rel_path in &dom.chapters {
@@ -2511,6 +3109,8 @@ impl App {
                                 display_name,
                             },
                             score,
+                            matched_line: None,
+                            snippet: None,
                         });
                     }
                 }
@@ -2557,10 +3157,11 @@ impl App {
 
         for project in self.repo.list_projects()? {
             let p_expanded = self.expanded_projects.contains(&project.slug);
+            let notes = self.repo.list_notes(&project.slug)?;
             let doms = self.repo.list_doms(&project.slug)?;
             nodes.push(BrowserNode {
                 depth: 0,
-                expandable: !doms.is_empty(),
+                expandable: !notes.is_empty() || !doms.is_empty(),
                 expanded: p_expanded,
                 entity: EntityRef::Project {
                     slug: project.slug.clone(),
@@ -2569,6 +3170,7 @@ impl App {
             });
 
             if p_expanded {
+                self.push_note_nodes(&mut nodes, &project.slug, &notes, 1);
                 for dom in doms {
                     let key = (project.slug.clone(), dom.slug.clone());
                     let d_expanded = self.expanded_doms.contains(&key);
@@ -2622,9 +3224,36 @@ impl App {
         self.nodes.get(self.cursor).map(|n| n.entity.clone())
     }
 
+    fn push_note_nodes(
+        &self,
+        nodes: &mut Vec<BrowserNode>,
+        project_slug: &str,
+        notes: &[crate::domain::Note],
+        depth: usize,
+    ) {
+        for note in notes {
+            let expanded = self
+                .expanded_notes
+                .contains(&(project_slug.to_owned(), note.rel_path.clone()));
+            nodes.push(BrowserNode {
+                depth,
+                expandable: !note.children.is_empty(),
+                expanded,
+                entity: EntityRef::Note {
+                    project_slug: project_slug.to_owned(),
+                    rel_path: note.rel_path.clone(),
+                    display_name: note.display_name().to_owned(),
+                },
+            });
+            if expanded && !note.children.is_empty() {
+                self.push_note_nodes(nodes, project_slug, &note.children, depth + 1);
+            }
+        }
+    }
+
     pub fn selected_dom_context(&self) -> Option<(String, String)> {
         match self.selected_entity()? {
-            EntityRef::Project { .. } => None,
+            EntityRef::Project { .. } | EntityRef::Note { .. } => None,
             EntityRef::Dom {
                 project_slug, slug, ..
             } => Some((project_slug, slug)),
@@ -2669,6 +3298,7 @@ impl App {
 
     pub fn refresh_preview(&mut self) {
         self.cached_breadcrumb = self.target_breadcrumb();
+        self.sync_live_note();
     }
 
     pub fn clamp_cursor(&mut self) {
@@ -2697,6 +3327,11 @@ impl App {
                 let max_idx = self.nodes.len() - 1;
                 self.cursor = self.cursor.saturating_add(count).min(max_idx);
                 self.refresh_preview();
+            }
+            Focus::LiveNote => {
+                if let Some(ch) = self.live_note.as_mut() {
+                    ch.move_down(count);
+                }
             }
             Focus::RightPanel => {
                 if matches!(self.right_panel, RightPanelView::OpenDom { .. })
@@ -2736,6 +3371,11 @@ impl App {
                 self.cursor = self.cursor.saturating_sub(count);
                 self.refresh_preview();
             }
+            Focus::LiveNote => {
+                if let Some(ch) = self.live_note.as_mut() {
+                    ch.move_up(count);
+                }
+            }
             Focus::RightPanel => {
                 if matches!(self.right_panel, RightPanelView::OpenDom { .. })
                     && let Some(viewer) = self.pdf_viewer.as_mut()
@@ -2772,6 +3412,11 @@ impl App {
                 self.cursor = 0;
                 self.refresh_preview();
             }
+            Focus::LiveNote => {
+                if let Some(ch) = self.live_note.as_mut() {
+                    ch.jump_top();
+                }
+            }
             Focus::RightPanel => {
                 if matches!(self.right_panel, RightPanelView::OpenDom { .. }) {
                     let at_top = self
@@ -2800,6 +3445,11 @@ impl App {
                 if !self.nodes.is_empty() {
                     self.cursor = self.nodes.len() - 1;
                     self.refresh_preview();
+                }
+            }
+            Focus::LiveNote => {
+                if let Some(ch) = self.live_note.as_mut() {
+                    ch.jump_bottom();
                 }
             }
             Focus::RightPanel => {
@@ -2853,6 +3503,26 @@ impl App {
                     self.expanded_projects.insert(slug);
                 }
                 let _ = self.reload_tree();
+            }
+            EntityRef::Note {
+                project_slug,
+                rel_path,
+                ..
+            } => {
+                let key = (project_slug.clone(), rel_path.clone());
+                let has_children = self.nodes.get(self.cursor).is_some_and(|n| n.expandable);
+                if has_children {
+                    if from_enter {
+                        if !self.expanded_notes.remove(&key) {
+                            self.expanded_notes.insert(key);
+                        }
+                    } else {
+                        self.expanded_notes.insert(key);
+                    }
+                    let _ = self.reload_tree();
+                } else if from_enter {
+                    self.edit_selected_entity();
+                }
             }
             EntityRef::Dom {
                 project_slug, slug, ..
@@ -2922,6 +3592,19 @@ impl App {
             self.select_chapter(project_slug, dom_slug, rel_path);
         }
         self.pdf_goto_page(target_page);
+        self.last_opened_chapter = Some((
+            project_slug.to_owned(),
+            dom_slug.to_owned(),
+            rel_path.to_owned(),
+        ));
+        if let Ok(ch_content) = self.repo.load_chapter(project_slug, dom_slug, rel_path) {
+            self.live_note = Some(ChapterEditor::new(
+                project_slug.to_owned(),
+                dom_slug.to_owned(),
+                rel_path.to_owned(),
+                &ch_content,
+            ));
+        }
         self.focus = Focus::Browser;
 
         let total = self
@@ -2930,10 +3613,7 @@ impl App {
             .map(|v| v.page_count)
             .unwrap_or(target_page);
         if resolved.is_some() {
-            self.set_status(
-                StatusLevel::Info,
-                format!("Opened '{display_name}' (page {target_page}/{total})"),
-            );
+            self.status = None;
         } else {
             self.set_status(
                 StatusLevel::Info,
@@ -2957,6 +3637,32 @@ impl App {
                 if !self.expanded_doms.remove(&(project_slug.clone(), slug)) {
                     // Jump back to parent project if already collapsed.
                     self.select_project(&project_slug);
+                } else {
+                    let _ = self.reload_tree();
+                }
+            }
+            EntityRef::Note {
+                project_slug,
+                rel_path,
+                ..
+            } => {
+                if !self
+                    .expanded_notes
+                    .remove(&(project_slug.clone(), rel_path.clone()))
+                {
+                    let parent_rel = rel_path.rsplit_once('/').and_then(|(dir, _)| {
+                        let candidate = format!("{dir}.md");
+                        if candidate == "notes.md" {
+                            None
+                        } else {
+                            Some(candidate)
+                        }
+                    });
+                    if let Some(parent) = parent_rel {
+                        self.select_note(&project_slug, &parent);
+                    } else {
+                        self.select_project(&project_slug);
+                    }
                 } else {
                     let _ = self.reload_tree();
                 }
@@ -2994,10 +3700,25 @@ impl App {
             DeleteTarget::Entity(entity) => match entity {
                 EntityRef::Project { slug, name } => {
                     self.expanded_projects.remove(&slug);
+                    self.expanded_notes.retain(|(p, _)| p != &slug);
                     self.expanded_doms.retain(|(p, _)| p != &slug);
                     self.repo
                         .delete_project(&slug)
                         .map(|()| format!("Deleted project '{name}'"))
+                }
+                EntityRef::Note {
+                    project_slug,
+                    rel_path,
+                    ..
+                } => {
+                    self.expanded_notes.retain(|(p, r)| {
+                        !(p == &project_slug
+                            && (r == &rel_path
+                                || r.starts_with(crate::domain::note_child_dir_rel(&rel_path))))
+                    });
+                    self.repo
+                        .delete_note(&project_slug, &rel_path)
+                        .map(|()| format!("Deleted note '{rel_path}'"))
                 }
                 EntityRef::Dom {
                     project_slug,
@@ -3038,6 +3759,28 @@ impl App {
                 let mut first_err: Option<crate::error::StorageError> = None;
 
                 // Delete in safe child -> parent order: chapters, then DOMs/PDFs, then projects.
+                for entity in &entities {
+                    if let EntityRef::Note {
+                        project_slug,
+                        rel_path,
+                        ..
+                    } = entity
+                    {
+                        self.expanded_notes.retain(|(p, r)| {
+                            !(p == project_slug
+                                && (r == rel_path
+                                    || r.starts_with(crate::domain::note_child_dir_rel(rel_path))))
+                        });
+                        match self.repo.delete_note(project_slug, rel_path) {
+                            Ok(()) => deleted_count += 1,
+                            Err(err) => {
+                                if first_err.is_none() {
+                                    first_err = Some(err);
+                                }
+                            }
+                        }
+                    }
+                }
                 for entity in &entities {
                     if let EntityRef::Chapter {
                         project_slug,
@@ -3149,6 +3892,7 @@ impl App {
                 if let Err(err) = self.reload_tree() {
                     self.set_status(StatusLevel::Error, format!("Reload failed: {err}"));
                 } else {
+                    self.trigger_auto_sync();
                     self.set_status(StatusLevel::Info, msg);
                 }
             }
@@ -3274,17 +4018,25 @@ impl App {
 
     fn handle_normal_key(&mut self, key: KeyEvent) {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
+            let readonly_pdf = self.focus == Focus::RightPanel
+                && matches!(self.right_panel, RightPanelView::OpenDom { .. })
+                && !self.pdf_viewer.as_ref().is_some_and(|v| v.annotate.active);
             match key.code {
-                KeyCode::Char('d') => {
+                KeyCode::Char('d') if !readonly_pdf => {
                     self.pending_g = false;
                     self.count_buffer.clear();
                     self.move_down(5);
                     return;
                 }
-                KeyCode::Char('u') => {
+                KeyCode::Char('u') if !readonly_pdf => {
                     self.pending_g = false;
                     self.count_buffer.clear();
                     self.move_up(5);
+                    return;
+                }
+                KeyCode::Char('d') | KeyCode::Char('u') if readonly_pdf => {
+                    self.pending_g = false;
+                    self.count_buffer.clear();
                     return;
                 }
                 KeyCode::Char('q') if self.focus == Focus::Browser => {
@@ -3299,6 +4051,15 @@ impl App {
                 }
                 _ => {}
             }
+        }
+
+        // Route keys to left-panel Live Note editor when focused.
+        if self.focus == Focus::LiveNote
+            && matches!(self.right_panel, RightPanelView::OpenDom { .. })
+            && self.live_note.is_some()
+        {
+            self.handle_live_note_key(key);
+            return;
         }
 
         // Route keys to active right-panel editor when focused.
@@ -3318,6 +4079,14 @@ impl App {
             if self.handle_pdf_annotate_key(key) {
                 return;
             }
+        }
+
+        let readonly_pdf = self.focus == Focus::RightPanel
+            && matches!(self.right_panel, RightPanelView::OpenDom { .. })
+            && !self.pdf_viewer.as_ref().is_some_and(|v| v.annotate.active);
+
+        if !matches!(key.code, KeyCode::Char('d')) {
+            self.pending_d = false;
         }
 
         match key.code {
@@ -3347,6 +4116,7 @@ impl App {
                     self.fuzzy_input.clear();
                     self.fuzzy_cursor = 0;
                     self.fuzzy_selected = 0;
+                    self.global_search_only = false;
                     self.mode = Mode::FuzzySearch;
                 } else {
                     self.pending_f = true;
@@ -3401,6 +4171,10 @@ impl App {
             KeyCode::PageDown => {
                 self.pending_g = false;
                 self.pending_f = false;
+                if readonly_pdf {
+                    self.count_buffer.clear();
+                    return;
+                }
                 let count = self.take_count();
                 if self.focus == Focus::RightPanel
                     && matches!(self.right_panel, RightPanelView::OpenDom { .. })
@@ -3414,6 +4188,10 @@ impl App {
             KeyCode::PageUp => {
                 self.pending_g = false;
                 self.pending_f = false;
+                if readonly_pdf {
+                    self.count_buffer.clear();
+                    return;
+                }
                 let count = self.take_count();
                 if self.focus == Focus::RightPanel
                     && matches!(self.right_panel, RightPanelView::OpenDom { .. })
@@ -3426,7 +4204,8 @@ impl App {
             }
             KeyCode::Char(']')
                 if self.focus == Focus::RightPanel
-                    && matches!(self.right_panel, RightPanelView::OpenDom { .. }) =>
+                    && matches!(self.right_panel, RightPanelView::OpenDom { .. })
+                    && !readonly_pdf =>
             {
                 self.pending_g = false;
                 self.pending_f = false;
@@ -3437,7 +4216,8 @@ impl App {
             }
             KeyCode::Char('[')
                 if self.focus == Focus::RightPanel
-                    && matches!(self.right_panel, RightPanelView::OpenDom { .. }) =>
+                    && matches!(self.right_panel, RightPanelView::OpenDom { .. })
+                    && !readonly_pdf =>
             {
                 self.pending_g = false;
                 self.pending_f = false;
@@ -3481,6 +4261,11 @@ impl App {
             }
             KeyCode::Char('g') => {
                 self.pending_f = false;
+                if readonly_pdf {
+                    self.pending_g = false;
+                    self.count_buffer.clear();
+                    return;
+                }
                 if self.pending_g {
                     self.pending_g = false;
                     self.count_buffer.clear();
@@ -3489,10 +4274,27 @@ impl App {
                     self.pending_g = true;
                 }
             }
+            KeyCode::Char('d') if self.focus == Focus::Browser => {
+                self.pending_g = false;
+                self.pending_f = false;
+                if self.pending_d {
+                    self.pending_d = false;
+                    self.count_buffer.clear();
+                    if let Some(entity) = self.selected_entity() {
+                        self.open_confirm_delete(PendingDelete::from_entity(entity));
+                    }
+                } else {
+                    self.pending_d = true;
+                }
+            }
             KeyCode::Char('G') => {
                 self.pending_g = false;
                 self.pending_f = false;
+                self.pending_d = false;
                 self.count_buffer.clear();
+                if readonly_pdf {
+                    return;
+                }
                 self.jump_bottom();
             }
             KeyCode::Char('v') if self.focus == Focus::Browser => {
@@ -3510,10 +4312,6 @@ impl App {
                 self.count_buffer.clear();
                 if self.focus == Focus::Browser {
                     self.expand_or_open_current(false);
-                } else if self.focus == Focus::RightPanel
-                    && matches!(self.right_panel, RightPanelView::OpenDom { .. })
-                {
-                    self.move_down(1);
                 }
             }
             KeyCode::Enter => {
@@ -3522,10 +4320,6 @@ impl App {
                 self.count_buffer.clear();
                 if self.focus == Focus::Browser {
                     self.expand_or_open_current(true);
-                } else if self.focus == Focus::RightPanel
-                    && matches!(self.right_panel, RightPanelView::OpenDom { .. })
-                {
-                    self.move_down(1);
                 }
             }
             KeyCode::Char('h') | KeyCode::Left => {
@@ -3534,10 +4328,18 @@ impl App {
                 self.count_buffer.clear();
                 if self.focus == Focus::Browser {
                     self.collapse_current();
-                } else if self.focus == Focus::RightPanel
-                    && matches!(self.right_panel, RightPanelView::OpenDom { .. })
+                }
+            }
+            KeyCode::Char('i') if readonly_pdf => {
+                self.pending_g = false;
+                self.pending_f = false;
+                self.count_buffer.clear();
+                if let RightPanelView::OpenDom {
+                    project_slug,
+                    dom_slug,
+                } = self.right_panel.clone()
                 {
-                    self.move_up(1);
+                    self.enter_pdf_annotate_mode(project_slug, dom_slug);
                 }
             }
             KeyCode::Tab => {
@@ -3545,16 +4347,33 @@ impl App {
                 self.pending_f = false;
                 self.count_buffer.clear();
                 if self.has_right_panel() {
-                    self.focus = self.focus.next();
+                    let has_live = matches!(self.right_panel, RightPanelView::OpenDom { .. })
+                        && self.live_note.is_some();
+                    let mut next = self.focus.next();
+                    for _ in 0..3 {
+                        let visible = match next {
+                            Focus::Browser => true,
+                            Focus::LiveNote => has_live,
+                            Focus::RightPanel => self.has_right_panel(),
+                        };
+                        if visible {
+                            break;
+                        }
+                        next = next.next();
+                    }
+                    self.focus = next;
                 } else {
                     self.focus = Focus::Browser;
                 }
             }
             KeyCode::Esc => {
-                let had_pending =
-                    self.pending_g || self.pending_f || !self.count_buffer.is_empty();
+                let had_pending = self.pending_g
+                    || self.pending_f
+                    || self.pending_d
+                    || !self.count_buffer.is_empty();
                 self.pending_g = false;
                 self.pending_f = false;
+                self.pending_d = false;
                 self.count_buffer.clear();
                 if !had_pending && self.has_right_panel() {
                     self.close_right_panel();
@@ -3563,6 +4382,7 @@ impl App {
             _ => {
                 self.pending_g = false;
                 self.pending_f = false;
+                self.pending_d = false;
             }
         }
     }
@@ -3573,6 +4393,7 @@ impl App {
                 self.fuzzy_input.clear();
                 self.fuzzy_cursor = 0;
                 self.fuzzy_selected = 0;
+                self.global_search_only = false;
                 self.mode = Mode::Normal;
             }
             KeyCode::Tab | KeyCode::Down => {
@@ -3588,6 +4409,8 @@ impl App {
                 }
             }
             KeyCode::Enter => {
+                let is_global_search = self.global_search_only;
+                let query = self.fuzzy_input.trim().to_owned();
                 let matches = self.fuzzy_matches();
                 if let Some(selected) = matches.get(self.fuzzy_selected).cloned() {
                     match &selected.entity {
@@ -3623,6 +4446,15 @@ impl App {
                             let _ = self.reload_tree();
                             self.select_pdf(project_slug, dom_slug);
                         }
+                        EntityRef::Note {
+                            project_slug,
+                            rel_path,
+                            ..
+                        } => {
+                            self.expand_project(project_slug);
+                            let _ = self.reload_tree();
+                            self.select_note(project_slug, rel_path);
+                        }
                         EntityRef::Chapter {
                             project_slug,
                             dom_slug,
@@ -3634,11 +4466,33 @@ impl App {
                             self.select_chapter(project_slug, dom_slug, rel_path);
                         }
                     }
-                    self.focus = Focus::Browser;
+                    if is_global_search
+                        && let Some(line_idx) = selected.matched_line
+                    {
+                        self.edit_selected_entity();
+                        if let Some(RightEditor::Chapter(ch) | RightEditor::Note(ch)) =
+                            self.active_editor.as_mut()
+                        {
+                            ch.row = line_idx.min(ch.lines.len().saturating_sub(1));
+                            if let Some(col) = ch.lines[ch.row]
+                                .to_lowercase()
+                                .find(&query.to_lowercase())
+                            {
+                                ch.col = ch.lines[ch.row][..col].chars().count();
+                            } else {
+                                ch.col = 0;
+                            }
+                            ch.search_query = query;
+                            ch.search_forward = true;
+                        }
+                    } else {
+                        self.focus = Focus::Browser;
+                    }
                 }
                 self.fuzzy_input.clear();
                 self.fuzzy_cursor = 0;
                 self.fuzzy_selected = 0;
+                self.global_search_only = false;
                 self.mode = Mode::Normal;
             }
             KeyCode::Backspace => {
@@ -3783,11 +4637,70 @@ impl App {
         }
     }
 
+    fn handle_live_note_key(&mut self, key: KeyEvent) {
+        let Some(mut ch) = self.live_note.take() else {
+            return;
+        };
+
+        // Live Note during /open is strictly read-only: j/k (and Up/Down) movement only.
+        match key.code {
+            KeyCode::Char('/') => {
+                ch.pending_g = false;
+                ch.pending_d = false;
+                ch.count_buffer.clear();
+                self.command_input = "/".to_owned();
+                self.command_cursor = 1;
+                self.history_index = None;
+                self.mode = Mode::Command;
+            }
+            KeyCode::Char(':') => {
+                ch.pending_g = false;
+                ch.pending_d = false;
+                ch.count_buffer.clear();
+                self.command_input = ":".to_owned();
+                self.command_cursor = 1;
+                self.history_index = None;
+                self.mode = Mode::Command;
+            }
+            KeyCode::Tab => {
+                ch.pending_g = false;
+                ch.pending_d = false;
+                ch.count_buffer.clear();
+                self.focus = Focus::RightPanel;
+            }
+            KeyCode::Char(d) if d.is_ascii_digit() => {
+                if d != '0' || !ch.count_buffer.is_empty() {
+                    ch.count_buffer.push(d);
+                }
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                let n = ch.take_count();
+                ch.move_down(n);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                let n = ch.take_count();
+                ch.move_up(n);
+            }
+            KeyCode::Esc => {
+                ch.pending_g = false;
+                ch.pending_d = false;
+                ch.count_buffer.clear();
+            }
+            _ => {
+                ch.pending_g = false;
+                ch.pending_d = false;
+                ch.count_buffer.clear();
+            }
+        }
+
+        self.live_note = Some(ch);
+    }
+
     fn handle_right_editor_key(&mut self, key: KeyEvent) {
         // Tab from non-form editors cycles focus; `/` enters Command mode when not inserting.
         let is_inserting_chapter = matches!(
             self.active_editor,
-            Some(RightEditor::Chapter(ref ch)) if ch.insert_mode
+            Some(RightEditor::Chapter(ref ch)) | Some(RightEditor::Note(ref ch)) if ch.insert_mode
         );
 
         match &mut self.active_editor {
@@ -3869,7 +4782,34 @@ impl App {
                 }
                 _ => {}
             },
-            Some(RightEditor::Chapter(ch)) => {
+            Some(RightEditor::Chapter(ch)) | Some(RightEditor::Note(ch)) => {
+                if ch.search_input.is_some() {
+                    match key.code {
+                        KeyCode::Esc => {
+                            ch.search_input = None;
+                        }
+                        KeyCode::Enter => {
+                            if let Some((query, forward)) = ch.search_input.take() {
+                                ch.search_query = query;
+                                ch.search_forward = forward;
+                                ch.find_next_match(forward);
+                            }
+                        }
+                        KeyCode::Backspace => {
+                            if let Some((ref mut q, _)) = ch.search_input {
+                                q.pop();
+                            }
+                        }
+                        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            if let Some((ref mut q, _)) = ch.search_input {
+                                q.push(c);
+                            }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+
                 if is_inserting_chapter {
                     match key.code {
                         KeyCode::Esc => ch.insert_mode = false,
@@ -3943,6 +4883,32 @@ impl App {
                         }
                         KeyCode::Char('h') | KeyCode::Left => ch.move_left(),
                         KeyCode::Char('l') | KeyCode::Right => ch.move_right(),
+                        KeyCode::Char('w') => {
+                            ch.pending_g = false;
+                            let n = ch.take_count();
+                            ch.move_word_forward(n);
+                        }
+                        KeyCode::Char('f') => ch.start_search(true),
+                    KeyCode::Char('F') => ch.start_search(false),
+                    KeyCode::Char('n') => {
+                        ch.pending_g = false;
+                        ch.pending_d = false;
+                        if !ch.search_query.is_empty() {
+                            ch.find_next_match(ch.search_forward);
+                        }
+                    }
+                    KeyCode::Char('N') => {
+                        ch.pending_g = false;
+                        ch.pending_d = false;
+                        if !ch.search_query.is_empty() {
+                            ch.find_next_match(!ch.search_forward);
+                        }
+                    }
+                    KeyCode::Char('b') => {
+                            ch.pending_g = false;
+                            let n = ch.take_count();
+                            ch.move_word_backward(n);
+                        }
                         KeyCode::Char('$') => ch.move_line_end(),
                         KeyCode::Char('g') => {
                             if ch.pending_g {
@@ -3966,14 +4932,17 @@ impl App {
                 match key.code {
                     KeyCode::Char('/') => {
                         ch.pending_g = false;
+                        ch.pending_d = false;
                         ch.count_buffer.clear();
-                        self.command_input = "/".to_owned();
-                        self.command_cursor = 1;
-                        self.history_index = None;
-                        self.mode = Mode::Command;
+                        self.fuzzy_input.clear();
+                        self.fuzzy_cursor = 0;
+                        self.fuzzy_selected = 0;
+                        self.global_search_only = true;
+                        self.mode = Mode::FuzzySearch;
                     }
                     KeyCode::Char(':') => {
                         ch.pending_g = false;
+                        ch.pending_d = false;
                         ch.count_buffer.clear();
                         self.command_input = ":".to_owned();
                         self.command_cursor = 1;
@@ -3981,47 +4950,125 @@ impl App {
                         self.mode = Mode::Command;
                     }
                     KeyCode::Tab => {
+                        ch.pending_d = false;
                         self.focus = self.focus.next();
                     }
-                    KeyCode::Char('v') => ch.enter_visual(EditorVisualKind::Char),
+                    KeyCode::Char('v') => {
+                        ch.pending_d = false;
+                        ch.enter_visual(EditorVisualKind::Char);
+                    }
                     KeyCode::Char('p') => {
+                        ch.pending_d = false;
                         ch.paste_register(false);
                     }
                     KeyCode::Char('P') => {
+                        ch.pending_d = false;
                         ch.paste_register(true);
                     }
-                    KeyCode::Char('i') => ch.insert_mode = true,
+                    KeyCode::Char('i') => {
+                        ch.pending_d = false;
+                        ch.insert_mode = true;
+                    }
                     KeyCode::Char('a') => {
+                        ch.pending_d = false;
                         ch.move_right();
                         ch.insert_mode = true;
                     }
-                    KeyCode::Char('o') => ch.open_line_below(),
-                    KeyCode::Char('O') => ch.open_line_above(),
-                    KeyCode::Char('x') => ch.delete_char(),
+                    KeyCode::Char('o') => {
+                        ch.pending_d = false;
+                        ch.open_line_below();
+                    }
+                    KeyCode::Char('O') => {
+                        ch.pending_d = false;
+                        ch.open_line_above();
+                    }
+                    KeyCode::Char('d') => {
+                        ch.pending_g = false;
+                        if ch.pending_d {
+                            ch.pending_d = false;
+                            let n = ch.take_count();
+                            ch.delete_lines(n);
+                        } else {
+                            ch.pending_d = true;
+                        }
+                    }
+                    KeyCode::Char('D') => {
+                        ch.pending_g = false;
+                        ch.pending_d = false;
+                        ch.count_buffer.clear();
+                        ch.delete_to_line_end();
+                    }
+                    KeyCode::Char('x') => {
+                        ch.pending_d = false;
+                        ch.delete_char();
+                    }
                     KeyCode::Char(d) if d.is_ascii_digit() => {
                         if d != '0' || !ch.count_buffer.is_empty() {
                             ch.count_buffer.push(d);
                             ch.pending_g = false;
                         } else {
+                            ch.pending_d = false;
                             ch.col = 0;
                         }
                     }
                     KeyCode::Char('j') | KeyCode::Down => {
                         ch.pending_g = false;
+                        ch.pending_d = false;
                         let n = ch.take_count();
                         ch.move_down(n);
                     }
                     KeyCode::Char('k') | KeyCode::Up => {
                         ch.pending_g = false;
+                        ch.pending_d = false;
                         let n = ch.take_count();
                         ch.move_up(n);
                     }
-                    KeyCode::Char('h') | KeyCode::Left => ch.move_left(),
-                    KeyCode::Char('l') | KeyCode::Right => ch.move_right(),
+                    KeyCode::Char('h') | KeyCode::Left => {
+                        ch.pending_d = false;
+                        ch.move_left();
+                    }
+                    KeyCode::Char('l') | KeyCode::Right => {
+                        ch.pending_d = false;
+                        ch.move_right();
+                    }
+                    KeyCode::Char('w') => {
+                        ch.pending_g = false;
+                        let n = ch.take_count();
+                        if ch.pending_d {
+                            ch.pending_d = false;
+                            ch.delete_word_forward(n);
+                        } else {
+                            ch.move_word_forward(n);
+                        }
+                    }
+                    KeyCode::Char('f') => ch.start_search(true),
+                    KeyCode::Char('F') => ch.start_search(false),
+                    KeyCode::Char('n') => {
+                        ch.pending_g = false;
+                        ch.pending_d = false;
+                        if !ch.search_query.is_empty() {
+                            ch.find_next_match(ch.search_forward);
+                        }
+                    }
+                    KeyCode::Char('N') => {
+                        ch.pending_g = false;
+                        ch.pending_d = false;
+                        if !ch.search_query.is_empty() {
+                            ch.find_next_match(!ch.search_forward);
+                        }
+                    }
+                    KeyCode::Char('b') => {
+                        ch.pending_g = false;
+                        ch.pending_d = false;
+                        let n = ch.take_count();
+                        ch.move_word_backward(n);
+                    }
                     KeyCode::Char('$') => {
+                        ch.pending_d = false;
                         ch.col = ch.current_line_len().saturating_sub(1);
                     }
                     KeyCode::Char('g') => {
+                        ch.pending_d = false;
                         if ch.pending_g {
                             ch.pending_g = false;
                             ch.jump_top();
@@ -4031,18 +5078,28 @@ impl App {
                     }
                     KeyCode::Char('G') => {
                         ch.pending_g = false;
+                        ch.pending_d = false;
                         ch.jump_bottom();
                     }
                     KeyCode::Enter => {
-                        if let Some(ul_id) = ch.underline_id_at_cursor() {
+                        ch.pending_d = false;
+                        if !ch.dom_slug.is_empty() {
+                            let line = ch.lines.get(ch.row).cloned().unwrap_or_default();
                             let p = ch.project_slug.clone();
                             let d = ch.dom_slug.clone();
-                            self.jump_to_underline(&p, &d, &ul_id);
+                            let ul_id = ch
+                                .underline_id_at_cursor()
+                                .or_else(|| self.find_underline_id_for_line(&p, &d, &line));
+                            if let Some(id) = ul_id {
+                                self.jump_to_underline(&p, &d, &id);
+                            }
                         }
                     }
                     KeyCode::Esc => {
                         ch.pending_g = false;
+                        ch.pending_d = false;
                         ch.count_buffer.clear();
+                        ch.clear_search();
                     }
                     _ => {}
                 }

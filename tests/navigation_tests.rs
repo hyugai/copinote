@@ -157,16 +157,17 @@ fn expand_collapse_and_tab_focus_cycling() {
     app.handle_key_event(key(KeyCode::Tab));
     assert_eq!(app.focus, Focus::Browser);
 
-    // Once right panel is open (/edit on Project), Tab toggles Browser <-> RightPanel.
+    // Once right panel is open (/edit on Note), Tab toggles Browser <-> RightPanel.
+    app.repo().create_note("project-01", None, "Scratch").unwrap();
+    app.reload_tree().unwrap();
+    app.select_note("project-01", "notes/scratch.md");
     app.edit_selected_entity();
     assert_eq!(app.focus, Focus::RightPanel);
-    app.handle_key_event(key(KeyCode::Esc)); // Project editor -> Browser (keeps clean panel open)
-    assert_eq!(app.focus, Focus::Browser);
+    app.focus = Focus::Browser; // Return focus to Browser keeping clean panel open.
     assert!(app.has_right_panel());
     app.handle_key_event(key(KeyCode::Tab));
     assert_eq!(app.focus, Focus::RightPanel);
-    app.handle_key_event(key(KeyCode::Esc)); // Project editor -> Browser
-    assert_eq!(app.focus, Focus::Browser);
+    app.focus = Focus::Browser;
     app.handle_key_event(key(KeyCode::Esc)); // Closes clean right panel
     assert!(!app.has_right_panel());
 

@@ -4,9 +4,58 @@ use crate::error::DomainError;
 
 pub const UNDERLINE_LINK_PREFIX: &str = "copinote://ul/";
 
+/// Formats a chapter-note relative path in `chapters/<lowercase-dashed-name>.md` format.
+pub fn format_chapter_rel_path(slug: &str) -> String {
+    format!("{CHAPTERS_DIR_NAME}/{slug}.md")
+}
+
+/// Parses the numeric chapter index from legacy `c<n>.<slug>.md` or `<nn>-<slug>.md` names.
+pub fn parse_chapter_index(file_name: &str) -> Option<usize> {
+    let stem = file_name.strip_suffix(".md").unwrap_or(file_name);
+    if let Some(rest) = stem.strip_prefix('c')
+        && let Some((num, slug)) = rest.split_once('.')
+        && !num.is_empty()
+        && !slug.is_empty()
+        && num.chars().all(|c| c.is_ascii_digit())
+    {
+        return num.parse::<usize>().ok();
+    }
+    if let Some((num, slug)) = stem.split_once('-')
+        && !num.is_empty()
+        && !slug.is_empty()
+        && num.chars().all(|c| c.is_ascii_digit())
+    {
+        return num.parse::<usize>().ok();
+    }
+    None
+}
+
+/// If `rel_path` uses a legacy numbered prefix (`chapters/c<n>.<slug>.md` or
+/// `chapters/<nn>-<slug>.md`), returns the renamed `chapters/<slug>.md` path.
+pub fn parse_legacy_chapter_rename(rel_path: &str) -> Option<String> {
+    let file = rel_path.rsplit('/').next()?;
+    let stem = file.strip_suffix(".md")?;
+    if let Some(rest) = stem.strip_prefix('c')
+        && let Some((num_str, slug)) = rest.split_once('.')
+        && !num_str.is_empty()
+        && !slug.is_empty()
+        && num_str.chars().all(|c| c.is_ascii_digit())
+    {
+        return Some(format_chapter_rel_path(slug));
+    }
+    if let Some((num_str, slug)) = stem.split_once('-')
+        && num_str.len() >= 2
+        && !slug.is_empty()
+        && num_str.chars().all(|c| c.is_ascii_digit())
+    {
+        return Some(format_chapter_rel_path(slug));
+    }
+    None
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chapter {
-    /// Relative path inside the DOM directory (e.g., `chapters/01-intro.md`).
+    /// Relative path inside the DOM directory (e.g., `chapters/intro.md`).
     pub rel_path: String,
     pub title: String,
     pub content: String,
@@ -53,11 +102,11 @@ pub fn extract_paragraphs(lines: &[&str]) -> Vec<String> {
 }
 
 impl Chapter {
-    pub fn new(index: usize, title: impl Into<String>) -> Result<Self, DomainError> {
+    pub fn new(_index: usize, title: impl Into<String>) -> Result<Self, DomainError> {
         let title = title.into();
         let trimmed = title.trim().to_owned();
         let slug = slugify(&trimmed)?;
-        let rel_path = format!("{CHAPTERS_DIR_NAME}/{index:02}-{slug}.md");
+        let rel_path = format_chapter_rel_path(&slug);
         let content = format!("# {trimmed}\n");
 
         Ok(Self {
@@ -70,7 +119,7 @@ impl Chapter {
     /// Creates a chapter Markdown file with optional YAML `page:` frontmatter
     /// and title only (user-underlined quotes are appended as created).
     pub fn new_with_outline(
-        index: usize,
+        _index: usize,
         title: impl Into<String>,
         page: Option<usize>,
         _subsections: &[String],
@@ -80,14 +129,14 @@ impl Chapter {
             page: page.unwrap_or(1).max(1),
             children: Vec::new(),
         };
-        Self::new_structured(index, &section, section.page, &[], None)
+        Self::new_structured(0, &section, section.page, &[], None)
     }
 
     /// Creates an underline-only chapter Markdown file containing YAML `page:` frontmatter,
     /// `# <Title>`, and any existing user underlines in `section.page..=end_page`.
     /// No PDF body paragraphs or placeholder sections are emitted.
     pub fn new_structured(
-        index: usize,
+        _index: usize,
         section: &ChapterSection,
         end_page: usize,
         _page_texts: &[String],
@@ -95,7 +144,7 @@ impl Chapter {
     ) -> Result<Self, DomainError> {
         let trimmed = section.title.trim().to_owned();
         let slug = slugify(&trimmed)?;
-        let rel_path = format!("{CHAPTERS_DIR_NAME}/{index:02}-{slug}.md");
+        let rel_path = format_chapter_rel_path(&slug);
 
         let ch_start = section.page.max(1);
         let ch_end = end_page.max(ch_start);
@@ -172,16 +221,95 @@ pub struct UnderlineLink {
     pub underline_id: String,
 }
 
-/// Formats a Markdown blockquote linking back to an underline in `annotations.json`.
-pub fn format_underline_quote(page: usize, underline_id: &str, quote: &str) -> String {
+/// Formats a Markdown blockquote for an underline (without appending a `[p.<n>]` link line).
+pub fn format_underline_quote(_page: usize, _underline_id: &str, quote: &str) -> String {
     let quoted_lines = quote
         .lines()
         .map(|line| format!("> {line}"))
         .collect::<Vec<_>>()
         .join("\n");
-    format!(
-        "{quoted_lines}\n> — [p.{page}]({UNDERLINE_LINK_PREFIX}{underline_id})\n"
-    )
+    format!("{quoted_lines}\n")
+}
+
+/// Normalizes a blockquote line or quote string for case- and whitespace-insensitive matching.
+pub fn normalize_blockquote_text(s: &str) -> String {
+    s.lines()
+        .map(|line| line.trim_start().trim_start_matches('>').trim())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn quote_line_targets(quote: &str) -> Vec<String> {
+    quote
+        .lines()
+        .map(normalize_blockquote_text)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Returns how many times `quote` appears as matching blockquote line(s) in `markdown`.
+pub fn count_underline_quote_refs(markdown: &str, quote: &str) -> usize {
+    let targets = quote_line_targets(quote);
+    if targets.is_empty() {
+        return 0;
+    }
+    let lines: Vec<&str> = markdown.lines().collect();
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i + targets.len() <= lines.len() {
+        let matched = targets.iter().enumerate().all(|(offset, target)| {
+            let raw = lines[i + offset].trim_start();
+            raw.starts_with('>') && normalize_blockquote_text(raw) == *target
+        });
+        if matched {
+            count += 1;
+            i += targets.len();
+        } else {
+            i += 1;
+        }
+    }
+    count
+}
+
+/// Returns true if `markdown` already contains a blockquote matching `quote`.
+pub fn contains_underline_quote(markdown: &str, quote: &str) -> bool {
+    count_underline_quote_refs(markdown, quote) > 0
+}
+
+/// Removes blockquote line(s) matching `quote` from `markdown`, returning updated text and
+/// the count of removed blockquote occurrences.
+pub fn remove_underline_quote(markdown: &str, quote: &str) -> (String, usize) {
+    let targets = quote_line_targets(quote);
+    if targets.is_empty() {
+        return (markdown.to_owned(), 0);
+    }
+    let lines: Vec<&str> = markdown.lines().collect();
+    let mut kept = Vec::with_capacity(lines.len());
+    let mut removed = 0usize;
+    let mut i = 0usize;
+    while i < lines.len() {
+        let matched = i + targets.len() <= lines.len()
+            && targets.iter().enumerate().all(|(offset, target)| {
+                let raw = lines[i + offset].trim_start();
+                raw.starts_with('>') && normalize_blockquote_text(raw) == *target
+            });
+        if matched {
+            removed += 1;
+            i += targets.len();
+        } else {
+            kept.push(lines[i]);
+            i += 1;
+        }
+    }
+    let mut result = kept.join("\n");
+    if markdown.ends_with('\n') && !result.is_empty() {
+        result.push('\n');
+    }
+    (result, removed)
 }
 
 /// Extracts all `[label](copinote://ul/<id>)` references from Markdown content.

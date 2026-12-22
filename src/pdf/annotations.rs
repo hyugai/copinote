@@ -5,8 +5,8 @@ use lopdf::{Dictionary, Document, Object, ObjectId};
 use crate::domain::NormalizedRect;
 use crate::pdf::{AnnotationScanReport, ExtractedPdfAnnotation, PdfResult};
 
-/// Extracts embedded annotations (`/Underline`, `/Highlight`, `/Squiggly`, and heuristic
-/// horizontal `/Line` / `/Ink` strokes) from a PDF file using `lopdf`.
+/// Extracts embedded annotations (`/Underline`, `/Highlight`, `/Squiggly`, `/StrikeOut`,
+/// `/Text`, `/FreeText`, and heuristic horizontal `/Line` / `/Ink` strokes) from a PDF file using `lopdf`.
 pub fn extract_pdf_annotations(pdf_path: &Path) -> PdfResult<Vec<ExtractedPdfAnnotation>> {
     Ok(extract_pdf_annotations_report(pdf_path)?.annotations)
 }
@@ -66,8 +66,15 @@ pub fn extract_pdf_annotations_report(pdf_path: &Path) -> PdfResult<AnnotationSc
             };
 
             let rects = match raw_subtype.as_str() {
-                "Underline" | "Highlight" | "Squiggly" => {
+                "Underline" | "Highlight" | "Squiggly" | "StrikeOut" => {
                     extract_markup_rects(&doc, annot_dict, page_box, rotation)
+                }
+                "Text" | "FreeText" => {
+                    let contents = extract_contents(&doc, annot_dict);
+                    if contents.is_empty() {
+                        continue;
+                    }
+                    extract_note_rects(&doc, annot_dict, page_box, rotation)
                 }
                 "Line" => extract_line_underline_rects(&doc, annot_dict, page_box, rotation),
                 "Ink" => extract_ink_underline_rects(&doc, annot_dict, page_box, rotation),
@@ -210,6 +217,21 @@ fn extract_markup_rects(
         return vec![rect];
     }
 
+    Vec::new()
+}
+
+fn extract_note_rects(
+    doc: &Document,
+    annot_dict: &Dictionary,
+    page_box: (f64, f64, f64, f64),
+    rotation: i64,
+) -> Vec<NormalizedRect> {
+    if let Ok(obj) = annot_dict.get(b"Rect")
+        && let Some(vals) = object_array_to_f64s(doc, obj)
+        && let Some(rect) = pdf_rect_to_norm_rect_rotated(&vals, page_box, rotation)
+    {
+        return vec![rect];
+    }
     Vec::new()
 }
 
@@ -389,13 +411,13 @@ fn extract_color(doc: &Document, annot_dict: &Dictionary) -> String {
     {
         return nearest_underline_color(&vals).to_owned();
     }
-    "yellow".to_owned()
+    "red".to_owned()
 }
 
 /// Maps a PDF `/C` RGB array (`0.0..=1.0`) to the nearest Copinote underline color name.
 pub fn nearest_underline_color(rgb: &[f64]) -> &'static str {
     if rgb.len() < 3 {
-        return "yellow";
+        return "red";
     }
     let (r, g, b) = (
         rgb[0].clamp(0.0, 1.0),
@@ -418,7 +440,7 @@ pub fn nearest_underline_color(rgb: &[f64]) -> &'static str {
             da.total_cmp(&db)
         })
         .map(|(name, _, _, _)| name)
-        .unwrap_or("yellow")
+        .unwrap_or("red")
 }
 
 fn extract_contents(doc: &Document, annot_dict: &Dictionary) -> String {

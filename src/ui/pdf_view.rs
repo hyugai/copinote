@@ -12,12 +12,6 @@ use crate::pdf::sixel::FastSixelWidget;
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let focused = app.focus == Focus::RightPanel;
     let proto_label = app.protocol_label();
-    let (font_w, font_h) = app.picker_font_size();
-    let tmux_mode = if app.tmux_passthrough() {
-        "pass"
-    } else {
-        "raw"
-    };
     let is_halfblocks = app.picker_protocol() == ProtocolType::Halfblocks;
     let annotating = app
         .pdf_viewer
@@ -34,7 +28,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let (title, status_line, display_mode, has_error, has_image) = match &app.pdf_viewer {
         Some(viewer) => {
             let mode_tag = if viewer.annotate.active {
-                "ANNOTATE"
+                "INSERT"
             } else if viewer.display_mode == PdfDisplayMode::Text {
                 "TEXT"
             } else {
@@ -50,37 +44,25 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             } else {
                 ""
             };
+            let dirty_star = if viewer.dirty { "*" } else { "" };
             let title = format!(
-                " {} — Page {}/{} [{mode_tag}]{scanned_tag}{loading_tag} ",
+                " {}{dirty_star} — Page {}/{} [{mode_tag}]{scanned_tag}{loading_tag} ",
                 viewer.dom_title, viewer.current_page, viewer.page_count
             );
             let footer = if let Some(err) = &viewer.last_error {
-                format!("PDF render error: {err}")
+                Some(format!("PDF render error: {err}"))
             } else if viewer.annotate.active {
-                let quote = viewer.selected_quote_preview();
-                let vis = if viewer.annotate.visual_anchor.is_some() {
-                    "VIS"
-                } else {
-                    "CUR"
-                };
-                format!(
-                    "[{vis}] \"{quote}\" | h/j/k/l: span | v: range | u: underline | c: cite | PgDn/PgUp: page"
-                )
+                None
             } else if viewer.display_mode == PdfDisplayMode::Text {
-                if is_halfblocks {
+                Some(if is_halfblocks {
                     "Text (Halfblocks) | t: image | COPINOTE_IMAGE_PROTOCOL=sixel".to_owned()
                 } else {
                     format!("Text [{proto_label}] | j/k:scroll [/]:page t:image /edit:ul")
-                }
+                })
+            } else if is_halfblocks {
+                Some("Halfblocks (low-res) | t: text | COPINOTE_IMAGE_PROTOCOL=sixel".to_owned())
             } else {
-                let view_label = format!("Fit-Width {}%", viewer.zoom_pct);
-                if is_halfblocks {
-                    "Halfblocks (low-res) | t: text | COPINOTE_IMAGE_PROTOCOL=sixel".to_owned()
-                } else {
-                    format!(
-                        "Proto: {proto_label} {font_w}x{font_h} {tmux_mode} | {view_label} | Up/Dn:pg +/-"
-                    )
-                }
+                None
             };
             (
                 title,
@@ -92,7 +74,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         }
         None => (
             " PDF View [READ-ONLY] ".to_owned(),
-            "No PDF loaded.".to_owned(),
+            Some("No PDF loaded.".to_owned()),
             PdfDisplayMode::Image,
             false,
             false,
@@ -111,24 +93,29 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
 
-    let sections = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(1), Constraint::Length(1)])
-        .split(inner);
+    let (content_area, footer_area) = if status_line.is_some() {
+        let sections = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(1), Constraint::Length(1)])
+            .split(inner);
+        (sections[0], Some(sections[1]))
+    } else {
+        (inner, None)
+    };
 
     if display_mode == PdfDisplayMode::Text {
-        render_text_page(frame, sections[0], app);
+        render_text_page(frame, content_area, app);
     } else if has_image {
-        app.update_pdf_viewport_protocol(sections[0].width, sections[0].height);
+        app.update_pdf_viewport_protocol(content_area.width, content_area.height);
         if let Some(viewer) = app.pdf_viewer.as_mut()
             && let Some(rendered) = viewer.protocol.as_mut()
         {
             match rendered {
                 RenderedPageImage::FastSixel(sixel) => {
-                    frame.render_widget(FastSixelWidget::new(sixel), sections[0]);
+                    frame.render_widget(FastSixelWidget::new(sixel), content_area);
                 }
                 RenderedPageImage::Protocol(protocol) => {
-                    frame.render_widget(Image::new(protocol), sections[0]);
+                    frame.render_widget(Image::new(protocol), content_area);
                 }
             }
         }
@@ -137,17 +124,19 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             "Unable to display rendered PDF page.\nCheck that Poppler tools (pdfinfo, pdftoppm, pdftotext) are installed.",
         )
         .style(Style::default().fg(Color::DarkGray));
-        frame.render_widget(placeholder, sections[0]);
+        frame.render_widget(placeholder, content_area);
     }
 
-    let info_style = if has_error {
-        Style::default().fg(Color::Red)
-    } else if annotating || is_halfblocks {
-        Style::default().fg(Color::Yellow)
-    } else {
-        Style::default().fg(Color::DarkGray)
-    };
-    frame.render_widget(Paragraph::new(status_line).style(info_style), sections[1]);
+    if let (Some(line), Some(f_area)) = (status_line, footer_area) {
+        let info_style = if has_error {
+            Style::default().fg(Color::Red)
+        } else if annotating || is_halfblocks {
+            Style::default().fg(Color::Yellow)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        frame.render_widget(Paragraph::new(line).style(info_style), f_area);
+    }
 }
 
 fn render_text_page(frame: &mut Frame, area: Rect, app: &mut App) {

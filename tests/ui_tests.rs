@@ -180,7 +180,7 @@ fn renders_fuzzy_search_and_jumps_into_collapsed_nodes() {
     terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
     let fuzzy_screen = buffer_text(&terminal);
     assert!(fuzzy_screen.contains("Results (1/1)"));
-    assert!(fuzzy_screen.contains("01-leader-election"));
+    assert!(fuzzy_screen.contains("leader-election"));
     assert!(fuzzy_screen.contains("Systems > Raft Paper"));
 
     // Enter jumps to chapter and auto-expands parent Project and DOM.
@@ -188,7 +188,7 @@ fn renders_fuzzy_search_and_jumps_into_collapsed_nodes() {
     assert_eq!(app.mode, Mode::Normal);
     assert!(matches!(
         app.selected_entity(),
-        Some(EntityRef::Chapter { rel_path, .. }) if rel_path == "chapters/01-leader-election.md"
+        Some(EntityRef::Chapter { rel_path, .. }) if rel_path == "chapters/leader-election.md"
     ));
 }
 
@@ -207,7 +207,7 @@ fn renders_chapter_editor_vim_badge_and_quit_confirm() {
     let mut app = App::new(repo).unwrap();
     app.expand_dom("notes", &dom.slug);
     app.reload_tree().unwrap();
-    app.select_chapter("notes", &dom.slug, "chapters/01-intro.md");
+    app.select_chapter("notes", &dom.slug, "chapters/intro.md");
     app.edit_selected_entity();
     app.handle_key_event(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
     app.handle_key_event(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
@@ -219,7 +219,7 @@ fn renders_chapter_editor_vim_badge_and_quit_confirm() {
     terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
 
     let screen = buffer_text(&terminal);
-    assert!(screen.contains("chapters/01-intro.md* [VIM NORMAL]"));
+    assert!(screen.contains("chapters/intro.md* [VIM NORMAL]"));
     assert!(screen.contains("Unsaved Changes"));
 }
 
@@ -298,4 +298,279 @@ fn chapter_editor_visual_and_ctrl_q_block_yank_delete_paste() {
     ed.col = 1;
     assert!(ed.delete_visual());
     assert_eq!(ed.lines, vec!["abcdijkl", "mnopqr"]);
+}
+
+#[test]
+fn renders_remote_sync_indicator_states() {
+    use copinote::remote::SyncStatus;
+
+    let dir = TempDir::new().unwrap();
+    let repo = Repository::init(Config::for_repo_root(dir.path())).unwrap();
+    let mut app = App::new(repo).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(100, 16)).unwrap();
+
+    for (status, expected, expected_color) in [
+        (SyncStatus::Unauthenticated, "[Local]", Color::Gray),
+        (SyncStatus::Syncing, "[Syncing]", Color::Yellow),
+        (SyncStatus::Synced, "[GDrive]", Color::Green),
+        (SyncStatus::Offline, "[Local]", Color::Red),
+    ] {
+        app.sync_status = status;
+        terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let status_y = buf.area.height - 4;
+        let status_row: String = (0..buf.area.width)
+            .map(|x| buf[(x, status_y)].symbol())
+            .collect();
+        let expected_prefix = format!(" NORMAL  {expected} ");
+        assert!(
+            status_row.starts_with(&expected_prefix),
+            "expected status row to start with {expected_prefix:?}, got: {status_row:?}"
+        );
+        let idx = status_row[..status_row.find(expected).unwrap()]
+            .chars()
+            .count() as u16;
+        assert_eq!(buf[(idx, status_y)].fg, expected_color);
+        assert!(buf[(idx, status_y)].modifier.contains(Modifier::BOLD));
+    }
+}
+
+#[test]
+fn chapter_editor_soft_wraps_long_underlined_quote_with_continuation_gutter() {
+    use copinote::editor::ChapterEditor;
+    use ratatui::style::Style;
+
+    let quote = "> A very long underlined sentence from a PDF that must wrap completely instead of getting clipped off at the right edge of the Live Note panel.";
+    let ed = ChapterEditor::new(
+        "p".to_owned(),
+        "d".to_owned(),
+        "chapters/intro.md".to_owned(),
+        &format!("# Intro\n\n{quote}\n"),
+    );
+
+    let mut terminal = Terminal::new(TestBackend::new(40, 14)).unwrap();
+    terminal
+        .draw(|frame| {
+            ui::editor::render_chapter_editor(
+                frame,
+                frame.area(),
+                Style::default(),
+                &ed,
+                true,
+                false,
+            );
+        })
+        .unwrap();
+
+    let screen = buffer_text(&terminal);
+    // Current line in chapter editor has no DarkGray background.
+    assert_ne!(terminal.backend().buffer()[(5, 1)].bg, Color::DarkGray);
+    let normalized: String = screen
+        .lines()
+        .map(|l| l.trim_matches(['│', '┌', '┐', '└', '┘', '─']).trim())
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    // Beginning, middle, and end of the quote must all be visible across wrapped rows.
+    for needle in [
+        "A very long",
+        "wrap completely",
+        "clipped off",
+        "Live Note panel.",
+    ] {
+        assert!(
+            normalized.contains(needle),
+            "expected wrapped text {needle:?} in:\n{screen}"
+        );
+    }
+}
+
+#[test]
+fn normal_mode_deletion_dd_dw_d_end_and_browser_dd() {
+    let dir = TempDir::new().unwrap();
+    let repo = Repository::init(Config::for_repo_root(dir.path())).unwrap();
+    repo.create_project("Alpha", "").unwrap();
+    repo.create_project("Beta", "").unwrap();
+    let pdf_path = dir.path().join("doc.pdf");
+    std::fs::write(&pdf_path, b"%PDF-1.4 stub").unwrap();
+    let dom = repo
+        .create_dom_from_pdf("alpha", "Doc", &pdf_path, 1)
+        .unwrap();
+    repo.create_chapter("alpha", &dom.slug, "Intro").unwrap();
+    repo.save_chapter(
+        "alpha",
+        &dom.slug,
+        "chapters/intro.md",
+        "one two three four\nsecond line\nthird line\n",
+    )
+    .unwrap();
+
+    let mut app = App::new(repo).unwrap();
+    app.expand_project("alpha");
+    app.expand_dom("alpha", &dom.slug);
+    app.reload_tree().unwrap();
+    app.select_chapter("alpha", &dom.slug, "chapters/intro.md");
+    app.edit_selected_entity();
+
+    // dw deletes "one "
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+    // D deletes from "two" to end of line -> ""
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT));
+    // 2dd deletes line 0 and line 1 ("", "second line"), leaving only "third line"
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    let Some(copinote::editor::RightEditor::Chapter(ch)) = app.active_editor.as_ref() else {
+        panic!("expected chapter editor");
+    };
+    assert_eq!(ch.lines, vec!["third line"]);
+    assert!(ch.dirty);
+
+    // p pastes linewise below "third line"
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+    let Some(copinote::editor::RightEditor::Chapter(ch)) = app.active_editor.as_ref() else {
+        panic!("expected chapter editor");
+    };
+    assert_eq!(ch.lines, vec!["third line", "", "second line"]);
+
+    // Browser Normal mode dd triggers inline ConfirmDelete without immediately deleting.
+    app.focus = copinote::app::Focus::Browser;
+    app.select_project("beta");
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert!(app.pending_d);
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert!(!app.pending_d);
+    assert_eq!(app.mode, Mode::ConfirmDelete);
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+    assert_eq!(app.mode, Mode::Normal);
+    assert_eq!(app.repo().list_projects().unwrap().len(), 2);
+}
+
+#[test]
+fn chapter_editor_inline_search_f_forward_f_backward_and_highlights() {
+    let dir = TempDir::new().unwrap();
+    let repo = Repository::init(Config::for_repo_root(dir.path())).unwrap();
+    repo.create_project("Notes", "").unwrap();
+    repo.create_note("notes", None, "Search").unwrap();
+    repo.save_note(
+        "notes",
+        "notes/search.md",
+        "alpha line\nbeta Alpha\ngamma line\ndelta ALPHA\n",
+    )
+    .unwrap();
+
+    let mut app = App::new(repo).unwrap();
+    app.expand_project("notes");
+    app.reload_tree().unwrap();
+    app.select_note("notes", "notes/search.md");
+    app.edit_selected_entity();
+
+    // Forward search with `f` + "alpha" + Enter -> jumps to row 1 col 5 ("Alpha").
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    for c in "alpha".chars() {
+        app.handle_key_event(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    assert!(buffer_text(&terminal).contains("Search forward: alpha"));
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let Some(copinote::editor::RightEditor::Note(ch)) = app.active_editor.as_ref() else {
+        panic!("expected note editor");
+    };
+    assert_eq!((ch.row, ch.col), (1, 5));
+
+    // `n` jumps forward to row 3 col 6 ("ALPHA"), `N` jumps back to row 1 col 5.
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+    let Some(copinote::editor::RightEditor::Note(ch)) = app.active_editor.as_ref() else {
+        panic!("expected note editor");
+    };
+    assert_eq!((ch.row, ch.col), (3, 6));
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT));
+    let Some(copinote::editor::RightEditor::Note(ch)) = app.active_editor.as_ref() else {
+        panic!("expected note editor");
+    };
+    assert_eq!((ch.row, ch.col), (1, 5));
+
+    // Backward search with `F` + "line" + Enter -> jumps to row 0 col 6 ("line").
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('F'), KeyModifiers::SHIFT));
+    for c in "line".chars() {
+        app.handle_key_event(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let Some(copinote::editor::RightEditor::Note(ch)) = app.active_editor.as_ref() else {
+        panic!("expected note editor");
+    };
+    assert_eq!((ch.row, ch.col), (0, 6));
+
+    // Highlight renders Yellow background on matched token; Esc clears search.
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    let buf = terminal.backend().buffer();
+    assert!(
+        (0..buf.area.height).any(|y| (0..buf.area.width).any(|x| buf[(x, y)].bg == Color::Yellow)),
+        "expected yellow highlight for search match"
+    );
+    app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    let Some(copinote::editor::RightEditor::Note(ch)) = app.active_editor.as_ref() else {
+        panic!("expected note editor");
+    };
+    assert!(ch.search_query.is_empty());
+}
+
+#[test]
+fn slash_during_edit_opens_global_note_search_and_jumps_to_line() {
+    let dir = TempDir::new().unwrap();
+    let repo = Repository::init(Config::for_repo_root(dir.path())).unwrap();
+    repo.create_project("Alpha", "").unwrap();
+    repo.create_note("alpha", None, "Source").unwrap();
+    repo.save_note("alpha", "notes/source.md", "# Source\nplain line\n")
+        .unwrap();
+    repo.create_note("alpha", None, "Target").unwrap();
+    repo.save_note(
+        "alpha",
+        "notes/target.md",
+        "# Target\nintro\n> Needle quantum concept here\n",
+    )
+    .unwrap();
+
+    let mut app = App::new(repo).unwrap();
+    app.expand_project("alpha");
+    app.reload_tree().unwrap();
+    app.select_note("alpha", "notes/source.md");
+    app.edit_selected_entity();
+
+    // Press `/` inside `/edit` -> enters global note-content search (NOT Command mode).
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+    assert_eq!(app.mode, Mode::FuzzySearch);
+    assert!(app.global_search_only);
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    let empty_screen = buffer_text(&terminal);
+    assert!(empty_screen.contains(" SEARCH "));
+    assert!(empty_screen.contains("Global Note Search"));
+
+    for c in "needle".chars() {
+        app.handle_key_event(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    let screen = buffer_text(&terminal);
+    assert!(screen.contains("target"));
+    assert!(screen.contains(":3"));
+    assert!(screen.contains("Needle quantum concept here"));
+
+    // Enter jumps directly to target.md line 2 (0-indexed) inside /edit with query highlighted.
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.mode, Mode::Normal);
+    assert!(!app.global_search_only);
+    assert_eq!(app.focus, copinote::app::Focus::RightPanel);
+    let Some(copinote::editor::RightEditor::Note(ch)) = app.active_editor.as_ref() else {
+        panic!("expected note editor for target.md");
+    };
+    assert_eq!(ch.rel_path, "notes/target.md");
+    assert_eq!(ch.row, 2);
+    assert_eq!(ch.col, 2);
+    assert_eq!(ch.search_query, "needle");
 }

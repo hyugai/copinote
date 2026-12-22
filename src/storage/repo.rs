@@ -3,10 +3,15 @@ use std::path::{Path, PathBuf};
 
 use crate::config::{
     ANNOTATIONS_FILE, CACHE_DIR_NAME, CHAPTERS_DIR_NAME, Config, DOM_MANIFEST_FILE,
-    DOMS_DIR_NAME, PROJECT_MANIFEST_FILE,
+    DOMS_DIR_NAME, NOTES_DIR_NAME, PROJECT_MANIFEST_FILE,
 };
-use crate::domain::chapter::{extract_underline_links, remove_underline_references};
-use crate::domain::{AnnotationsFile, Chapter, Dom, Project, Underline};
+use crate::domain::chapter::{
+    count_underline_quote_refs, extract_underline_links, parse_chapter_index,
+    parse_legacy_chapter_rename, remove_underline_quote, remove_underline_references,
+};
+use crate::domain::{
+    AnnotationsFile, Chapter, Dom, Note, Project, Underline, derive_note_title, note_child_dir_rel,
+};
 use crate::error::{Result, StorageError};
 use crate::storage::fs;
 
@@ -65,8 +70,144 @@ impl Repository {
         self.dom_dir(project_slug, &dom.slug).join(&dom.pdf_file)
     }
 
+    pub fn notes_dir(&self, project_slug: &str) -> PathBuf {
+        self.project_dir(project_slug).join(NOTES_DIR_NAME)
+    }
+
+    pub fn note_path(&self, project_slug: &str, rel_path: &str) -> PathBuf {
+        self.project_dir(project_slug).join(rel_path)
+    }
+
     pub fn chapter_path(&self, project_slug: &str, dom_slug: &str, rel_path: &str) -> PathBuf {
         self.dom_dir(project_slug, dom_slug).join(rel_path)
+    }
+
+    // --- Note CRUD (independent or nested under another note) ---
+
+    pub fn create_note(
+        &self,
+        project_slug: &str,
+        parent_rel_path: Option<&str>,
+        title: &str,
+    ) -> Result<Note> {
+        let _ = self.load_project(project_slug)?;
+        if let Some(parent) = parent_rel_path {
+            let parent_path = self.note_path(project_slug, parent);
+            if !parent_path.exists() {
+                return Err(StorageError::NoteNotFound {
+                    project: project_slug.to_owned(),
+                    note: parent.to_owned(),
+                });
+            }
+        }
+
+        let note = Note::new(parent_rel_path, title)?;
+        let path = self.note_path(project_slug, &note.rel_path);
+        if path.exists() {
+            return Err(StorageError::NoteAlreadyExists {
+                project: project_slug.to_owned(),
+                note: note.rel_path,
+            });
+        }
+        fs::atomic_write_string(&path, &note.content)?;
+        Ok(note)
+    }
+
+    pub fn list_notes(&self, project_slug: &str) -> Result<Vec<Note>> {
+        let _ = self.load_project(project_slug)?;
+        let notes_dir = self.notes_dir(project_slug);
+        if !notes_dir.exists() {
+            return Ok(Vec::new());
+        }
+        self.read_notes_recursive(project_slug, &notes_dir, NOTES_DIR_NAME)
+    }
+
+    fn read_notes_recursive(
+        &self,
+        project_slug: &str,
+        dir: &Path,
+        rel_prefix: &str,
+    ) -> Result<Vec<Note>> {
+        let mut files = Vec::new();
+        let entries = std_fs::read_dir(dir).map_err(|source| StorageError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|source| StorageError::Io {
+                path: dir.to_path_buf(),
+                source,
+            })?;
+            let path = entry.path();
+            if path.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+                && let Some(name) = path.file_name().and_then(|n| n.to_str())
+            {
+                let rel_path = format!("{rel_prefix}/{name}");
+                let content = fs::read_to_string(&path)?;
+                let title = derive_note_title(&rel_path, &content);
+                let child_rel_dir = note_child_dir_rel(&rel_path).to_owned();
+                let child_dir = self.project_dir(project_slug).join(&child_rel_dir);
+                let children = if child_dir.is_dir() {
+                    self.read_notes_recursive(project_slug, &child_dir, &child_rel_dir)?
+                } else {
+                    Vec::new()
+                };
+                files.push(Note {
+                    rel_path,
+                    title,
+                    content,
+                    children,
+                });
+            }
+        }
+        files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        Ok(files)
+    }
+
+    pub fn load_note(&self, project_slug: &str, rel_path: &str) -> Result<String> {
+        let _ = self.load_project(project_slug)?;
+        let path = self.note_path(project_slug, rel_path);
+        if !path.exists() {
+            return Err(StorageError::NoteNotFound {
+                project: project_slug.to_owned(),
+                note: rel_path.to_owned(),
+            });
+        }
+        fs::read_to_string(&path)
+    }
+
+    pub fn save_note(&self, project_slug: &str, rel_path: &str, content: &str) -> Result<()> {
+        let _ = self.load_project(project_slug)?;
+        let path = self.note_path(project_slug, rel_path);
+        if !path.exists() {
+            return Err(StorageError::NoteNotFound {
+                project: project_slug.to_owned(),
+                note: rel_path.to_owned(),
+            });
+        }
+        fs::atomic_write_string(&path, content)
+    }
+
+    /// Deletes a note `.md` file and cascades to its nested child directory if present.
+    pub fn delete_note(&self, project_slug: &str, rel_path: &str) -> Result<()> {
+        let _ = self.load_project(project_slug)?;
+        let path = self.note_path(project_slug, rel_path);
+        if !path.exists() {
+            return Err(StorageError::NoteNotFound {
+                project: project_slug.to_owned(),
+                note: rel_path.to_owned(),
+            });
+        }
+        fs::remove_file(&path)?;
+        let child_dir = self.project_dir(project_slug).join(note_child_dir_rel(rel_path));
+        if child_dir.is_dir() {
+            fs::remove_dir_all(&child_dir)?;
+        }
+        Ok(())
     }
 
     // --- Project CRUD ---
@@ -196,6 +337,55 @@ impl Repository {
         Ok(dom)
     }
 
+    fn migrate_legacy_chapters(&self, project_slug: &str, dom: &mut Dom) -> Result<bool> {
+        let mut renamed_pairs: Vec<(String, String)> = Vec::new();
+        let mut changed = false;
+
+        for rel in &mut dom.chapters {
+            let Some(new_rel) = parse_legacy_chapter_rename(rel) else {
+                continue;
+            };
+            let old_path = self.chapter_path(project_slug, &dom.slug, rel);
+            let new_path = self.chapter_path(project_slug, &dom.slug, &new_rel);
+            if old_path.exists() && !new_path.exists() {
+                fs::rename_path(&old_path, &new_path)?;
+                renamed_pairs.push((rel.clone(), new_rel.clone()));
+                *rel = new_rel;
+                changed = true;
+            } else if !old_path.exists() && new_path.exists() {
+                renamed_pairs.push((rel.clone(), new_rel.clone()));
+                *rel = new_rel;
+                changed = true;
+            }
+        }
+
+        if changed {
+            dom.touch();
+            fs::write_toml(&self.dom_manifest_path(project_slug, &dom.slug), dom)?;
+
+            let ann_path = self.dom_annotations_path(project_slug, &dom.slug);
+            if ann_path.exists() {
+                let mut annotations: AnnotationsFile = fs::read_json(&ann_path)?;
+                let mut ann_changed = false;
+                for ul in &mut annotations.underlines {
+                    if let Some((_, new_rel)) = ul
+                        .chapter
+                        .as_deref()
+                        .and_then(|cur| renamed_pairs.iter().find(|(old, _)| old == cur))
+                    {
+                        ul.chapter = Some(new_rel.clone());
+                        ann_changed = true;
+                    }
+                }
+                if ann_changed {
+                    fs::write_json(&ann_path, &annotations)?;
+                }
+            }
+        }
+
+        Ok(changed)
+    }
+
     pub fn load_dom(&self, project_slug: &str, dom_slug: &str) -> Result<Dom> {
         let manifest = self.dom_manifest_path(project_slug, dom_slug);
         if !manifest.exists() {
@@ -204,7 +394,9 @@ impl Repository {
                 dom: dom_slug.to_owned(),
             });
         }
-        fs::read_toml(&manifest)
+        let mut dom: Dom = fs::read_toml(&manifest)?;
+        let _ = self.migrate_legacy_chapters(project_slug, &mut dom)?;
+        Ok(dom)
     }
 
     pub fn list_doms(&self, project_slug: &str) -> Result<Vec<Dom>> {
@@ -226,7 +418,9 @@ impl Repository {
             })?;
             let path = entry.path();
             if path.is_dir() && path.join(DOM_MANIFEST_FILE).exists() {
-                doms.push(fs::read_toml::<Dom>(&path.join(DOM_MANIFEST_FILE))?);
+                let mut dom: Dom = fs::read_toml(&path.join(DOM_MANIFEST_FILE))?;
+                let _ = self.migrate_legacy_chapters(project_slug, &mut dom)?;
+                doms.push(dom);
             }
         }
         doms.sort_by(|a, b| a.slug.cmp(&b.slug));
@@ -334,6 +528,20 @@ impl Repository {
         Ok(chapter)
     }
 
+    fn unique_chapter_rel_path(&self, dom: &Dom, desired_rel: &str) -> String {
+        if !dom.chapters.iter().any(|c| c == desired_rel) {
+            return desired_rel.to_owned();
+        }
+        let stem = desired_rel.strip_suffix(".md").unwrap_or(desired_rel);
+        for n in 2.. {
+            let candidate = format!("{stem}-{n}.md");
+            if !dom.chapters.iter().any(|c| c == &candidate) {
+                return candidate;
+            }
+        }
+        unreachable!("unbounded suffix range")
+    }
+
     pub fn create_chapter_with_outline(
         &self,
         project_slug: &str,
@@ -344,7 +552,8 @@ impl Repository {
     ) -> Result<Chapter> {
         let mut dom = self.load_dom(project_slug, dom_slug)?;
         let next_index = self.next_chapter_index(&dom);
-        let chapter = Chapter::new_with_outline(next_index, title, page, subsections)?;
+        let mut chapter = Chapter::new_with_outline(next_index, title, page, subsections)?;
+        chapter.rel_path = self.unique_chapter_rel_path(&dom, &chapter.rel_path);
         let path = self.chapter_path(project_slug, dom_slug, &chapter.rel_path);
 
         fs::atomic_write_string(&path, &chapter.content)?;
@@ -366,7 +575,9 @@ impl Repository {
     ) -> Result<Chapter> {
         let mut dom = self.load_dom(project_slug, dom_slug)?;
         let next_index = self.next_chapter_index(&dom);
-        let chapter = Chapter::new_structured(next_index, section, end_page, page_texts, annotations)?;
+        let mut chapter =
+            Chapter::new_structured(next_index, section, end_page, page_texts, annotations)?;
+        chapter.rel_path = self.unique_chapter_rel_path(&dom, &chapter.rel_path);
         let path = self.chapter_path(project_slug, dom_slug, &chapter.rel_path);
 
         fs::atomic_write_string(&path, &chapter.content)?;
@@ -383,8 +594,7 @@ impl Repository {
                 Path::new(rel)
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .and_then(|name| name.split('-').next())
-                    .and_then(|prefix| prefix.parse::<usize>().ok())
+                    .and_then(parse_chapter_index)
             })
             .max()
             .unwrap_or(0);
@@ -502,6 +712,10 @@ impl Repository {
         underline_id: &str,
     ) -> Result<Vec<(String, usize)>> {
         let dom = self.load_dom(project_slug, dom_slug)?;
+        let quote = self
+            .load_annotations(project_slug, dom_slug)
+            .ok()
+            .and_then(|anns| anns.find(underline_id).map(|u| u.quote.clone()));
         let mut refs = Vec::new();
         for rel_path in &dom.chapters {
             let path = self.chapter_path(project_slug, dom_slug, rel_path);
@@ -509,10 +723,15 @@ impl Repository {
                 continue;
             }
             let content = fs::read_to_string(&path)?;
-            let count = extract_underline_links(&content)
+            let mut count = extract_underline_links(&content)
                 .into_iter()
                 .filter(|link| link.underline_id == underline_id)
                 .count();
+            if count == 0
+                && let Some(ref q) = quote
+            {
+                count = count_underline_quote_refs(&content, q);
+            }
             if count > 0 {
                 refs.push((rel_path.clone(), count));
             }
@@ -521,7 +740,7 @@ impl Repository {
     }
 
     /// Deletes an underline from `annotations.json`. If `strip_references` is true, also removes
-    /// matching `copinote://ul/<id>` lines from all chapters in the DOM.
+    /// matching legacy `copinote://ul/<id>` lines or quote blockquotes from chapters in the DOM.
     pub fn delete_underline(
         &self,
         project_slug: &str,
@@ -548,6 +767,12 @@ impl Repository {
                 if count > 0 {
                     fs::atomic_write_string(&path, &updated)?;
                     stripped_lines += count;
+                } else if !removed.quote.trim().is_empty() {
+                    let (updated, q_count) = remove_underline_quote(&content, &removed.quote);
+                    if q_count > 0 {
+                        fs::atomic_write_string(&path, &updated)?;
+                        stripped_lines += q_count;
+                    }
                 }
             }
         }

@@ -121,9 +121,14 @@ pub struct ChapterEditor {
     pub insert_mode: bool,
     pub visual: Option<EditorVisual>,
     pub yank_register: Option<(EditorVisualKind, Vec<String>)>,
+    pub yank_linewise: bool,
     pub dirty: bool,
     pub pending_g: bool,
+    pub pending_d: bool,
     pub count_buffer: String,
+    pub search_query: String,
+    pub search_forward: bool,
+    pub search_input: Option<(String, bool)>,
 }
 
 impl ChapterEditor {
@@ -142,9 +147,14 @@ impl ChapterEditor {
             insert_mode: false,
             visual: None,
             yank_register: None,
+            yank_linewise: false,
             dirty: false,
             pending_g: false,
+            pending_d: false,
             count_buffer: String::new(),
+            search_query: String::new(),
+            search_forward: true,
+            search_input: None,
         }
     }
 
@@ -205,6 +215,118 @@ impl ChapterEditor {
 
     pub fn move_line_end(&mut self) {
         self.col = self.current_line_len().saturating_sub(1);
+    }
+
+    fn char_class(ch: char) -> u8 {
+        if ch.is_whitespace() {
+            0
+        } else if ch.is_alphanumeric() || ch == '_' {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// Vim `w` motion: advances to the start of the next word across lines.
+    pub fn move_word_forward(&mut self, count: usize) {
+        for _ in 0..count {
+            if self.lines.is_empty() {
+                return;
+            }
+            let last_row = self.lines.len() - 1;
+            let chars: Vec<char> = self.lines[self.row].chars().collect();
+            if chars.is_empty() {
+                if self.row < last_row {
+                    self.row += 1;
+                    self.col = 0;
+                }
+                continue;
+            }
+
+            let mut c = self.col.min(chars.len() - 1);
+            let start_cls = Self::char_class(chars[c]);
+            if start_cls != 0 {
+                while c < chars.len() && Self::char_class(chars[c]) == start_cls {
+                    c += 1;
+                }
+            }
+            while c < chars.len() && Self::char_class(chars[c]) == 0 {
+                c += 1;
+            }
+
+            if c < chars.len() {
+                self.col = c;
+            } else if self.row < last_row {
+                self.row += 1;
+                let next_chars: Vec<char> = self.lines[self.row].chars().collect();
+                let mut nc = 0usize;
+                while nc < next_chars.len() && Self::char_class(next_chars[nc]) == 0 {
+                    nc += 1;
+                }
+                self.col = nc.min(next_chars.len().saturating_sub(1));
+            } else {
+                self.col = chars.len() - 1;
+            }
+        }
+    }
+
+    /// Vim `b` motion: moves back to the start of the previous word across lines.
+    pub fn move_word_backward(&mut self, count: usize) {
+        for _ in 0..count {
+            if self.lines.is_empty() {
+                return;
+            }
+            let mut r = self.row;
+            let mut chars: Vec<char> = self.lines[r].chars().collect();
+            let mut c = self.col.min(chars.len().saturating_sub(1));
+
+            if c == 0 {
+                if r == 0 {
+                    self.row = 0;
+                    self.col = 0;
+                    return;
+                }
+                r -= 1;
+                chars = self.lines[r].chars().collect();
+                if chars.is_empty() {
+                    self.row = r;
+                    self.col = 0;
+                    continue;
+                }
+                c = chars.len() - 1;
+            } else {
+                c -= 1;
+            }
+
+            // Skip whitespace backwards across line boundaries (stopping on empty lines).
+            loop {
+                if chars.is_empty() {
+                    self.row = r;
+                    self.col = 0;
+                    break;
+                }
+                if Self::char_class(chars[c]) != 0 {
+                    let target_cls = Self::char_class(chars[c]);
+                    while c > 0 && Self::char_class(chars[c - 1]) == target_cls {
+                        c -= 1;
+                    }
+                    self.row = r;
+                    self.col = c;
+                    break;
+                }
+                if c > 0 {
+                    c -= 1;
+                } else if r > 0 {
+                    r -= 1;
+                    chars = self.lines[r].chars().collect();
+                    c = chars.len().saturating_sub(1);
+                } else {
+                    self.row = 0;
+                    self.col = 0;
+                    break;
+                }
+            }
+        }
     }
 
     pub fn enter_visual(&mut self, kind: EditorVisualKind) {
@@ -296,6 +418,7 @@ impl ChapterEditor {
                     chunks.push(line[sb..eb].to_owned());
                 }
                 self.yank_register = Some((EditorVisualKind::Char, chunks));
+                self.yank_linewise = false;
                 self.row = sr;
                 self.col = sc;
                 self.clamp_col();
@@ -316,6 +439,7 @@ impl ChapterEditor {
                     chunks.push(line[sb..eb].to_owned());
                 }
                 self.yank_register = Some((EditorVisualKind::Block, chunks));
+                self.yank_linewise = false;
                 self.row = r_min;
                 self.col = c_min;
                 self.clamp_col();
@@ -368,6 +492,7 @@ impl ChapterEditor {
                     self.lines.drain((sr + 1)..=er);
                 }
                 self.yank_register = Some((EditorVisualKind::Char, yanked));
+                self.yank_linewise = false;
                 self.row = sr.min(self.lines.len().saturating_sub(1));
                 self.col = sc;
                 self.clamp_col();
@@ -387,6 +512,7 @@ impl ChapterEditor {
                     line.replace_range(sb..eb, "");
                 }
                 self.yank_register = Some((EditorVisualKind::Block, yanked));
+                self.yank_linewise = false;
                 self.row = r_min;
                 self.col = c_min;
                 self.clamp_col();
@@ -403,6 +529,21 @@ impl ChapterEditor {
         };
         if chunks.is_empty() {
             return false;
+        }
+        if self.yank_linewise {
+            let insert_at = if before {
+                self.row
+            } else {
+                (self.row + 1).min(self.lines.len())
+            };
+            for (offset, line) in chunks.into_iter().enumerate() {
+                self.lines.insert(insert_at + offset, line);
+            }
+            self.row = insert_at;
+            self.col = 0;
+            self.clamp_col();
+            self.dirty = true;
+            return true;
         }
         match kind {
             EditorVisualKind::Char => {
@@ -507,6 +648,82 @@ impl ChapterEditor {
         }
     }
 
+    /// Vim `dd`: deletes `count` line(s) starting at `self.row`, yanking linewise.
+    pub fn delete_lines(&mut self, count: usize) {
+        if self.lines.is_empty() || count == 0 {
+            return;
+        }
+        let end = self.row.saturating_add(count).min(self.lines.len());
+        let removed: Vec<String> = self.lines.drain(self.row..end).collect();
+        self.yank_register = Some((EditorVisualKind::Char, removed));
+        self.yank_linewise = true;
+        if self.lines.is_empty() {
+            self.lines.push(String::new());
+            self.row = 0;
+        } else {
+            self.row = self.row.min(self.lines.len() - 1);
+        }
+        self.col = 0;
+        self.dirty = true;
+    }
+
+    /// Vim `dw`: deletes `count` word(s) forward from the cursor (yanks charwise).
+    pub fn delete_word_forward(&mut self, count: usize) {
+        let mut yanked = String::new();
+        for _ in 0..count {
+            if self.lines.is_empty() {
+                break;
+            }
+            let line = &self.lines[self.row];
+            let chars: Vec<char> = line.chars().collect();
+            if chars.is_empty() {
+                if self.row + 1 < self.lines.len() {
+                    let next = self.lines.remove(self.row + 1);
+                    self.lines[self.row].push_str(&next);
+                    yanked.push('\n');
+                    self.dirty = true;
+                }
+                continue;
+            }
+            let start = self.col.min(chars.len() - 1);
+            let mut end = start;
+            let start_cls = Self::char_class(chars[end]);
+            if start_cls != 0 {
+                while end < chars.len() && Self::char_class(chars[end]) == start_cls {
+                    end += 1;
+                }
+            }
+            while end < chars.len() && Self::char_class(chars[end]) == 0 {
+                end += 1;
+            }
+            let sb = Self::byte_index(&self.lines[self.row], start);
+            let eb = Self::byte_index(&self.lines[self.row], end);
+            yanked.push_str(&self.lines[self.row][sb..eb]);
+            self.lines[self.row].replace_range(sb..eb, "");
+            self.col = start;
+            self.clamp_col();
+            self.dirty = true;
+        }
+        if !yanked.is_empty() {
+            self.yank_register = Some((EditorVisualKind::Char, vec![yanked]));
+            self.yank_linewise = false;
+        }
+    }
+
+    /// Vim `D`: deletes from the cursor to the end of the current line.
+    pub fn delete_to_line_end(&mut self) {
+        let line = &mut self.lines[self.row];
+        let len = line.chars().count();
+        if self.col < len {
+            let start = Self::byte_index(line, self.col);
+            let removed = line.split_off(start);
+            self.yank_register = Some((EditorVisualKind::Char, vec![removed]));
+            self.yank_linewise = false;
+            self.dirty = true;
+            self.clamp_col();
+        }
+    }
+
     pub fn insert_newline(&mut self) {
         let line = &mut self.lines[self.row];
         let idx = Self::byte_index(line, self.col);
@@ -551,6 +768,86 @@ impl ChapterEditor {
             .map(|l| l.underline_id)
     }
 
+    /// Starts an inline forward (`f`) or backward (`F`) search prompt inside the editor.
+    pub fn start_search(&mut self, forward: bool) {
+        self.pending_g = false;
+        self.pending_d = false;
+        self.count_buffer.clear();
+        self.search_input = Some((String::new(), forward));
+    }
+
+    pub fn clear_search(&mut self) {
+        self.search_input = None;
+        self.search_query.clear();
+    }
+
+    /// Returns all case-insensitive `(start_char, end_char_excl)` matches of `query` in `line`.
+    pub fn search_matches_in_line(line: &str, query: &str) -> Vec<(usize, usize)> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let hay: Vec<char> = line.chars().flat_map(char::to_lowercase).collect();
+        let needle: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+        if needle.is_empty() || needle.len() > hay.len() {
+            return Vec::new();
+        }
+        // Map lowercase char positions back to original char indices (handles 1:1 ASCII/Unicode safely).
+        let mut orig_map = Vec::with_capacity(hay.len());
+        for (orig_idx, ch) in line.chars().enumerate() {
+            for _ in ch.to_lowercase() {
+                orig_map.push(orig_idx);
+            }
+        }
+        let mut matches = Vec::new();
+        let mut i = 0usize;
+        while i + needle.len() <= hay.len() {
+            if hay[i..i + needle.len()] == needle[..] {
+                let start = orig_map[i];
+                let end = orig_map[i + needle.len() - 1] + 1;
+                matches.push((start, end));
+                i += needle.len();
+            } else {
+                i += 1;
+            }
+        }
+        matches
+    }
+
+    /// Jumps to the next (or previous when `!forward`) match of `self.search_query`, wrapping around.
+    pub fn find_next_match(&mut self, forward: bool) -> bool {
+        if self.search_query.is_empty() || self.lines.is_empty() {
+            return false;
+        }
+        let mut all_matches: Vec<(usize, usize)> = Vec::new();
+        for (r, line) in self.lines.iter().enumerate() {
+            for (sc, _) in Self::search_matches_in_line(line, &self.search_query) {
+                all_matches.push((r, sc));
+            }
+        }
+        if all_matches.is_empty() {
+            return false;
+        }
+        let cur = (self.row, self.col);
+        let target = if forward {
+            all_matches
+                .iter()
+                .copied()
+                .find(|&pos| pos > cur)
+                .unwrap_or(all_matches[0])
+        } else {
+            all_matches
+                .iter()
+                .rev()
+                .copied()
+                .find(|&pos| pos < cur)
+                .unwrap_or(*all_matches.last().unwrap())
+        };
+        self.row = target.0;
+        self.col = target.1;
+        self.clamp_col();
+        true
+    }
+
     pub fn take_count(&mut self) -> usize {
         if self.count_buffer.is_empty() {
             return 1;
@@ -566,6 +863,7 @@ pub enum RightEditor {
     Project(ProjectEditor),
     Dom(DomEditor),
     Chapter(ChapterEditor),
+    Note(ChapterEditor),
 }
 
 impl RightEditor {
@@ -573,7 +871,7 @@ impl RightEditor {
         match self {
             Self::Project(e) => e.dirty,
             Self::Dom(e) => e.dirty,
-            Self::Chapter(e) => e.dirty,
+            Self::Chapter(e) | Self::Note(e) => e.dirty,
         }
     }
 }
