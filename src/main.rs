@@ -43,6 +43,15 @@ fn desired_cursor_shape(app: &App) -> CursorShape {
         Mode::Normal if app.show_floating_browser && app.focus == Focus::Browser => {
             CursorShape::Bar
         }
+        Mode::Normal if app.focus == Focus::LiveNote && app.is_editing_in_focus_mode() => {
+            match &app.active_editor {
+                Some(RightEditor::Chapter(ch)) | Some(RightEditor::Note(ch)) if ch.insert_mode => {
+                    CursorShape::Bar
+                }
+                Some(RightEditor::Chapter(_)) | Some(RightEditor::Note(_)) => CursorShape::Block,
+                _ => CursorShape::Default,
+            }
+        }
         Mode::Normal if app.focus == Focus::LiveNote => CursorShape::Default,
         Mode::Normal
             if app.focus == Focus::RightPanel

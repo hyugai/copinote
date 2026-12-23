@@ -22,7 +22,16 @@ pub fn execute_ex(app: &mut App, input: &str) {
             app.save_active_editor();
         }
         "q" => {
-            if app.active_editor.is_some() || app.has_dirty_pdf() {
+            if app.is_pdf_annotating() && !app.is_editing_in_focus_mode() {
+                if app.has_dirty_pdf() {
+                    app.set_status(
+                        StatusLevel::Error,
+                        "No write since last change (add ! to override)",
+                    );
+                } else {
+                    app.exit_pdf_annotate_mode(false);
+                }
+            } else if app.active_editor.is_some() || app.has_dirty_pdf() {
                 if app.is_dirty() {
                     app.set_status(
                         StatusLevel::Error,
@@ -36,7 +45,10 @@ pub fn execute_ex(app: &mut App, input: &str) {
             }
         }
         "q!" => {
-            if app.active_editor.is_some() || app.has_dirty_pdf() {
+            if app.is_pdf_annotating() && !app.is_editing_in_focus_mode() {
+                app.exit_pdf_annotate_mode(true);
+                app.set_status(StatusLevel::Info, "Discarded unsaved changes");
+            } else if app.active_editor.is_some() || app.has_dirty_pdf() {
                 app.force_close_right_panel();
                 app.set_status(StatusLevel::Info, "Discarded unsaved changes");
             } else {
@@ -44,7 +56,14 @@ pub fn execute_ex(app: &mut App, input: &str) {
             }
         }
         "wq" => {
-            if app.active_editor.is_some() || app.has_dirty_pdf() {
+            if app.is_pdf_annotating() && !app.is_editing_in_focus_mode() {
+                if app.has_dirty_pdf() {
+                    app.save_pending_pdf_annotations();
+                }
+                if !app.has_dirty_pdf() {
+                    app.exit_pdf_annotate_mode(false);
+                }
+            } else if app.active_editor.is_some() || app.has_dirty_pdf() {
                 app.save_active_editor();
                 if !app.is_dirty() {
                     app.close_right_panel();

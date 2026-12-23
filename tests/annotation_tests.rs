@@ -353,9 +353,15 @@ fn edit_on_closed_pdf_or_focused_pdf_viewer_enters_annotate_mode() {
     assert!(app.pdf_viewer.as_ref().unwrap().annotate.active);
     assert_eq!(app.focus, Focus::RightPanel);
 
-    // Exit annotate mode (Esc keeps PDF viewer open in read-only mode).
+    // Esc and Tab must NOT exit PDF annotate mode; only :q/:q!/:wq exit back to read-only.
     app.handle_key_event(key(KeyCode::Esc));
+    assert!(app.pdf_viewer.as_ref().unwrap().annotate.active);
+    app.handle_key_event(key(KeyCode::Tab));
+    assert!(app.pdf_viewer.as_ref().unwrap().annotate.active);
+    assert_eq!(app.focus, Focus::RightPanel);
+    execute_raw(&mut app, ":q");
     assert!(!app.pdf_viewer.as_ref().unwrap().annotate.active);
+    assert!(app.is_focus_mode());
 
     // 2) Select a Chapter `.md` row in Browser, focus open PDF viewer, run `/edit` ->
     //    must annotate the open PDF rather than opening the Chapter Markdown editor.
@@ -553,9 +559,25 @@ fn open_pdf_shows_live_note_with_normal_insert_and_i_enters_pdf_insert_mode() {
     assert!(pdf_insert_screen.contains(" INSERT "));
     assert!(pdf_insert_screen.contains("chapters/book.md"));
 
-    // Esc exits PDF INSERT back to read-only NORMAL.
+    // Esc and Tab do NOT exit PDF INSERT; :q exits back to read-only NORMAL in Focus Mode.
     app.handle_key_event(key(KeyCode::Esc));
+    assert!(app.pdf_viewer.as_ref().unwrap().annotate.active);
+    app.handle_key_event(key(KeyCode::Tab));
+    assert!(app.pdf_viewer.as_ref().unwrap().annotate.active);
+    assert_eq!(app.focus, Focus::RightPanel);
+    execute_raw(&mut app, ":q");
     assert!(!app.pdf_viewer.as_ref().unwrap().annotate.active);
+    assert!(app.is_focus_mode());
+
+    // Dirty PDF annotate: :q warns, :q! discards & exits annotate while keeping Focus Mode open.
+    execute_raw(&mut app, "/edit");
+    app.pdf_viewer.as_mut().unwrap().dirty = true;
+    execute_raw(&mut app, ":q");
+    assert!(app.pdf_viewer.as_ref().unwrap().annotate.active);
+    execute_raw(&mut app, ":q!");
+    assert!(!app.pdf_viewer.as_ref().unwrap().annotate.active);
+    assert!(!app.pdf_viewer.as_ref().unwrap().dirty);
+    assert!(app.is_focus_mode());
 
     // In Focus Mode, Tab switches directly between RightPanel and LiveNote.
     app.handle_key_event(key(KeyCode::Tab));
@@ -787,4 +809,110 @@ fn pdf_annotate_keeps_cursor_in_viewport_instead_of_jumping_to_top() {
     assert!(viewer.annotate.active);
     assert!(viewer.scroll_px > 0, "scroll_px should not jump back to 0");
     assert_eq!(viewer.annotate.line_idx, 2);
+}
+
+#[test]
+fn gg_count_g_bottom_g_and_dollar_in_note_and_pdf_edit_modes() {
+    let (dir, mut app) = setup_mock_app();
+    execute_raw(&mut app, "/project Read");
+    let pdf_path = dir.path().join("paper.pdf");
+    fs::write(&pdf_path, b"%PDF-1.4 mock").unwrap();
+    execute_raw(&mut app, &format!("/open {}", pdf_path.display()));
+    let dom = app.repo().list_doms("read").unwrap().remove(0);
+    let ch = app.repo().create_chapter("read", &dom.slug, "notes").unwrap();
+    app.repo()
+        .save_chapter(
+            "read",
+            &dom.slug,
+            &ch.rel_path,
+            "Line 1\nLine 2 hello\nLine 3\nLine 4\nLine 5\n",
+        )
+        .unwrap();
+
+    // 1) Note editing (Normal & Visual): gg, <number>G, G, $.
+    app.open_chapter_in_pdf("read", &dom.slug, &ch.rel_path, "notes");
+    app.focus = Focus::LiveNote;
+    execute_raw(&mut app, "/edit");
+    assert!(app.is_editing_in_focus_mode());
+
+    let pos = |app: &App| match app.active_editor.as_ref().unwrap() {
+        RightEditor::Chapter(c) | RightEditor::Note(c) => (c.row, c.col),
+        _ => panic!("expected chapter/note editor"),
+    };
+
+    app.handle_key_event(key(KeyCode::Char('G')));
+    assert_eq!(pos(&app).0, 4);
+    app.handle_key_event(key(KeyCode::Char('g')));
+    app.handle_key_event(key(KeyCode::Char('g')));
+    assert_eq!(pos(&app).0, 0);
+    app.handle_key_event(key(KeyCode::Char('2')));
+    app.handle_key_event(key(KeyCode::Char('G')));
+    assert_eq!(pos(&app).0, 1);
+    app.handle_key_event(key(KeyCode::Char('$')));
+    assert_eq!(pos(&app), (1, "Line 2 hello".len() - 1));
+    // Clamps past EOF.
+    app.handle_key_event(key(KeyCode::Char('9')));
+    app.handle_key_event(key(KeyCode::Char('9')));
+    app.handle_key_event(key(KeyCode::Char('G')));
+    assert_eq!(pos(&app).0, 4);
+
+    // Visual mode: 3G jumps to line 3 (row 2).
+    app.handle_key_event(key(KeyCode::Char('v')));
+    app.handle_key_event(key(KeyCode::Char('3')));
+    app.handle_key_event(key(KeyCode::Char('G')));
+    assert_eq!(pos(&app).0, 2);
+    app.handle_key_event(key(KeyCode::Esc));
+    execute_raw(&mut app, ":q");
+
+    // 2) PDF editing (annotate/INSERT): gg, <number>G, G, $.
+    let make_line = |y: f64, words: &[&str]| LineBox {
+        rect: NormalizedRect::new(0.1, y, 0.8, y + 0.05).unwrap(),
+        words: words
+            .iter()
+            .enumerate()
+            .map(|(i, w)| WordBox {
+                text: (*w).to_owned(),
+                rect: NormalizedRect::new(0.1 + i as f64 * 0.2, y, 0.25 + i as f64 * 0.2, y + 0.05)
+                    .unwrap(),
+            })
+            .collect(),
+    };
+    let page = PageBBoxes {
+        page: 1,
+        width_pt: 600.0,
+        height_pt: 800.0,
+        lines: vec![
+            make_line(0.1, &["alpha", "beta", "gamma"]),
+            make_line(0.25, &["one", "two"]),
+            make_line(0.4, &["foo", "bar", "baz", "qux"]),
+            make_line(0.55, &["last", "word"]),
+        ],
+    };
+    app.focus = Focus::RightPanel;
+    execute_raw(&mut app, "/edit");
+    app.pdf_viewer.as_mut().unwrap().current_bboxes = Some(page);
+
+    app.handle_key_event(key(KeyCode::Char('G')));
+    let v = app.pdf_viewer.as_ref().unwrap();
+    assert_eq!((v.annotate.line_idx, v.annotate.word_idx), (3, 0));
+
+    app.handle_key_event(key(KeyCode::Char('g')));
+    app.handle_key_event(key(KeyCode::Char('g')));
+    let v = app.pdf_viewer.as_ref().unwrap();
+    assert_eq!((v.annotate.line_idx, v.annotate.word_idx), (0, 0));
+
+    app.handle_key_event(key(KeyCode::Char('3')));
+    app.handle_key_event(key(KeyCode::Char('G')));
+    let v = app.pdf_viewer.as_ref().unwrap();
+    assert_eq!((v.annotate.line_idx, v.annotate.word_idx), (2, 0));
+
+    app.handle_key_event(key(KeyCode::Char('$')));
+    let v = app.pdf_viewer.as_ref().unwrap();
+    assert_eq!((v.annotate.line_idx, v.annotate.word_idx), (2, 3));
+
+    // Past-EOF count clamps cleanly to the last line.
+    app.handle_key_event(key(KeyCode::Char('9')));
+    app.handle_key_event(key(KeyCode::Char('G')));
+    let v = app.pdf_viewer.as_ref().unwrap();
+    assert_eq!((v.annotate.line_idx, v.annotate.word_idx), (3, 0));
 }

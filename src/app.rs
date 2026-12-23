@@ -1328,11 +1328,54 @@ impl App {
             return;
         }
 
+        if self.focus == Focus::LiveNote
+            && self.is_focus_mode()
+            && !self.is_editing_in_focus_mode()
+        {
+            if let Some(live) = self.live_note.clone() {
+                let is_note = live.dom_slug.is_empty();
+                let loaded = if is_note {
+                    self.repo.load_note(&live.project_slug, &live.rel_path)
+                } else {
+                    self.repo
+                        .load_chapter(&live.project_slug, &live.dom_slug, &live.rel_path)
+                };
+                match loaded {
+                    Ok(content) => {
+                        let mut ed = ChapterEditor::new(
+                            live.project_slug,
+                            live.dom_slug,
+                            live.rel_path.clone(),
+                            &content,
+                        );
+                        ed.row = live.row.min(ed.lines.len().saturating_sub(1));
+                        let label = if is_note { "Note" } else { "Chapter" };
+                        self.active_editor = Some(if is_note {
+                            RightEditor::Note(ed)
+                        } else {
+                            RightEditor::Chapter(ed)
+                        });
+                        self.focus = Focus::LiveNote;
+                        self.set_status(
+                            StatusLevel::Info,
+                            format!(
+                                "EDIT [{label}]: {} (i: insert, :w to save, :wq to save & close)",
+                                live.rel_path
+                            ),
+                        );
+                    }
+                    Err(err) => self.set_status(StatusLevel::Error, err.to_string()),
+                }
+                return;
+            }
+        }
+
         let Some(entity) = self.selected_entity() else {
             self.set_status(StatusLevel::Error, "No entity selected to edit");
             return;
         };
 
+        let in_focus_mode = self.is_focus_mode();
         match entity {
             EntityRef::Project { .. } | EntityRef::Dom { .. } => {
                 self.set_status(
@@ -1352,8 +1395,12 @@ impl App {
                         rel_path.clone(),
                         &content,
                     )));
-                    self.right_panel = RightPanelView::Edit;
-                    self.focus_right_panel();
+                    if in_focus_mode {
+                        self.focus = Focus::LiveNote;
+                    } else {
+                        self.right_panel = RightPanelView::Edit;
+                        self.focus_right_panel();
+                    }
                     self.set_status(
                         StatusLevel::Info,
                         format!("EDIT [Note]: {rel_path} (i: insert, w/b: word, :w to save, :wq to save & close)"),
@@ -1374,8 +1421,12 @@ impl App {
                         rel_path.clone(),
                         &content,
                     )));
-                    self.right_panel = RightPanelView::Edit;
-                    self.focus_right_panel();
+                    if in_focus_mode {
+                        self.focus = Focus::LiveNote;
+                    } else {
+                        self.right_panel = RightPanelView::Edit;
+                        self.focus_right_panel();
+                    }
                     self.set_status(
                         StatusLevel::Info,
                         format!("EDIT [Chapter]: {rel_path} (i: insert, :w to save, :wq to save & close)"),
@@ -1442,11 +1493,15 @@ impl App {
     }
 
     pub fn save_active_editor(&mut self) {
-        if self.focus == Focus::LiveNote && self.live_note.is_some() {
+        if self.focus == Focus::LiveNote
+            && self.live_note.is_some()
+            && !self.is_editing_in_focus_mode()
+        {
             self.save_live_note();
             return;
         }
         if self.has_dirty_pdf()
+            && !(self.focus == Focus::LiveNote && self.is_editing_in_focus_mode())
             && (matches!(self.right_panel, RightPanelView::OpenDom { .. })
                 || self.active_editor.is_none())
         {
@@ -2380,6 +2435,13 @@ impl App {
     }
 
     fn resolve_refresh_target(&self) -> Option<(String, String)> {
+        if self.focus == Focus::LiveNote && self.is_editing_in_focus_mode() {
+            if let Some(RightEditor::Chapter(ch)) = self.active_editor.as_ref()
+                && !ch.dom_slug.is_empty()
+            {
+                return Some((ch.project_slug.clone(), ch.dom_slug.clone()));
+            }
+        }
         if self.focus == Focus::RightPanel {
             if let RightPanelView::OpenDom {
                 project_slug,
@@ -4307,6 +4369,12 @@ impl App {
             return;
         }
 
+        // Route keys to left-column note/chapter editor when editing in Focus Mode.
+        if self.focus == Focus::LiveNote && self.is_editing_in_focus_mode() {
+            self.handle_right_editor_key(key);
+            return;
+        }
+
         // Route keys to left-panel Live Note editor when focused.
         if self.focus == Focus::LiveNote
             && matches!(self.right_panel, RightPanelView::OpenDom { .. })
@@ -4919,6 +4987,41 @@ impl App {
         matches!(self.right_panel, RightPanelView::OpenDom { .. })
     }
 
+    /// Returns `true` when PDF annotate (`INSERT`) mode is currently active in Focus Mode.
+    pub fn is_pdf_annotating(&self) -> bool {
+        self.is_focus_mode() && self.pdf_viewer.as_ref().is_some_and(|v| v.annotate.active)
+    }
+
+    /// Exits PDF annotate (`INSERT`) mode back to read-only PDF view while staying in Focus Mode.
+    /// When `discard` is `true`, drops staged `pending_annotations` and clears `dirty`.
+    pub fn exit_pdf_annotate_mode(&mut self, discard: bool) {
+        if let Some(viewer) = self.pdf_viewer.as_mut() {
+            viewer.annotate.active = false;
+            viewer.annotate.visual_anchor = None;
+            if discard {
+                viewer.pending_annotations = None;
+                viewer.dirty = false;
+                viewer.invalidate_protocol_cache();
+            }
+            if viewer.display_mode == PdfDisplayMode::Image {
+                viewer.current_bboxes = None;
+            }
+        }
+        self.focus = Focus::RightPanel;
+        self.reload_pdf_page_image();
+        self.set_status(StatusLevel::Info, "Exited PDF annotate mode (read-only)");
+    }
+
+    /// Returns `true` when editing a chapter or standalone note inside the left column
+    /// while keeping the PDF viewer open on the right in Focus Mode.
+    pub fn is_editing_in_focus_mode(&self) -> bool {
+        self.is_focus_mode()
+            && matches!(
+                self.active_editor,
+                Some(RightEditor::Chapter(_) | RightEditor::Note(_))
+            )
+    }
+
     /// Returns the open PDF's chapter notes (fuzzy-filtered and ranked by `floating_query`
     /// when non-empty) for the floating Browser window in Focus Mode.
     pub fn floating_pdf_chapter_nodes(&self) -> (String, Vec<BrowserNode>) {
@@ -5401,6 +5504,7 @@ impl App {
                         KeyCode::Char('g') => {
                             if ch.pending_g {
                                 ch.pending_g = false;
+                                ch.count_buffer.clear();
                                 ch.jump_top();
                             } else {
                                 ch.pending_g = true;
@@ -5408,7 +5512,12 @@ impl App {
                         }
                         KeyCode::Char('G') => {
                             ch.pending_g = false;
-                            ch.jump_bottom();
+                            if ch.count_buffer.is_empty() {
+                                ch.jump_bottom();
+                            } else {
+                                let line = ch.take_count();
+                                ch.jump_to_line(line);
+                            }
                         }
                         _ => {
                             ch.pending_g = false;
@@ -5439,7 +5548,9 @@ impl App {
                     }
                     KeyCode::Tab => {
                         ch.pending_d = false;
-                        self.focus = self.focus.next();
+                        if !self.is_focus_mode() {
+                            self.focus = self.focus.next();
+                        }
                     }
                     KeyCode::Char('v') => {
                         ch.pending_d = false;
@@ -5559,6 +5670,7 @@ impl App {
                         ch.pending_d = false;
                         if ch.pending_g {
                             ch.pending_g = false;
+                            ch.count_buffer.clear();
                             ch.jump_top();
                         } else {
                             ch.pending_g = true;
@@ -5567,7 +5679,12 @@ impl App {
                     KeyCode::Char('G') => {
                         ch.pending_g = false;
                         ch.pending_d = false;
-                        ch.jump_bottom();
+                        if ch.count_buffer.is_empty() {
+                            ch.jump_bottom();
+                        } else {
+                            let line = ch.take_count();
+                            ch.jump_to_line(line);
+                        }
                     }
                     KeyCode::Enter => {
                         ch.pending_d = false;
@@ -5599,21 +5716,63 @@ impl App {
     fn handle_pdf_annotate_key(&mut self, key: KeyEvent) -> bool {
         match key.code {
             KeyCode::Esc => {
-                if let Some(viewer) = self.pdf_viewer.as_mut() {
-                    if viewer.annotate.visual_anchor.is_some() {
-                        viewer.annotate.visual_anchor = None;
+                self.pending_g = false;
+                self.pending_f = false;
+                self.pending_d = false;
+                self.count_buffer.clear();
+                if let Some(viewer) = self.pdf_viewer.as_mut()
+                    && viewer.annotate.visual_anchor.is_some()
+                {
+                    viewer.annotate.visual_anchor = None;
+                }
+                self.reload_pdf_page_image();
+                true
+            }
+            KeyCode::Tab => true,
+            KeyCode::Char('g') => {
+                if self.pending_g {
+                    self.pending_g = false;
+                    self.count_buffer.clear();
+                    if let Some(viewer) = self.pdf_viewer.as_mut()
+                        && let Some(page) = viewer.current_bboxes.as_ref()
+                    {
+                        viewer.annotate.jump_top(page);
+                    }
+                    self.reload_pdf_page_image();
+                } else {
+                    self.pending_g = true;
+                }
+                true
+            }
+            KeyCode::Char('G') => {
+                self.pending_g = false;
+                let has_count = !self.count_buffer.is_empty();
+                let line = if has_count { self.take_count() } else { 0 };
+                if let Some(viewer) = self.pdf_viewer.as_mut()
+                    && let Some(page) = viewer.current_bboxes.as_ref()
+                {
+                    if has_count {
+                        viewer.annotate.jump_to_line(page, line);
                     } else {
-                        viewer.annotate.active = false;
-                        if viewer.display_mode == PdfDisplayMode::Image {
-                            viewer.current_bboxes = None;
-                        }
-                        self.set_status(StatusLevel::Info, "Exited PDF annotate mode (read-only)");
+                        viewer.annotate.jump_bottom(page);
                     }
                 }
                 self.reload_pdf_page_image();
                 true
             }
+            KeyCode::Char('$') => {
+                self.pending_g = false;
+                self.count_buffer.clear();
+                if let Some(viewer) = self.pdf_viewer.as_mut()
+                    && let Some(page) = viewer.current_bboxes.as_ref()
+                {
+                    viewer.annotate.move_line_end(page);
+                }
+                self.reload_pdf_page_image();
+                true
+            }
             KeyCode::Char('h') | KeyCode::Left => {
+                self.pending_g = false;
                 if let Some(viewer) = self.pdf_viewer.as_mut()
                     && let Some(page) = viewer.current_bboxes.as_ref()
                 {
@@ -5623,6 +5782,7 @@ impl App {
                 true
             }
             KeyCode::Char('l') | KeyCode::Right | KeyCode::Char('w') => {
+                self.pending_g = false;
                 let count = self.take_count();
                 if let Some(viewer) = self.pdf_viewer.as_mut()
                     && let Some(page) = viewer.current_bboxes.as_ref()
@@ -5635,6 +5795,7 @@ impl App {
                 true
             }
             KeyCode::Char('b') => {
+                self.pending_g = false;
                 let count = self.take_count();
                 if let Some(viewer) = self.pdf_viewer.as_mut()
                     && let Some(page) = viewer.current_bboxes.as_ref()
@@ -5647,6 +5808,7 @@ impl App {
                 true
             }
             KeyCode::Char('j') | KeyCode::Down => {
+                self.pending_g = false;
                 let count = self.take_count();
                 if let Some(viewer) = self.pdf_viewer.as_mut()
                     && let Some(page) = viewer.current_bboxes.as_ref()
@@ -5657,6 +5819,7 @@ impl App {
                 true
             }
             KeyCode::Char('k') | KeyCode::Up => {
+                self.pending_g = false;
                 let count = self.take_count();
                 if let Some(viewer) = self.pdf_viewer.as_mut()
                     && let Some(page) = viewer.current_bboxes.as_ref()
@@ -5667,6 +5830,7 @@ impl App {
                 true
             }
             KeyCode::Char('v') => {
+                self.pending_g = false;
                 if let Some(viewer) = self.pdf_viewer.as_mut() {
                     viewer.annotate.toggle_visual();
                 }
@@ -5683,10 +5847,12 @@ impl App {
                 true
             }
             KeyCode::Char('u') => {
+                self.pending_g = false;
                 self.underline_selection();
                 true
             }
             KeyCode::Char('c') => {
+                self.pending_g = false;
                 self.cite_active_underline_to_chapter();
                 true
             }

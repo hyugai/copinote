@@ -16,14 +16,17 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
         }
         _ => None,
     };
-    let is_live_note = app.focus == Focus::LiveNote && app.live_note.is_some();
+    let is_editing_focus_left = app.focus == Focus::LiveNote && app.is_editing_in_focus_mode();
+    let is_live_note =
+        app.focus == Focus::LiveNote && app.live_note.is_some() && !is_editing_focus_left;
     let is_chapter_insert = matches!(
         app.active_editor,
         Some(RightEditor::Chapter(ref ch)) | Some(RightEditor::Note(ref ch)) if ch.insert_mode
     );
-    let is_editing = app.focus == Focus::RightPanel
+    let is_editing = (app.focus == Focus::RightPanel
         && matches!(app.right_panel, RightPanelView::Edit)
-        && app.active_editor.is_some();
+        && app.active_editor.is_some())
+        || is_editing_focus_left;
     let is_annotating = app.focus == Focus::RightPanel
         && matches!(app.right_panel, RightPanelView::OpenDom { .. })
         && app.pdf_viewer.as_ref().is_some_and(|v| v.annotate.active);
@@ -127,11 +130,14 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
             Mode::Normal if is_live_note => {
                 "  |  j/k: scroll  ff: chapters  Tab: panel  q: exit  /: cmd"
             }
+            Mode::Normal if is_editing && is_editing_focus_left => {
+                "  |  i/a/o: insert  v/Ctrl+Q: visual  f/F: search  :w/:q/:q!/:wq"
+            }
             Mode::Normal if is_editing => {
                 "  |  i/a/o: insert  v/Ctrl+Q: visual  f/F: search  :w/:q/:wq  Esc: browser"
             }
             Mode::Normal if is_annotating => {
-                "  |  h/j/k/l: span  v: visual  u: underline  d: undo  c: cite  Esc: read-only"
+                "  |  h/j/k/l gg/G/$ v: vis u: ul d: undo c: cite :w/:q/:q!/:wq"
             }
             Mode::Normal if app.is_focus_mode() => {
                 "  |  j/k: scroll  Up/Dn: page  +/-: zoom  t: text  i: annotate  ff: chapters  Tab: panel  q: exit"

@@ -34,23 +34,43 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 
     if app.is_focus_mode() {
         let live_focused = app.focus == Focus::LiveNote;
-        let live_border = if !live_focused {
-            ratatui::style::Style::default().fg(ratatui::style::Color::DarkGray)
+        if app.is_editing_in_focus_mode()
+            && let Some(
+                crate::editor::RightEditor::Chapter(ch) | crate::editor::RightEditor::Note(ch),
+            ) = app.active_editor.as_ref()
+        {
+            let edit_border = if live_focused {
+                ratatui::style::Style::default().fg(ratatui::style::Color::Magenta)
+            } else {
+                ratatui::style::Style::default().fg(ratatui::style::Color::DarkGray)
+            };
+            editor::render_chapter_editor(frame, left_area, edit_border, ch, live_focused, false);
         } else {
-            ratatui::style::Style::default().fg(ratatui::style::Color::Cyan)
-        };
-        if let Some(live) = app.live_note.as_ref() {
-            editor::render_chapter_editor(frame, left_area, live_border, live, live_focused, true);
-        } else {
-            let empty_note = ratatui::widgets::Paragraph::new("No chapter notes yet.")
-                .style(ratatui::style::Style::default().fg(ratatui::style::Color::DarkGray))
-                .block(
-                    ratatui::widgets::Block::default()
-                        .title(" Live Note ")
-                        .borders(ratatui::widgets::Borders::ALL)
-                        .border_style(live_border),
+            let live_border = if !live_focused {
+                ratatui::style::Style::default().fg(ratatui::style::Color::DarkGray)
+            } else {
+                ratatui::style::Style::default().fg(ratatui::style::Color::Cyan)
+            };
+            if let Some(live) = app.live_note.as_ref() {
+                editor::render_chapter_editor(
+                    frame,
+                    left_area,
+                    live_border,
+                    live,
+                    live_focused,
+                    true,
                 );
-            frame.render_widget(empty_note, left_area);
+            } else {
+                let empty_note = ratatui::widgets::Paragraph::new("No chapter notes yet.")
+                    .style(ratatui::style::Style::default().fg(ratatui::style::Color::DarkGray))
+                    .block(
+                        ratatui::widgets::Block::default()
+                            .title(" Live Note ")
+                            .borders(ratatui::widgets::Borders::ALL)
+                            .border_style(live_border),
+                    );
+                frame.render_widget(empty_note, left_area);
+            }
         }
         if app.show_floating_browser {
             browser::render_floating(frame, left_area, app);

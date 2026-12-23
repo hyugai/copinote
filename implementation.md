@@ -130,7 +130,7 @@ src/
 
 ### Layout
 - **Default:** Full-width Browser (`Project → PDF → Chapters`, `Project → Notes`; intermediate DOM row hidden). Right panel is `Hidden` until `/open` or `/edit`.
-- **Open PDF (Focus Mode):** `40%` left column filled 100% by read-only `Live Note` (active line highlighted with `DarkGray`) / `60%` right column PDF viewer.
+- **Open PDF (Focus Mode):** `40%` left column filled 100% by `Live Note` (read-only `NORMAL` with `DarkGray` active line, or in-place Vim editor `[VIM NORMAL]`/`[VIM INSERT]` when `/edit` is run) / `60%` right column PDF viewer (stays open while editing).
 - **Status bar:** Mode badge + remote sync badge (`[Local]`/`[Syncing]`/`[GDrive]`, bold green when synced) + cached breadcrumb + dirty/pending indicators + errors/hints.
 - **Persistent bottom `Command` box:** Editable white `/` command input with ghost-text autocomplete (`Tab` / `Enter`), `:` ex-command input, and inline red `ConfirmDelete`.
 
@@ -145,12 +145,12 @@ src/
 | **Browser Normal** | `/` / `:` / `q` | Command mode / Ex mode / **Quit app** (prompts if dirty) |
 | **Focus Mode (`Live Note` ↔ `PDF`)** | `Tab` | Toggle strictly `LiveNote ↔ RightPanel` |
 | **Focus Mode** | `ff` | Open column-aware fuzzy chapter Browser anchored inside left column (`LiveNote`: swaps only Live Note; `RightPanel`: jumps PDF + Live Note; `Esc` restores target column) |
-| **Focus Mode** | `q` | Exit Focus Mode back to full Browser (sole exit key; `Esc` only clears pending keys, closes `ff` popup, or leaves PDF `INSERT`) |
+| **Focus Mode** | `q` | Exit Focus Mode back to full Browser (sole exit key; `Esc` only clears pending keys or closes `ff` popup) |
 | **PDF Read-Only** | `j`/`k` (counts), `Up`/`Down`, `+`/`-`, `t`, `i` | Scroll (backward jump lands at bottom of prev page), prev/next page, zoom, Image/Text toggle, enter PDF `INSERT` (annotate) mode |
-| **PDF Annotate (`INSERT`)** | `h`/`j`/`k`/`l`, `w`/`b`, `v`, `u`, `d`, `c`, `Esc` | Move span cursor (kept in viewport, not jumped to top), visual select, underline (staged, red), undo overlapping in visual mode, cite to chapter, return to read-only (`q` ignored) |
-| **Chapter/Note `/edit`** | `i`/`a`/`o`, `w`/`b`, `v`/`Ctrl+q`, `dd`/`dw`/`D`, `y`/`p`/`P` | Vim editing, soft-wrapped quotes, relative gutter |
+| **PDF Annotate (`INSERT`)** | `h`/`j`/`k`/`l`, `w`/`b`, `gg`/`<n>G`/`G`/`$`, `v`, `u`, `d`, `c`, `Esc`, `:w`/`:q`/`:q!`/`:wq` | Move span cursor on current page (kept in viewport), visual select, underline (staged, red), undo overlapping in visual mode, cite to chapter; `Esc` only cancels visual, `Tab` and `q` blocked; only `:q`/`:q!`/`:wq` exit back to read-only PDF in Focus Mode |
+| **Chapter/Note `/edit`** | `i`/`a`/`o`, `w`/`b`, `gg`/`<n>G`/`G`/`$`, `v`/`Ctrl+q`, `dd`/`dw`/`D`, `y`/`p`/`P` | Vim editing, soft-wrapped quotes, relative gutter |
 | **Chapter/Note `/edit`** | `f`/`F` (`n`/`N`), `/` | Inline search (yellow highlight) / global note-content search (jumps to matching line) |
-| **Editors & PDF** | `:w` / `:q` / `:q!` / `:wq` | Save / close / discard / save & close (exiting Note/Chapter edit restores last opened PDF/chapter and focuses `Live Note`, never hidden Browser) |
+| **Editors & PDF** | `:w` / `:q` / `:q!` / `:wq` | Save / close / discard / save & close (sole exit from Focus Mode note or PDF editing; `Tab` and `Esc` do not exit editing; stays in Focus Mode) |
 
 *(Note: App exit is restricted strictly to `q` in Browser Normal mode; `Ctrl+C`, Visual-mode `q`, Focus Mode `q`, and standalone `:q` do not quit the app.)*
 
@@ -165,7 +165,7 @@ src/
 | `/pdf [start-dir]` | Open external picker, import PDF into DOM + auto-parse outline chapters (does not open right panel) |
 | `/open [pdf-path]` | Open selected PDF (or import & open path) in Focus Mode; auto-parse chapters & import embedded annotations |
 | `/refresh` | Sync `source_path` → `document.pdf` if SHA-256 changed, clear stale PNGs, re-import embedded annotations idempotently, report unhandled subtypes/warnings |
-| `/edit` | Edit selected Note/Chapter in Vim editor, or enter PDF annotate mode (auto-opens closed PDF; focus-aware when PDF viewer is focused) |
+| `/edit` | Edit selected Note/Chapter in Vim editor (stays in left column during Focus Mode so PDF remains open on right; running `/edit` from `Live Note` edits the displayed note), or enter PDF annotate mode (auto-opens closed PDF; focus-aware when PDF viewer is focused) |
 | `/chapter <title>` | Add numbered/slug chapter note to selected PDF |
 | `/del` | Inline confirmation delete (with reference warning/cascade) |
 | `/help` | Toggle keybindings & command help modal |
@@ -175,11 +175,11 @@ src/
 
 ## 8. Tests & Verification
 
-7 integration test suites in `tests/` (**67 passed, 0 failed, 0 warnings**):
-- `annotation_tests.rs` (9) — coords, annotate/visual/undo, `/edit` routing, viewport cursor retention, Live Note read-only
+7 integration test suites in `tests/` (**69 passed, 0 failed, 0 warnings**):
+- `annotation_tests.rs` (10) — coords, annotate/visual/undo, `gg`/`<n>G`/`G`/`$` motions, `/edit` routing, viewport cursor retention, Live Note read-only
 - `command_tests.rs` (10) — slash parsing, `/refresh`, ex commands, `q` exit rules, edit exit re-attach, `copinote update` helpers
 - `navigation_tests.rs` (5) — tree toggle, Focus Mode `Tab`, column-aware `ff`
 - `pdf_poppler_tests.rs` (17) — bbox XML, lazy cache/migration, PNG eviction & `clean`, Sixel encoding, atomic PNG/corrupt heal, backward bottom jump, `lopdf` annotations & `/refresh`, Part unwrapping, legacy link stripping
 - `remote_tests.rs` (5) — PKCE, `0600` credentials/token, Drive metadata/retry, offline fallback, `.conflict.md`
 - `storage_tests.rs` (8) — XDG resolution, CRUD, atomic writes, nested notes, chapter migration, underline refs
-- `ui_tests.rs` (13) — layout, gutter, fuzzy search, anchored floating browser, soft wrap & full last-line scroll, `dd`/`dw`/`D`, inline `f`/`F` & global `/` search, remote sync badge
+- `ui_tests.rs` (14) — layout, gutter, fuzzy search, anchored floating browser, Focus Mode left-column editing, soft wrap & full last-line scroll, `dd`/`dw`/`D`, inline `f`/`F` & global `/` search, remote sync badge

@@ -744,3 +744,65 @@ fn live_note_shows_full_wrapped_last_line_when_scrolled_to_bottom() {
         "expected full wrapped last line including tail token to be visible, got:\n{screen}"
     );
 }
+
+#[test]
+fn editing_note_in_focus_mode_stays_in_left_column_and_keeps_pdf_open() {
+    use copinote::command::handlers::execute_raw;
+
+    let dir = TempDir::new().unwrap();
+    let repo = Repository::init(Config::for_repo_root(dir.path())).unwrap();
+    repo.create_project("Books", "").unwrap();
+    let pdf_path = dir.path().join("alpha.pdf");
+    std::fs::write(&pdf_path, b"%PDF-1.4 stub").unwrap();
+    let dom = repo
+        .create_dom_from_pdf("books", "Alpha", &pdf_path, 3)
+        .unwrap();
+    let ch = repo.create_chapter("books", &dom.slug, "notes").unwrap();
+    repo.save_chapter("books", &dom.slug, &ch.rel_path, "# Notes\n\nBody\n")
+        .unwrap();
+
+    let mut app = App::new(repo).unwrap();
+    app.open_chapter_in_pdf("books", &dom.slug, &ch.rel_path, "notes");
+    app.focus = copinote::app::Focus::LiveNote;
+    assert!(app.is_focus_mode());
+    assert!(!app.is_editing_in_focus_mode());
+
+    // Run /edit from Live Note -> stays in Focus Mode (PDF stays on right), Vim editor on left.
+    execute_raw(&mut app, "/edit");
+    assert!(app.is_focus_mode());
+    assert!(app.is_editing_in_focus_mode());
+    assert!(matches!(
+        app.right_panel,
+        copinote::app::RightPanelView::OpenDom { .. }
+    ));
+    assert_eq!(app.focus, copinote::app::Focus::LiveNote);
+
+    let backend = TestBackend::new(110, 26);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    let screen = buffer_text(&terminal);
+    assert!(screen.contains("[VIM NORMAL]"), "expected left-column Vim editor:\n{screen}");
+    assert!(screen.contains("Alpha"), "expected PDF viewer to remain open on right:\n{screen}");
+    assert!(
+        screen.contains("Page 1/3"),
+        "expected PDF page indicator on right:\n{screen}"
+    );
+
+    // Tab and Esc in VIM NORMAL are blocked from leaving edit mode in Focus Mode.
+    app.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(app.focus, copinote::app::Focus::LiveNote);
+    assert!(app.is_editing_in_focus_mode());
+    app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.is_editing_in_focus_mode());
+    assert_eq!(app.focus, copinote::app::Focus::LiveNote);
+
+    // Edit content, save & close with :wq -> returns to read-only Live Note on left with PDF open.
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    execute_raw(&mut app, ":wq");
+    assert!(app.is_focus_mode());
+    assert!(!app.is_editing_in_focus_mode());
+    assert_eq!(app.focus, copinote::app::Focus::LiveNote);
+    assert!(app.live_note.as_ref().unwrap().to_markdown().contains('!'));
+}

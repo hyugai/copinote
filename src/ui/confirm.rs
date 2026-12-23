@@ -64,7 +64,7 @@ Normal Mode:\n  \
   /                 Enter Command mode\n  \
   :                 Ex command (:w, :q, :q!, :wq)\n  \
   q                 Quit\n  \
-  Esc               Clear pending count, close popup, or leave edit/annotate\n\n\
+  Esc               Clear pending count, close popup, or return to Normal/cancel visual\n\n\
 Commands:\n  \
   /project <name>   Create project\n  \
   /note <title>     Create note (under project or selected note)\n  \

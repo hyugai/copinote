@@ -610,6 +610,12 @@ impl ChapterEditor {
         self.clamp_col();
     }
 
+    pub fn jump_to_line(&mut self, one_based_line: usize) {
+        let max_row = self.lines.len().saturating_sub(1);
+        self.row = one_based_line.saturating_sub(1).min(max_row);
+        self.clamp_col();
+    }
+
     pub fn insert_char(&mut self, ch: char) {
         let line = &mut self.lines[self.row];
         let idx = Self::byte_index(line, self.col);
@@ -982,6 +988,43 @@ impl PdfAnnotateState {
             return;
         }
         self.line_idx = self.line_idx.saturating_sub(count);
+        self.clamp(page);
+    }
+
+    pub fn move_line_end(&mut self, page: &PageBBoxes) {
+        if page.lines.is_empty() {
+            return;
+        }
+        self.clamp(page);
+        self.word_idx = page.lines[self.line_idx].words.len().saturating_sub(1);
+    }
+
+    pub fn jump_top(&mut self, page: &PageBBoxes) {
+        if page.lines.is_empty() {
+            return;
+        }
+        self.line_idx = 0;
+        self.word_idx = 0;
+        self.clamp(page);
+    }
+
+    pub fn jump_bottom(&mut self, page: &PageBBoxes) {
+        if page.lines.is_empty() {
+            return;
+        }
+        self.line_idx = page.lines.len() - 1;
+        self.word_idx = 0;
+        self.clamp(page);
+    }
+
+    pub fn jump_to_line(&mut self, page: &PageBBoxes, one_based_line: usize) {
+        if page.lines.is_empty() {
+            return;
+        }
+        self.line_idx = one_based_line
+            .saturating_sub(1)
+            .min(page.lines.len() - 1);
+        self.word_idx = 0;
         self.clamp(page);
     }
 
