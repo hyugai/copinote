@@ -704,3 +704,43 @@ fn repo_update_page(app: &App, project: &str, dom: &str, rel_path: &str, page: u
         .save_chapter(project, dom, rel_path, &md)
         .unwrap();
 }
+
+#[test]
+fn live_note_shows_full_wrapped_last_line_when_scrolled_to_bottom() {
+    let dir = TempDir::new().unwrap();
+    let repo = Repository::init(Config::for_repo_root(dir.path())).unwrap();
+    repo.create_project("Books", "").unwrap();
+    let pdf_path = dir.path().join("alpha.pdf");
+    std::fs::write(&pdf_path, b"%PDF-1.4 stub").unwrap();
+    let dom = repo
+        .create_dom_from_pdf("books", "Alpha", &pdf_path, 2)
+        .unwrap();
+    let ch = repo.create_chapter("books", &dom.slug, "notes").unwrap();
+    let long_tail = "> First wrapped segment followed by middle words and FINAL_SENTINEL_WORD.";
+    let mut body = String::from("---\npage: 1\n---\n\n# Notes\n\n");
+    for i in 1..=8 {
+        body.push_str(&format!("Line {i}\n"));
+    }
+    body.push_str(long_tail);
+    body.push('\n');
+    repo.save_chapter("books", &dom.slug, &ch.rel_path, &body)
+        .unwrap();
+
+    let mut app = App::new(repo).unwrap();
+    app.open_chapter_in_pdf("books", &dom.slug, &ch.rel_path, "notes");
+    app.focus = copinote::app::Focus::LiveNote;
+    // Scroll Live Note all the way down to the last line.
+    let last_idx = app.live_note.as_ref().unwrap().lines.len().saturating_sub(1);
+    app.live_note.as_mut().unwrap().row = last_idx;
+    app.live_note.as_mut().unwrap().col = 0;
+
+    // Small terminal height forces scrolling and wrapping of the last line across multiple rows.
+    let backend = TestBackend::new(72, 14);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    let screen = buffer_text(&terminal);
+    assert!(
+        screen.contains("FINAL_SENTINEL_WORD."),
+        "expected full wrapped last line including tail token to be visible, got:\n{screen}"
+    );
+}

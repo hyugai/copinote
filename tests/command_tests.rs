@@ -476,10 +476,16 @@ fn exiting_note_or_chapter_edit_restores_last_opened_chapter_or_attached_pdf() {
         app.live_note.as_ref().map(|n| n.rel_path.as_str()),
         Some(ch2.rel_path.as_str())
     );
+    assert_eq!(app.focus, Focus::LiveNote);
     assert!(app.live_note.as_ref().unwrap().to_markdown().contains('!'));
 
-    // Case 3: Most recently opened chapter is ch1 -> /edit standalone note -> :q restores ch1.
+    // Case 3: Most recently opened chapter is ch1 -> select standalone note in Browser -> /edit
+    // -> :q restores ch1 and focuses Live Note (not hidden Browser).
+    app.repo()
+        .save_chapter("study", &dom.slug, &ch1.rel_path, "# One\n\nLine 2\n")
+        .unwrap();
     app.open_chapter_in_pdf("study", &dom.slug, &ch1.rel_path, "One");
+    app.focus = Focus::Browser;
     app.select_note("study", "notes/scratch.md");
     execute_raw(&mut app, "/edit");
     execute_raw(&mut app, ":q");
@@ -494,6 +500,11 @@ fn exiting_note_or_chapter_edit_restores_last_opened_chapter_or_attached_pdf() {
         app.live_note.as_ref().map(|n| n.rel_path.as_str()),
         Some(ch1.rel_path.as_str())
     );
+    assert_eq!(app.focus, Focus::LiveNote);
+    let browser_cursor_before = app.cursor;
+    app.handle_key_event(key(KeyCode::Char('j')));
+    assert_eq!(app.cursor, browser_cursor_before);
+    assert_eq!(app.live_note.as_ref().unwrap().row, 1);
 }
 
 #[test]

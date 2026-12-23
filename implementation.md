@@ -78,7 +78,7 @@ src/
     ├── mod.rs         # Root 3-row layout (workspace / status bar / Command box), 40/60 split, Focus Mode
     ├── browser.rs     # Project → PDF → Chapter / Note tree, relative gutter, Nerd Font icons, anchored floating chapter browser
     ├── pdf_view.rs    # Fit-Width image & text fallback renderer
-    ├── editor.rs      # Right-panel forms & soft-wrapping Chapter/Note Vim editor (search highlight, Live Note row highlight)
+    ├── editor.rs      # Right-panel forms & display-width soft-wrapping Chapter/Note Vim editor (full wrapped-line bottom scroll, search highlight, Live Note row highlight)
     ├── right_panel.rs # Right-panel view router
     ├── command_bar.rs # Status bar badges, remote [Local]/[Syncing]/[GDrive] indicator, persistent Command/Ex box & inline ConfirmDelete
     └── confirm.rs     # Help & ConfirmQuit modals
@@ -150,7 +150,7 @@ src/
 | **PDF Annotate (`INSERT`)** | `h`/`j`/`k`/`l`, `w`/`b`, `v`, `u`, `d`, `c`, `Esc` | Move span cursor (kept in viewport, not jumped to top), visual select, underline (staged, red), undo overlapping in visual mode, cite to chapter, return to read-only (`q` ignored) |
 | **Chapter/Note `/edit`** | `i`/`a`/`o`, `w`/`b`, `v`/`Ctrl+q`, `dd`/`dw`/`D`, `y`/`p`/`P` | Vim editing, soft-wrapped quotes, relative gutter |
 | **Chapter/Note `/edit`** | `f`/`F` (`n`/`N`), `/` | Inline search (yellow highlight) / global note-content search (jumps to matching line) |
-| **Editors & PDF** | `:w` / `:q` / `:q!` / `:wq` | Save / close / discard / save & close (exiting Note/Chapter edit restores last opened PDF/chapter when available) |
+| **Editors & PDF** | `:w` / `:q` / `:q!` / `:wq` | Save / close / discard / save & close (exiting Note/Chapter edit restores last opened PDF/chapter and focuses `Live Note`, never hidden Browser) |
 
 *(Note: App exit is restricted strictly to `q` in Browser Normal mode; `Ctrl+C`, Visual-mode `q`, Focus Mode `q`, and standalone `:q` do not quit the app.)*
 
@@ -175,11 +175,11 @@ src/
 
 ## 8. Tests & Verification
 
-7 integration test suites in `tests/` (**66 passed, 0 failed, 0 warnings**):
+7 integration test suites in `tests/` (**67 passed, 0 failed, 0 warnings**):
 - `annotation_tests.rs` (9) — coords, annotate/visual/undo, `/edit` routing, viewport cursor retention, Live Note read-only
 - `command_tests.rs` (10) — slash parsing, `/refresh`, ex commands, `q` exit rules, edit exit re-attach, `copinote update` helpers
 - `navigation_tests.rs` (5) — tree toggle, Focus Mode `Tab`, column-aware `ff`
 - `pdf_poppler_tests.rs` (17) — bbox XML, lazy cache/migration, PNG eviction & `clean`, Sixel encoding, atomic PNG/corrupt heal, backward bottom jump, `lopdf` annotations & `/refresh`, Part unwrapping, legacy link stripping
 - `remote_tests.rs` (5) — PKCE, `0600` credentials/token, Drive metadata/retry, offline fallback, `.conflict.md`
 - `storage_tests.rs` (8) — XDG resolution, CRUD, atomic writes, nested notes, chapter migration, underline refs
-- `ui_tests.rs` (12) — layout, gutter, fuzzy search, anchored floating browser, soft wrap, `dd`/`dw`/`D`, inline `f`/`F` & global `/` search, remote sync badge
+- `ui_tests.rs` (13) — layout, gutter, fuzzy search, anchored floating browser, soft wrap & full last-line scroll, `dd`/`dw`/`D`, inline `f`/`F` & global `/` search, remote sync badge

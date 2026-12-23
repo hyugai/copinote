@@ -155,6 +155,11 @@ fn render_dom_editor(frame: &mut Frame, area: Rect, border_style: Style, editor:
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
+fn char_display_width(ch: char) -> usize {
+    let mut buf = [0u8; 4];
+    Span::raw(&*ch.encode_utf8(&mut buf)).width()
+}
+
 fn wrap_line_ranges(text: &str, max_width: usize) -> Vec<(usize, usize)> {
     let width = max_width.max(1);
     let chars: Vec<char> = text.chars().collect();
@@ -166,22 +171,26 @@ fn wrap_line_ranges(text: &str, max_width: usize) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
     let mut start = 0usize;
     while start < total {
-        let remaining = total - start;
-        if remaining <= width {
-            ranges.push((start, total));
-            break;
-        }
-        let hard_end = start + width;
-        // Prefer breaking immediately after the last whitespace inside the window
-        // so visual chunks remain contiguous and char columns map 1:1.
-        let mut break_at = None;
-        for i in (start + 1..hard_end).rev() {
-            if chars[i].is_whitespace() {
-                break_at = Some(i + 1);
+        let mut col_w = 0usize;
+        let mut end = start;
+        let mut last_ws_after = None;
+        while end < total {
+            let cw = char_display_width(chars[end]);
+            if end > start && col_w + cw > width {
                 break;
             }
+            col_w += cw;
+            if chars[end].is_whitespace() {
+                last_ws_after = Some(end + 1);
+            }
+            end += 1;
         }
-        let end = break_at.unwrap_or(hard_end);
+        if end < total
+            && let Some(ws) = last_ws_after
+            && ws > start
+        {
+            end = ws;
+        }
         ranges.push((start, end));
         start = end;
     }
@@ -230,6 +239,7 @@ pub fn render_chapter_editor(
     let mut visual_lines: Vec<Line> = Vec::new();
     let mut cursor_vrow = 0usize;
     let mut cursor_vcol = 0usize;
+    let mut current_line_end_vrow = 0usize;
 
     for (idx, text) in editor.lines.iter().enumerate() {
         let gutter = format_gutter_cell(idx, editor.row, total);
@@ -267,12 +277,21 @@ pub fn render_chapter_editor(
         let chunk_count = chunks.len();
 
         for (c_idx, (cs, ce)) in chunks.into_iter().enumerate() {
-            if idx == editor.row
-                && ((editor.col >= cs && editor.col < ce)
-                    || (c_idx + 1 == chunk_count && editor.col >= cs))
-            {
-                cursor_vrow = visual_lines.len();
-                cursor_vcol = editor.col.saturating_sub(cs).min(content_width.saturating_sub(1));
+            let cb_start = ChapterEditor::byte_index(text, cs);
+            let cb_end = ChapterEditor::byte_index(text, ce);
+            let chunk_text = &text[cb_start..cb_end];
+
+            if idx == editor.row {
+                current_line_end_vrow = visual_lines.len();
+                if (editor.col >= cs && editor.col < ce)
+                    || (c_idx + 1 == chunk_count && editor.col >= cs)
+                {
+                    cursor_vrow = visual_lines.len();
+                    let before_cb = ChapterEditor::byte_index(text, editor.col.min(ce));
+                    cursor_vcol = Span::raw(&text[cb_start..before_cb])
+                        .width()
+                        .min(content_width.saturating_sub(1));
+                }
             }
 
             let mut spans = if c_idx == 0 {
@@ -281,16 +300,12 @@ pub fn render_chapter_editor(
                 vec![Span::styled(blank_gutter.clone(), g_style)]
             };
 
-            let cb_start = ChapterEditor::byte_index(text, cs);
-            let cb_end = ChapterEditor::byte_index(text, ce);
-            let chunk_text = &text[cb_start..cb_end];
-
             if chunk_text.is_empty() && c_idx == 0 && vis_span.is_some() {
                 spans.push(Span::styled(" ", sel_style));
             } else if vis_span.is_none() && search_matches.is_empty() {
                 let text_out = if highlight_live_line {
-                    let chunk_len = ce.saturating_sub(cs);
-                    let pad = content_width.saturating_sub(chunk_len);
+                    let chunk_w = Span::raw(chunk_text).width();
+                    let pad = content_width.saturating_sub(chunk_w);
                     format!("{chunk_text}{}", " ".repeat(pad))
                 } else {
                     chunk_text.to_owned()
@@ -334,8 +349,9 @@ pub fn render_chapter_editor(
         }
     }
 
-    let scroll_offset = if cursor_vrow >= visible_height && visible_height > 0 {
-        cursor_vrow + 1 - visible_height
+    let target_end = cursor_vrow.max(current_line_end_vrow);
+    let scroll_offset = if target_end >= visible_height && visible_height > 0 {
+        (target_end + 1 - visible_height).min(cursor_vrow)
     } else {
         0
     };

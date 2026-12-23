@@ -3024,7 +3024,11 @@ impl App {
 
     pub fn close_right_panel(&mut self) {
         if self.is_dirty() {
-            self.focus = Focus::Browser;
+            if self.is_focus_mode() {
+                self.focus = Focus::RightPanel;
+            } else {
+                self.focus = Focus::Browser;
+            }
             self.set_status(
                 StatusLevel::Error,
                 "Unsaved changes in editor — save (:w) or discard (:q!) before closing",
@@ -3070,7 +3074,7 @@ impl App {
                     } else {
                         self.sync_live_note();
                     }
-                    self.focus = Focus::Browser;
+                    self.focus = Focus::LiveNote;
                     return;
                 }
                 let display = rel
@@ -3081,6 +3085,7 @@ impl App {
                     .unwrap_or(rel.as_str())
                     .to_owned();
                 self.open_chapter_in_pdf(&p, &d, &rel, &display);
+                self.focus = Focus::LiveNote;
                 return;
             }
             if let Some((p, d, rel)) = exited_chapter {
@@ -3092,6 +3097,7 @@ impl App {
                     .unwrap_or(rel.as_str())
                     .to_owned();
                 self.open_chapter_in_pdf(&p, &d, &rel, &display);
+                self.focus = Focus::LiveNote;
                 return;
             }
         }
@@ -3847,7 +3853,7 @@ impl App {
                 &ch_content,
             ));
         }
-        self.focus = Focus::Browser;
+        self.focus = Focus::RightPanel;
 
         let total = self
             .pdf_viewer
