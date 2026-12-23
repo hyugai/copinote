@@ -57,9 +57,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     } else {
         Style::default().fg(Color::Cyan)
     };
-    let title = if app.browser_locked {
-        " Browser (Locked) "
-    } else if !active {
+    let title = if !active {
         " Browser "
     } else {
         match app.mode {
@@ -177,4 +175,155 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let mut gutter_state = list_state;
     let gutter_list = List::new(gutter_items);
     frame.render_stateful_widget(gutter_list, gutter_area, &mut gutter_state);
+}
+
+/// Renders the floating fuzzy-finding chapter Browser popup in Focus Mode
+/// containing only the open PDF's chapter notes.
+pub fn render_floating(frame: &mut Frame, area: Rect, app: &App) {
+    use ratatui::widgets::Clear;
+
+    let (pdf_title, nodes) = app.floating_pdf_chapter_nodes();
+    let width = (area.width.saturating_mul(92) / 100)
+        .max(28)
+        .min(area.width.saturating_sub(2).max(1));
+    let max_h = area.height.saturating_sub(4).max(6);
+    let desired_h = (nodes.len() as u16).saturating_add(4).max(6);
+    let height = desired_h.min(max_h);
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    let popup_area = Rect::new(x, y, width, height);
+
+    frame.render_widget(Clear, popup_area);
+
+    let count_suffix = if app.floating_query.is_empty() {
+        format!("({})", nodes.len())
+    } else if nodes.is_empty() {
+        "(0/0)".to_owned()
+    } else {
+        let cur = app.floating_cursor.min(nodes.len() - 1) + 1;
+        format!("({cur}/{})", nodes.len())
+    };
+    let title = format!(" Chapters — {pdf_title} {count_suffix} ");
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan));
+
+    let inner = block.inner(popup_area);
+    frame.render_widget(block, popup_area);
+
+    if inner.width == 0 || inner.height < 2 {
+        return;
+    }
+
+    let [input_area, sep_area, list_area] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(0),
+    ])
+    .areas(inner);
+
+    let input_line = if app.floating_query.is_empty() {
+        Line::from(vec![
+            Span::styled("> ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "type to fuzzy-filter chapters... (Esc: close)",
+                Style::default().fg(Color::DarkGray),
+            ),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled("> ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Span::styled(app.floating_query.as_str(), Style::default().fg(Color::White)),
+        ])
+    };
+    frame.render_widget(Paragraph::new(input_line), input_area);
+
+    let cursor_x = (input_area.x + 2 + app.floating_query.chars().count() as u16)
+        .min(input_area.right().saturating_sub(1));
+    frame.set_cursor_position((cursor_x, input_area.y));
+
+    let sep = "─".repeat(sep_area.width as usize);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(sep, Style::default().fg(Color::DarkGray)))),
+        sep_area,
+    );
+
+    if list_area.height == 0 {
+        return;
+    }
+
+    if nodes.is_empty() {
+        let msg = if app.floating_query.is_empty() {
+            "  No chapter notes for this PDF yet."
+        } else {
+            "  No matching chapters."
+        };
+        let empty = Paragraph::new(Line::from(Span::styled(
+            msg,
+            Style::default().fg(Color::DarkGray),
+        )));
+        frame.render_widget(empty, list_area);
+        return;
+    }
+
+    let total = nodes.len();
+    let cursor = app.floating_cursor.min(total - 1);
+    let sample_gutter = format_gutter_cell(0, cursor, total);
+    let gutter_width = sample_gutter.text.len().min(list_area.width as usize) as u16;
+    let [gutter_area, tree_area] = Layout::horizontal([
+        Constraint::Length(gutter_width),
+        Constraint::Min(0),
+    ])
+    .areas(list_area);
+
+    let selected_text_style = Style::default()
+        .fg(Color::White)
+        .add_modifier(Modifier::BOLD);
+
+    let mut gutter_items: Vec<ListItem> = Vec::with_capacity(total);
+    let mut tree_items: Vec<ListItem> = Vec::with_capacity(total);
+
+    for (idx, node) in nodes.iter().enumerate() {
+        let gutter = format_gutter_cell(idx, cursor, total);
+        let gutter_style = if gutter.is_current {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        gutter_items.push(ListItem::new(Line::from(Span::styled(
+            gutter.text,
+            gutter_style,
+        ))));
+
+        let (icon, base_color) = entity_icon_and_color(node);
+        let label = node.entity.display_name();
+        let (icon_style, name_style) = if gutter.is_current {
+            (selected_text_style, selected_text_style)
+        } else {
+            (
+                Style::default().fg(base_color),
+                Style::default().fg(Color::Gray),
+            )
+        };
+        tree_items.push(ListItem::new(Line::from(vec![
+            Span::styled(format!("{icon} "), icon_style),
+            Span::styled(label, name_style),
+        ])));
+    }
+
+    let mut list_state = ListState::default();
+    list_state.select(Some(cursor));
+    let highlight_style = Style::default()
+        .bg(Color::DarkGray)
+        .add_modifier(Modifier::BOLD);
+    frame.render_stateful_widget(
+        List::new(tree_items).highlight_style(highlight_style),
+        tree_area,
+        &mut list_state,
+    );
+    let mut gutter_state = list_state;
+    frame.render_stateful_widget(List::new(gutter_items), gutter_area, &mut gutter_state);
 }

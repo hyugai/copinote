@@ -124,7 +124,7 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
             Mode::Normal if is_editing && chapter_visual.is_some() => {
                 "  |  h/j/k/l 0/$ gg/G  y: yank  d/x: del  o: swap  Esc: normal"
             }
-            Mode::Normal if is_live_note => "  |  j/k: scroll  Tab: panel  /: cmd",
+            Mode::Normal if is_live_note => "  |  j/k: scroll  ff: chapters  Tab: panel  q/Esc: exit  /: cmd",
             Mode::Normal if is_editing => {
                 "  |  i/a/o: insert  v/Ctrl+Q: visual  f/F: search  :w/:q/:wq  Esc: browser"
             }

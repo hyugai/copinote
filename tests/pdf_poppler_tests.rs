@@ -522,10 +522,12 @@ fn outline_extraction_and_enter_on_chapter_jumps_to_pdf_page() {
     app.select_chapter("study", &dom.slug, &ch.rel_path);
     assert_eq!(app.right_panel, RightPanelView::Hidden);
 
-    // Enter on chapter opens the PDF, jumps straight to page 2, and keeps focus on Browser.
+    // Enter on chapter enters Focus Mode, jumps straight to page 2, and focuses the PDF viewer.
     app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(matches!(app.right_panel, RightPanelView::OpenDom { .. }));
-    assert_eq!(app.focus, Focus::Browser);
+    assert!(app.is_focus_mode());
+    assert!(!app.show_floating_browser);
+    assert_eq!(app.focus, Focus::RightPanel);
     assert_eq!(app.pdf_viewer.as_ref().unwrap().current_page, 2);
     assert!(matches!(
         app.selected_entity(),
@@ -1282,4 +1284,181 @@ fn extracts_strikeout_and_text_notes_skipping_empty_notes() {
     assert_eq!(report.annotations[0].quote, "Obsolete claim");
     assert_eq!(report.annotations[1].subtype, "Text");
     assert_eq!(report.annotations[1].quote, "Check equation 3");
+}
+
+#[test]
+fn backward_page_jump_lands_at_end_and_heals_corrupt_cached_png() {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use copinote::pdf::cache::page_png_path;
+    use copinote::pdf::{PageBBoxes, PdfResult};
+
+    struct TallPageStub;
+    impl PdfBackend for TallPageStub {
+        fn page_count(&self, _pdf_path: &Path) -> PdfResult<usize> {
+            Ok(3)
+        }
+        fn render_page(
+            &self,
+            _pdf_path: &Path,
+            _page: usize,
+            _dpi: u16,
+            out_png: &Path,
+        ) -> PdfResult<PathBuf> {
+            if let Some(parent) = out_png.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            // Write tall image to a unique temp path so Fit-Width viewport has non-zero `max_scroll_px`.
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = out_png.with_extension(format!("tmp-{id}.png"));
+            DynamicImage::ImageRgba8(RgbaImage::from_pixel(100, 400, Rgba([255, 255, 255, 255])))
+                .save(&tmp)
+                .unwrap();
+            fs::rename(&tmp, out_png).unwrap();
+            Ok(out_png.to_path_buf())
+        }
+        fn extract_bboxes(&self, _pdf_path: &Path) -> PdfResult<Vec<PageBBoxes>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let pdf_path = dir.path().join("long.pdf");
+    fs::write(&pdf_path, b"%PDF-1.4 stub").unwrap();
+    let repo = Repository::init(Config::for_repo_root(dir.path().join("repo"))).unwrap();
+    repo.create_project("Read", "").unwrap();
+    let dom = repo.create_dom_from_pdf("read", "Long", &pdf_path, 3).unwrap();
+
+    let mut app = App::with_pdf_backend(repo, Arc::new(TallPageStub)).unwrap();
+    app.open_dom_pdf("read", &dom.slug);
+    app.update_pdf_viewport_protocol(40, 10);
+    assert!(app.pdf_viewer.as_ref().unwrap().max_scroll_px > 0);
+    assert_eq!(app.pdf_viewer.as_ref().unwrap().scroll_px, 0);
+
+    // Pressing k on page 1 stays at top (0).
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+    assert_eq!(app.pdf_viewer.as_ref().unwrap().current_page, 1);
+    assert_eq!(app.pdf_viewer.as_ref().unwrap().scroll_px, 0);
+
+    // Jump to page 2 (direct jump lands at top).
+    app.pdf_goto_page(2);
+    assert_eq!(app.pdf_viewer.as_ref().unwrap().current_page, 2);
+    assert_eq!(app.pdf_viewer.as_ref().unwrap().scroll_px, 0);
+
+    // `k` from top of page 2 jumps to bottom of page 1.
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+    assert_eq!(app.pdf_viewer.as_ref().unwrap().current_page, 1);
+    app.update_pdf_viewport_protocol(40, 10);
+    let viewer = app.pdf_viewer.as_ref().unwrap();
+    assert_eq!(viewer.scroll_px, viewer.max_scroll_px);
+    assert!(viewer.scroll_px > 0);
+
+    // `Up` arrow from page 3 also lands at bottom of page 2.
+    app.pdf_goto_page(3);
+    app.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(app.pdf_viewer.as_ref().unwrap().current_page, 2);
+    app.update_pdf_viewport_protocol(40, 10);
+    let viewer = app.pdf_viewer.as_ref().unwrap();
+    assert_eq!(viewer.scroll_px, viewer.max_scroll_px);
+
+    // Corrupt cached PNG on page 1 is automatically removed, re-rendered, and decoded cleanly.
+    let cache_dir = app.repo().dom_cache_dir("read", &dom.slug);
+    let p1_png = page_png_path(&cache_dir, 1, 200);
+    fs::write(&p1_png, b"truncated png garbage").unwrap();
+    app.pdf_goto_page(1);
+    let viewer = app.pdf_viewer.as_ref().unwrap();
+    assert!(viewer.last_error.is_none());
+    assert!(viewer.composited_image.is_some());
+}
+
+#[test]
+fn strips_legacy_page_link_lines_from_existing_chapters_on_refresh() {
+    use copinote::domain::strip_legacy_underline_link_lines;
+
+    let legacy = "---\npage: 1\n---\n\n# Intro\n\n> Quoted line\n> — [p.1](copinote://ul/ul_1)\n\n> Second quote\n> - [p.2](copinote://ul/ul_2)\n";
+    let (cleaned, removed) = strip_legacy_underline_link_lines(legacy);
+    assert_eq!(removed, 2);
+    assert_eq!(
+        cleaned,
+        "---\npage: 1\n---\n\n# Intro\n\n> Quoted line\n\n> Second quote\n"
+    );
+
+    let dir = TempDir::new().unwrap();
+    let pdf_path = dir.path().join("book.pdf");
+    fs::write(&pdf_path, b"%PDF-1.4 stub").unwrap();
+    let repo = Repository::init(Config::for_repo_root(dir.path().join("repo"))).unwrap();
+    repo.create_project("Study", "").unwrap();
+    let dom = repo.create_dom_from_pdf("study", "Book", &pdf_path, 2).unwrap();
+    let ch = repo.create_chapter("study", &dom.slug, "Intro").unwrap();
+    repo.save_chapter("study", &dom.slug, &ch.rel_path, legacy).unwrap();
+
+    let app = App::new(repo).unwrap();
+    app.import_embedded_pdf_annotations("study", &dom.slug);
+    let after = app.repo().load_chapter("study", &dom.slug, &ch.rel_path).unwrap();
+    assert!(!after.contains("copinote://ul/"));
+    assert!(!after.contains("[p.1]"));
+    assert!(!after.contains("[p.2]"));
+    assert!(after.contains("> Quoted line"));
+    assert!(after.contains("> Second quote"));
+}
+
+#[test]
+fn png_cache_eviction_and_clear_all_preserve_metadata_and_protected_page() {
+    use copinote::pdf::cache::{clear_all_rendered_page_pngs, evict_png_cache_to_limit};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let projects_dir = tmp.path().join("projects");
+    let dom1 = projects_dir.join("proj-a").join("doms").join("doc-1");
+    let cache1 = dom1.join(".cache");
+    let bboxes1 = cache1.join("bboxes");
+    fs::create_dir_all(&bboxes1).unwrap();
+
+    let p1 = cache1.join("page-1-200.png");
+    let p2 = cache1.join("page-2-200.png");
+    let p3 = cache1.join("page-3-200.png");
+    let outline = cache1.join("outline.json");
+    let bbox = bboxes1.join("page-1.json");
+    let pdf = dom1.join("document.pdf");
+    let ann = dom1.join("annotations.json");
+
+    fs::write(&p1, vec![1u8; 1024]).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    fs::write(&p2, vec![2u8; 1024]).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    fs::write(&p3, vec![3u8; 1024]).unwrap();
+    fs::write(&outline, "[]").unwrap();
+    fs::write(&bbox, "{}").unwrap();
+    fs::write(&pdf, b"%PDF-1.4").unwrap();
+    fs::write(&ann, "{}").unwrap();
+
+    // Limit to 2200 bytes, protecting p1 (oldest): 3072 -> 2048 evicts only p2, keeps p1 & p3.
+    let reclaimed = evict_png_cache_to_limit(&cache1, 2200, Some(&p1));
+    assert_eq!(reclaimed, 1024);
+    assert!(p1.exists(), "protected page must stay");
+    assert!(!p2.exists(), "oldest unprotected page must be evicted");
+    assert!(p3.exists(), "newest page should remain when under cap after eviction");
+    assert!(outline.exists());
+    assert!(bbox.exists());
+
+    // Add a second DOM cache and verify clear_all_rendered_page_pngs cleans both safely.
+    let cache2 = projects_dir
+        .join("proj-b")
+        .join("doms")
+        .join("doc-2")
+        .join(".cache");
+    fs::create_dir_all(&cache2).unwrap();
+    let p4 = cache2.join("page-1-200.png");
+    fs::write(&p4, vec![4u8; 2048]).unwrap();
+
+    let (removed, bytes) = clear_all_rendered_page_pngs(&projects_dir);
+    assert_eq!(removed, 3);
+    assert_eq!(bytes, 4096);
+    assert!(!p1.exists());
+    assert!(!p3.exists());
+    assert!(!p4.exists());
+    assert!(outline.exists());
+    assert!(bbox.exists());
+    assert!(pdf.exists());
+    assert!(ann.exists());
 }

@@ -377,7 +377,54 @@ fn ex_commands_w_q_qbang_and_wq() {
     assert!(!app.should_quit);
     app.handle_key_event(key(KeyCode::Esc));
 
-    // Only Normal-mode q exits.
+    // Only Normal-mode q exits (when not in Focus Mode).
+    app.handle_key_event(key(KeyCode::Char('q')));
+    assert!(app.should_quit);
+}
+
+#[test]
+fn q_exits_focus_mode_first_and_only_exits_app_from_browser_normal() {
+    let (dir, mut app) = setup_app();
+    execute_raw(&mut app, "/project Study");
+    let pdf_path = dir.path().join("book.pdf");
+    std::fs::write(&pdf_path, b"%PDF-1.4 stub").unwrap();
+    let dom = app
+        .repo()
+        .create_dom_from_pdf("study", "Book", &pdf_path, 2)
+        .unwrap();
+    let ch = app.repo().create_chapter("study", &dom.slug, "One").unwrap();
+    app.expand_dom("study", &dom.slug);
+    app.reload_tree().unwrap();
+
+    // 1) In Focus Mode focused on PDF viewer: `q` exits Focus Mode (does NOT exit app).
+    app.open_chapter_in_pdf("study", &dom.slug, &ch.rel_path, "One");
+    app.focus = Focus::RightPanel;
+    assert!(app.is_focus_mode());
+    app.handle_key_event(key(KeyCode::Char('q')));
+    assert!(!app.should_quit);
+    assert!(!app.is_focus_mode());
+    assert_eq!(app.focus, Focus::Browser);
+
+    // 2) In Focus Mode focused on Live Note: `q` exits Focus Mode (does NOT exit app).
+    app.open_chapter_in_pdf("study", &dom.slug, &ch.rel_path, "One");
+    app.focus = Focus::LiveNote;
+    app.handle_key_event(key(KeyCode::Char('q')));
+    assert!(!app.should_quit);
+    assert!(!app.is_focus_mode());
+
+    // 3) In PDF annotate/insert mode: `q` is ignored (does not exit Focus Mode or app).
+    app.open_chapter_in_pdf("study", &dom.slug, &ch.rel_path, "One");
+    app.pdf_viewer.as_mut().unwrap().annotate.active = true;
+    app.focus = Focus::RightPanel;
+    app.handle_key_event(key(KeyCode::Char('q')));
+    assert!(!app.should_quit);
+    assert!(app.is_focus_mode());
+    app.pdf_viewer.as_mut().unwrap().annotate.active = false;
+    app.close_right_panel();
+
+    // 4) In Browser Normal mode: `q` exits the app.
+    assert_eq!(app.focus, Focus::Browser);
+    assert!(!app.is_focus_mode());
     app.handle_key_event(key(KeyCode::Char('q')));
     assert!(app.should_quit);
 }
@@ -441,4 +488,98 @@ fn exiting_note_or_chapter_edit_restores_last_opened_chapter_or_attached_pdf() {
         app.live_note.as_ref().map(|n| n.rel_path.as_str()),
         Some(ch1.rel_path.as_str())
     );
+}
+
+#[test]
+fn update_helpers_resolve_paths_install_atomically_and_reject_dirty_repo() {
+    use copinote::update::{
+        check_clean_working_tree, install_binary_atomic, resolve_install_path, resolve_repo_dir,
+    };
+    use std::path::Path;
+    use std::process::Command;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    // Missing Cargo.toml fails clearly.
+    let err = resolve_repo_dir(Some(repo_dir.to_str().unwrap())).unwrap_err();
+    assert!(err.contains("Cargo.toml"));
+
+    // Missing .git fails clearly.
+    std::fs::write(repo_dir.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+    let err = resolve_repo_dir(Some(repo_dir.to_str().unwrap())).unwrap_err();
+    assert!(err.contains(".git"));
+
+    // Initialize real git repo, verify clean passes and dirty stops with message.
+    let init = Command::new("git")
+        .args(["init", "-q"])
+        .arg(&repo_dir)
+        .status()
+        .unwrap();
+    assert!(init.success());
+    let resolved = resolve_repo_dir(Some(repo_dir.to_str().unwrap())).unwrap();
+    assert_eq!(resolved, repo_dir);
+
+    // Untracked Cargo.toml makes working tree dirty.
+    let err = check_clean_working_tree(&repo_dir).unwrap_err();
+    assert!(err.contains("uncommitted changes"));
+
+    Command::new("git")
+        .arg("-C")
+        .arg(&repo_dir)
+        .args(["add", "Cargo.toml"])
+        .status()
+        .unwrap();
+    Command::new("git")
+        .arg("-C")
+        .arg(&repo_dir)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-qm",
+            "init",
+        ])
+        .status()
+        .unwrap();
+    check_clean_working_tree(&repo_dir).unwrap();
+
+    // Install path keeps installed binary path, redirects target/* to ~/.local/bin/copinote.
+    let installed = resolve_install_path(
+        Some(Path::new("/home/u/.local/bin/copinote")),
+        Some("/home/u"),
+    )
+    .unwrap();
+    assert_eq!(installed, Path::new("/home/u/.local/bin/copinote"));
+
+    let from_target = resolve_install_path(
+        Some(Path::new("/repo/target/release/copinote")),
+        Some("/home/u"),
+    )
+    .unwrap();
+    assert_eq!(from_target, Path::new("/home/u/.local/bin/copinote"));
+
+    // Atomic install writes executable binary and leaves no temp files behind.
+    let src = tmp.path().join("new-bin");
+    let dest_dir = tmp.path().join("bin");
+    let dest = dest_dir.join("copinote");
+    std::fs::write(&src, b"new-binary").unwrap();
+    install_binary_atomic(&src, &dest).unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"new-binary");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+    }
+
+    let entries: Vec<_> = std::fs::read_dir(&dest_dir)
+        .unwrap()
+        .flatten()
+        .collect();
+    assert_eq!(entries.len(), 1);
 }

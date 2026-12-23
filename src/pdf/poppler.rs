@@ -111,8 +111,15 @@ impl PdfBackend for PopplerBackend {
             })?;
         }
 
-        // `pdftoppm -singlefile` appends `.png` automatically to the output prefix.
-        let stem = out_png.with_extension("");
+        // Render to a unique temp stem in the same directory and atomically rename onto `out_png`
+        // so concurrent prefetch and UI renders can never expose or clobber a partial PNG.
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pid = std::process::id();
+        let parent = out_png.parent().unwrap_or_else(|| Path::new("."));
+        let tmp_stem = parent.join(format!(".tmp-page-{page}-{dpi}-{pid}-{seq}"));
+        let tmp_png = tmp_stem.with_extension("png");
+
         let output = Command::new(TOOL_PDFTOPPM)
             .args([
                 "-png",
@@ -129,11 +136,12 @@ impl PdfBackend for PopplerBackend {
                 &page.to_string(),
             ])
             .arg(pdf_path)
-            .arg(&stem)
+            .arg(&tmp_stem)
             .output()
             .map_err(|e| Self::map_io_err(TOOL_PDFTOPPM, e))?;
 
         if !output.status.success() {
+            let _ = std::fs::remove_file(&tmp_png);
             return Err(PdfError::CommandFailed {
                 tool: TOOL_PDFTOPPM,
                 status: output.status.to_string(),
@@ -141,13 +149,13 @@ impl PdfBackend for PopplerBackend {
             });
         }
 
-        let produced = stem.with_extension("png");
-        if produced != out_png && produced.exists() {
-            std::fs::rename(&produced, out_png).map_err(|source| PdfError::Io {
+        std::fs::rename(&tmp_png, out_png).map_err(|source| {
+            let _ = std::fs::remove_file(&tmp_png);
+            PdfError::Io {
                 path: out_png.to_path_buf(),
                 source,
-            })?;
-        }
+            }
+        })?;
         Ok(out_png.to_path_buf())
     }
 

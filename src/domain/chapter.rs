@@ -368,3 +368,31 @@ pub fn remove_underline_references(markdown: &str, underline_id: &str) -> (Strin
     }
     (result, removed)
 }
+
+/// Removes legacy `> — [p.<n>](copinote://ul/<id>)` (or `> - [p.<n>]...`) citation lines
+/// from Markdown content, returning `(cleaned, removed_count)`.
+pub fn strip_legacy_underline_link_lines(markdown: &str) -> (String, usize) {
+    let mut removed = 0usize;
+    let kept: Vec<&str> = markdown
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            let is_legacy = trimmed.contains(UNDERLINE_LINK_PREFIX)
+                && (trimmed.starts_with("> — [") || trimmed.starts_with("> - ["));
+            if is_legacy {
+                removed += 1;
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
+    if removed == 0 {
+        return (markdown.to_owned(), 0);
+    }
+    let mut result = kept.join("\n");
+    if markdown.ends_with('\n') && !result.is_empty() {
+        result.push('\n');
+    }
+    (result, removed)
+}

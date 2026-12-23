@@ -32,21 +32,29 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         }
     };
 
-    if matches!(app.right_panel, RightPanelView::OpenDom { .. })
-        && let Some(live) = app.live_note.as_ref()
-    {
-        let left_panels = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
-            .split(left_area);
-        browser::render(frame, left_panels[0], app);
+    if app.is_focus_mode() {
         let live_focused = app.focus == Focus::LiveNote;
         let live_border = if !live_focused {
             ratatui::style::Style::default().fg(ratatui::style::Color::DarkGray)
         } else {
             ratatui::style::Style::default().fg(ratatui::style::Color::Cyan)
         };
-        editor::render_chapter_editor(frame, left_panels[1], live_border, live, live_focused, true);
+        if let Some(live) = app.live_note.as_ref() {
+            editor::render_chapter_editor(frame, left_area, live_border, live, live_focused, true);
+        } else {
+            let empty_note = ratatui::widgets::Paragraph::new("No chapter notes yet.")
+                .style(ratatui::style::Style::default().fg(ratatui::style::Color::DarkGray))
+                .block(
+                    ratatui::widgets::Block::default()
+                        .title(" Live Note ")
+                        .borders(ratatui::widgets::Borders::ALL)
+                        .border_style(live_border),
+                );
+            frame.render_widget(empty_note, left_area);
+        }
+        if app.show_floating_browser {
+            browser::render_floating(frame, left_area, app);
+        }
     } else {
         browser::render(frame, left_area, app);
     }

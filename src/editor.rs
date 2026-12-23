@@ -892,6 +892,37 @@ impl PdfAnnotateState {
         self.visual_anchor = None;
     }
 
+    /// Moves cursor into `[vp_y0, vp_y1]` (normalized `[0.0, 1.0]`) ONLY if the current
+    /// line is outside the visible viewport, keeping the exact last position otherwise.
+    pub fn ensure_cursor_in_viewport(&mut self, page: &PageBBoxes, vp_y0: f64, vp_y1: f64) {
+        if page.lines.is_empty() {
+            return;
+        }
+        self.clamp(page);
+        let cur = page.lines[self.line_idx].rect;
+        if cur.y1 >= vp_y0 && cur.y0 <= vp_y1 {
+            return;
+        }
+        if let Some((idx, _)) = page
+            .lines
+            .iter()
+            .enumerate()
+            .find(|(_, l)| l.rect.y1 >= vp_y0 && l.rect.y0 <= vp_y1)
+        {
+            self.line_idx = idx;
+            self.word_idx = 0;
+            self.visual_anchor = None;
+        } else if let Some((idx, _)) = page.lines.iter().enumerate().min_by(|(_, a), (_, b)| {
+            let da = (a.rect.y0 - vp_y0).abs();
+            let db = (b.rect.y0 - vp_y0).abs();
+            da.total_cmp(&db)
+        }) {
+            self.line_idx = idx;
+            self.word_idx = 0;
+            self.visual_anchor = None;
+        }
+    }
+
     pub fn clamp(&mut self, page: &PageBBoxes) {
         if page.lines.is_empty() {
             self.line_idx = 0;

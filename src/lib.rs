@@ -9,3 +9,4 @@ pub mod picker;
 pub mod remote;
 pub mod storage;
 pub mod ui;
+pub mod update;

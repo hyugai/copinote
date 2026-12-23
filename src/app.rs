@@ -13,7 +13,7 @@ use crate::command::{autocomplete_candidate, command_takes_args, handlers, sugge
 use crate::domain::chapter::{remove_underline_quote, remove_underline_references};
 use crate::domain::{
     ChapterSection, NormalizedRect, Underline, contains_underline_quote, format_underline_quote,
-    normalize_blockquote_text, resolve_chapter_page, slugify,
+    normalize_blockquote_text, resolve_chapter_page, slugify, strip_legacy_underline_link_lines,
 };
 use crate::editor::{
     ChapterEditor, DomEditor, EditorVisualKind, PdfAnnotateState, ProjectEditor, RightEditor,
@@ -849,7 +849,10 @@ pub struct App {
     pub right_panel: RightPanelView,
     pub right_scroll: usize,
     pub last_opened_chapter: Option<(String, String, String)>,
-    pub browser_locked: bool,
+    pub show_floating_browser: bool,
+    pub floating_cursor: usize,
+    pub floating_query: String,
+    pub floating_target: Focus,
     pub pending_delete: Option<PendingDelete>,
     pub expanded_projects: HashSet<String>,
     pub expanded_notes: HashSet<(String, String)>,
@@ -906,7 +909,10 @@ impl App {
             right_panel: RightPanelView::Hidden,
             right_scroll: 0,
             last_opened_chapter: None,
-            browser_locked: false,
+            show_floating_browser: false,
+            floating_cursor: 0,
+            floating_query: String::new(),
+            floating_target: Focus::RightPanel,
             pending_delete: None,
             expanded_projects: HashSet::new(),
             expanded_notes: HashSet::new(),
@@ -985,6 +991,19 @@ impl App {
             ProtocolType::Iterm2 => "iTerm2",
             ProtocolType::Halfblocks => "Halfblocks",
         }
+    }
+
+    /// Drops the decoded full-page `composited_image` buffer while idle in read-only mode,
+    /// leaving the already-encoded viewport frame on screen. Reloads automatically on scroll/zoom.
+    pub fn release_idle_composited_image(&mut self) -> bool {
+        let Some(viewer) = self.pdf_viewer.as_mut() else {
+            return false;
+        };
+        if viewer.annotate.active || viewer.composited_image.is_none() {
+            return false;
+        }
+        viewer.composited_image = None;
+        true
     }
 
     /// Rebuilds the viewport image (`FastSixel` for Sixel, `Protocol` otherwise)
@@ -1397,6 +1416,17 @@ impl App {
             viewer.last_slice_key = None;
             if let Some(page) = viewer.current_bboxes.as_ref() {
                 viewer.annotate.clamp(page);
+                if viewer.max_scroll_px > 0
+                    && let Some(img) = viewer.composited_image.as_ref()
+                    && img.height() > 0
+                {
+                    let img_h = img.height();
+                    let vp_h = img_h.saturating_sub(viewer.max_scroll_px);
+                    let scroll = viewer.scroll_px.min(viewer.max_scroll_px);
+                    let vp_y0 = scroll as f64 / img_h as f64;
+                    let vp_y1 = scroll.saturating_add(vp_h) as f64 / img_h as f64;
+                    viewer.annotate.ensure_cursor_in_viewport(page, vp_y0, vp_y1);
+                }
             }
         }
         self.right_panel = RightPanelView::OpenDom {
@@ -2252,6 +2282,16 @@ impl App {
             return (0, empty_report);
         };
 
+        // Strip legacy `> — [p.<n>](copinote://ul/<id>)` lines from existing chapter `.md` files.
+        for rel in &dom.chapters {
+            if let Ok(md) = self.repo.load_chapter(project_slug, dom_slug, rel) {
+                let (cleaned, removed) = strip_legacy_underline_link_lines(&md);
+                if removed > 0 {
+                    let _ = self.repo.save_chapter(project_slug, dom_slug, rel, &cleaned);
+                }
+            }
+        }
+
         let mut dirty = false;
         let mut chapters_by_page = Vec::new();
         for ul in &annotations.underlines {
@@ -2590,6 +2630,9 @@ impl App {
             project_slug: project_slug.to_owned(),
             dom_slug: dom.slug.clone(),
         };
+        self.show_floating_browser = false;
+        self.floating_cursor = 0;
+        self.floating_query.clear();
         self.sync_live_note();
         if let Some(live) = self.live_note.as_ref()
             && !live.dom_slug.is_empty()
@@ -2641,12 +2684,34 @@ impl App {
 
         let base = match image::open(&png_path) {
             Ok(img) => img,
-            Err(err) => {
-                viewer.last_error = Some(format!("Failed to decode {}: {err}", png_path.display()));
-                viewer.composited_image = None;
-                viewer.protocol = None;
-                viewer.protocol_key = None;
-                return;
+            Err(first_err) => {
+                // Self-heal a corrupted/truncated cached PNG (e.g., from an earlier crash or race).
+                let _ = std::fs::remove_file(&png_path);
+                let retry_result = get_or_render_page(
+                    self.pdf_backend.as_ref(),
+                    &viewer.pdf_path,
+                    &viewer.cache_dir,
+                    viewer.current_page,
+                    viewer.dpi,
+                )
+                .map_err(|e| e.to_string())
+                .and_then(|retry_path| {
+                    image::open(&retry_path)
+                        .map_err(|e| format!("Failed to decode {}: {e}", retry_path.display()))
+                });
+                match retry_result {
+                    Ok(img) => img,
+                    Err(_) => {
+                        viewer.last_error = Some(format!(
+                            "Failed to decode {}: {first_err}",
+                            png_path.display()
+                        ));
+                        viewer.composited_image = None;
+                        viewer.protocol = None;
+                        viewer.protocol_key = None;
+                        return;
+                    }
+                }
             }
         };
 
@@ -2674,19 +2739,28 @@ impl App {
             let (sel_rects, _) = viewer.annotate.selection_rects_and_quote(page_bboxes);
             if !sel_rects.is_empty() {
                 let mut rgba = composited.into_rgba8();
-                let mut y_min_sum = 1.0f64;
-                let mut y_max_sum = 0.0f64;
                 for rect in sel_rects {
-                    y_min_sum = y_min_sum.min(rect.y0);
-                    y_max_sum = y_max_sum.max(rect.y1);
                     draw_highlight_rect(&mut rgba, rect, Rgba([0, 190, 255, 80]));
                 }
-                if viewer.max_scroll_px > 0 {
-                    let mid_y = ((y_min_sum + y_max_sum) * 0.5) * rgba.height() as f64;
-                    let half_vp = rgba.height().saturating_sub(viewer.max_scroll_px) as f64 * 0.5;
-                    viewer.scroll_px = (mid_y - half_vp)
-                        .round()
-                        .clamp(0.0, viewer.max_scroll_px as f64) as u32;
+                // Only scroll minimally if the active cursor line is outside the visible viewport,
+                // rather than re-centering on the full selection midpoint (which jumps to the top).
+                if viewer.max_scroll_px > 0
+                    && let Some(cur_line) = page_bboxes.lines.get(viewer.annotate.line_idx)
+                {
+                    let img_h = rgba.height() as f64;
+                    let vp_h = rgba.height().saturating_sub(viewer.max_scroll_px) as f64;
+                    let cur_y0 = cur_line.rect.y0 * img_h;
+                    let cur_y1 = cur_line.rect.y1 * img_h;
+                    let scroll = viewer.scroll_px.min(viewer.max_scroll_px) as f64;
+                    if cur_y0 < scroll {
+                        viewer.scroll_px =
+                            cur_y0.floor().clamp(0.0, viewer.max_scroll_px as f64) as u32;
+                    } else if cur_y1 > scroll + vp_h {
+                        viewer.scroll_px = (cur_y1 - vp_h)
+                            .ceil()
+                            .clamp(0.0, viewer.max_scroll_px as f64)
+                            as u32;
+                    }
                 }
                 composited = DynamicImage::ImageRgba8(rgba);
             }
@@ -2837,6 +2911,11 @@ impl App {
     }
 
     pub fn pdf_goto_page(&mut self, page: usize) {
+        self.pdf_goto_page_with_pos(page, false);
+    }
+
+    /// Navigates to `page`, landing at the bottom (`at_end = true`) or top (`at_end = false`).
+    pub fn pdf_goto_page_with_pos(&mut self, page: usize, at_end: bool) {
         let (changed, needs_bboxes) = {
             let Some(viewer) = self.pdf_viewer.as_mut() else {
                 return;
@@ -2844,8 +2923,13 @@ impl App {
             let clamped = page.clamp(1, viewer.page_count.max(1));
             if clamped != viewer.current_page {
                 viewer.current_page = clamped;
-                viewer.scroll_px = 0;
-                viewer.text_scroll = 0;
+                if at_end {
+                    viewer.scroll_px = u32::MAX;
+                    viewer.text_scroll = usize::MAX;
+                } else {
+                    viewer.scroll_px = 0;
+                    viewer.text_scroll = 0;
+                }
                 viewer.current_bboxes = None;
                 viewer.annotate.reset_cursor();
                 (
@@ -2859,6 +2943,18 @@ impl App {
         if changed {
             if needs_bboxes {
                 self.ensure_current_page_bboxes();
+                if at_end
+                    && let Some(viewer) = self.pdf_viewer.as_mut()
+                    && viewer.annotate.active
+                    && let Some(page_bboxes) = viewer.current_bboxes.as_ref()
+                    && !page_bboxes.lines.is_empty()
+                {
+                    viewer.annotate.line_idx = page_bboxes.lines.len() - 1;
+                    viewer.annotate.word_idx = page_bboxes.lines[viewer.annotate.line_idx]
+                        .words
+                        .len()
+                        .saturating_sub(1);
+                }
             }
             self.reload_pdf_page_image();
         }
@@ -3003,7 +3099,9 @@ impl App {
         self.right_panel = RightPanelView::Hidden;
         self.live_note = None;
         self.last_opened_chapter = None;
-        self.browser_locked = false;
+        self.show_floating_browser = false;
+        self.floating_cursor = 0;
+        self.floating_query.clear();
         if let Some(viewer) = self.pdf_viewer.as_mut() {
             viewer.annotate.active = false;
             viewer.pending_annotations = None;
@@ -3526,18 +3624,18 @@ impl App {
                         PdfDisplayMode::Text => {
                             if viewer.text_scroll > 0 {
                                 viewer.text_scroll = viewer.text_scroll.saturating_sub(count);
-                            } else {
+                            } else if viewer.current_page > 1 {
                                 let target = viewer.current_page.saturating_sub(1);
-                                self.pdf_goto_page(target);
+                                self.pdf_goto_page_with_pos(target, true);
                             }
                         }
                         PdfDisplayMode::Image => {
                             if viewer.scroll_px > 0 {
                                 let step = PDF_SCROLL_STEP_PX.saturating_mul(count as u32);
                                 viewer.scroll_px = viewer.scroll_px.saturating_sub(step);
-                            } else {
+                            } else if viewer.current_page > 1 {
                                 let target = viewer.current_page.saturating_sub(1);
-                                self.pdf_goto_page(target);
+                                self.pdf_goto_page_with_pos(target, true);
                             }
                         }
                     }
@@ -3702,7 +3800,7 @@ impl App {
             } => {
                 if from_enter {
                     self.open_chapter_in_pdf(&project_slug, &dom_slug, &rel_path, &display_name);
-                    self.browser_locked = true;
+                    self.show_floating_browser = false;
                     self.focus = Focus::RightPanel;
                 }
             }
@@ -4197,6 +4295,12 @@ impl App {
             }
         }
 
+        // Route keys to floating chapter Browser popup when open in Focus Mode.
+        if self.is_focus_mode() && self.show_floating_browser && self.focus == Focus::Browser {
+            self.handle_floating_browser_key(key);
+            return;
+        }
+
         // Route keys to left-panel Live Note editor when focused.
         if self.focus == Focus::LiveNote
             && matches!(self.right_panel, RightPanelView::OpenDom { .. })
@@ -4257,11 +4361,15 @@ impl App {
                 self.count_buffer.clear();
                 if self.pending_f {
                     self.pending_f = false;
-                    self.fuzzy_input.clear();
-                    self.fuzzy_cursor = 0;
-                    self.fuzzy_selected = 0;
-                    self.global_search_only = false;
-                    self.mode = Mode::FuzzySearch;
+                    if self.is_focus_mode() {
+                        self.open_floating_browser();
+                    } else {
+                        self.fuzzy_input.clear();
+                        self.fuzzy_cursor = 0;
+                        self.fuzzy_selected = 0;
+                        self.global_search_only = false;
+                        self.mode = Mode::FuzzySearch;
+                    }
                 } else {
                     self.pending_f = true;
                 }
@@ -4307,7 +4415,9 @@ impl App {
                     && matches!(self.right_panel, RightPanelView::OpenDom { .. })
                     && let Some(current) = self.pdf_viewer.as_ref().map(|v| v.current_page)
                 {
-                    self.pdf_goto_page(current.saturating_sub(count));
+                    if current > 1 {
+                        self.pdf_goto_page_with_pos(current.saturating_sub(count), true);
+                    }
                 } else {
                     self.move_up(count);
                 }
@@ -4341,7 +4451,9 @@ impl App {
                     && matches!(self.right_panel, RightPanelView::OpenDom { .. })
                     && let Some(current) = self.pdf_viewer.as_ref().map(|v| v.current_page)
                 {
-                    self.pdf_goto_page(current.saturating_sub(count));
+                    if current > 1 {
+                        self.pdf_goto_page_with_pos(current.saturating_sub(count), true);
+                    }
                 } else {
                     self.move_up(count);
                 }
@@ -4401,7 +4513,13 @@ impl App {
                 self.pending_g = false;
                 self.pending_f = false;
                 self.count_buffer.clear();
-                self.request_quit();
+                if self.is_focus_mode() {
+                    if !self.show_floating_browser {
+                        self.close_right_panel();
+                    }
+                } else if self.focus == Focus::Browser {
+                    self.request_quit();
+                }
             }
             KeyCode::Char('g') => {
                 self.pending_f = false;
@@ -4490,29 +4608,26 @@ impl App {
                 self.pending_g = false;
                 self.pending_f = false;
                 self.count_buffer.clear();
-                if self.has_right_panel() {
-                    let has_live = matches!(self.right_panel, RightPanelView::OpenDom { .. })
-                        && self.live_note.is_some();
-                    if self.browser_locked && has_live {
-                        self.focus = match self.focus {
-                            Focus::RightPanel => Focus::LiveNote,
-                            _ => Focus::RightPanel,
+                if self.is_focus_mode() {
+                    self.show_floating_browser = false;
+                    self.focus = match self.focus {
+                        Focus::RightPanel => Focus::LiveNote,
+                        _ => Focus::RightPanel,
+                    };
+                } else if self.has_right_panel() {
+                    let mut next = self.focus.next();
+                    for _ in 0..3 {
+                        let visible = match next {
+                            Focus::Browser => true,
+                            Focus::LiveNote => false,
+                            Focus::RightPanel => self.has_right_panel(),
                         };
-                    } else {
-                        let mut next = self.focus.next();
-                        for _ in 0..3 {
-                            let visible = match next {
-                                Focus::Browser => !self.browser_locked,
-                                Focus::LiveNote => has_live,
-                                Focus::RightPanel => self.has_right_panel(),
-                            };
-                            if visible {
-                                break;
-                            }
-                            next = next.next();
+                        if visible {
+                            break;
                         }
-                        self.focus = next;
+                        next = next.next();
                     }
+                    self.focus = next;
                 } else {
                     self.focus = Focus::Browser;
                 }
@@ -4527,9 +4642,9 @@ impl App {
                 self.pending_d = false;
                 self.count_buffer.clear();
                 if !had_pending {
-                    if self.browser_locked && self.focus != Focus::Browser {
-                        self.browser_locked = false;
-                        self.focus = Focus::Browser;
+                    if self.show_floating_browser {
+                        self.show_floating_browser = false;
+                        self.focus = Focus::RightPanel;
                     } else if self.has_right_panel() {
                         self.close_right_panel();
                     }
@@ -4793,17 +4908,199 @@ impl App {
         }
     }
 
+    /// Returns `true` when Focus Mode is active (a PDF is open in the right panel).
+    pub fn is_focus_mode(&self) -> bool {
+        matches!(self.right_panel, RightPanelView::OpenDom { .. })
+    }
+
+    /// Returns the open PDF's chapter notes (fuzzy-filtered and ranked by `floating_query`
+    /// when non-empty) for the floating Browser window in Focus Mode.
+    pub fn floating_pdf_chapter_nodes(&self) -> (String, Vec<BrowserNode>) {
+        let RightPanelView::OpenDom {
+            project_slug,
+            dom_slug,
+        } = &self.right_panel
+        else {
+            return (String::new(), Vec::new());
+        };
+        let Ok(dom) = self.repo.load_dom(project_slug, dom_slug) else {
+            return (dom_slug.clone(), Vec::new());
+        };
+        let query = self.floating_query.trim();
+        if query.is_empty() {
+            let nodes = dom
+                .chapters
+                .into_iter()
+                .map(|rel_path| {
+                    let display_name = rel_path
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(&rel_path)
+                        .to_owned();
+                    BrowserNode {
+                        depth: 0,
+                        expandable: false,
+                        expanded: false,
+                        entity: EntityRef::Chapter {
+                            project_slug: project_slug.clone(),
+                            dom_slug: dom_slug.clone(),
+                            rel_path,
+                            display_name,
+                        },
+                    }
+                })
+                .collect();
+            return (dom.title, nodes);
+        }
+
+        let mut scored: Vec<(usize, BrowserNode)> = dom
+            .chapters
+            .into_iter()
+            .filter_map(|rel_path| {
+                let display_name = rel_path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&rel_path)
+                    .to_owned();
+                let score = fuzzy_score(query, &display_name, &dom.title)?;
+                Some((
+                    score,
+                    BrowserNode {
+                        depth: 0,
+                        expandable: false,
+                        expanded: false,
+                        entity: EntityRef::Chapter {
+                            project_slug: project_slug.clone(),
+                            dom_slug: dom_slug.clone(),
+                            rel_path,
+                            display_name,
+                        },
+                    },
+                ))
+            })
+            .collect();
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.entity.display_name().cmp(b.1.entity.display_name()))
+        });
+        let nodes = scored.into_iter().map(|(_, n)| n).collect();
+        (dom.title, nodes)
+    }
+
+    /// Opens the floating chapter Browser window in Focus Mode with fuzzy finding active.
+    pub fn open_floating_browser(&mut self) {
+        if !self.is_focus_mode() {
+            return;
+        }
+        self.floating_query.clear();
+        self.floating_target = match self.focus {
+            Focus::LiveNote => Focus::LiveNote,
+            _ => Focus::RightPanel,
+        };
+        let (_, nodes) = self.floating_pdf_chapter_nodes();
+        if let Some(active_rel) = self.live_note.as_ref().map(|n| n.rel_path.as_str())
+            && let Some(idx) = nodes.iter().position(|n| {
+                matches!(&n.entity, EntityRef::Chapter { rel_path, .. } if rel_path == active_rel)
+            })
+        {
+            self.floating_cursor = idx;
+        } else {
+            self.floating_cursor = 0;
+        }
+        self.pending_g = false;
+        self.pending_f = false;
+        self.count_buffer.clear();
+        self.show_floating_browser = true;
+        self.focus = Focus::Browser;
+    }
+
+    fn handle_floating_browser_key(&mut self, key: KeyEvent) {
+        let (_, nodes) = self.floating_pdf_chapter_nodes();
+        match key.code {
+            KeyCode::Down | KeyCode::Tab => {
+                if !nodes.is_empty() {
+                    let cur = self.floating_cursor.min(nodes.len() - 1);
+                    self.floating_cursor = (cur + 1) % nodes.len();
+                }
+            }
+            KeyCode::Up | KeyCode::BackTab => {
+                if !nodes.is_empty() {
+                    let cur = self.floating_cursor.min(nodes.len() - 1);
+                    self.floating_cursor = (cur + nodes.len() - 1) % nodes.len();
+                }
+            }
+            KeyCode::Backspace => {
+                self.floating_query.pop();
+                self.floating_cursor = 0;
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.floating_query.push(c);
+                self.floating_cursor = 0;
+            }
+            KeyCode::Enter => {
+                let target = self.floating_target;
+                let idx = self.floating_cursor.min(nodes.len().saturating_sub(1));
+                if let Some(node) = nodes.get(idx)
+                    && let EntityRef::Chapter {
+                        project_slug,
+                        dom_slug,
+                        rel_path,
+                        display_name,
+                    } = node.entity.clone()
+                {
+                    if target == Focus::LiveNote {
+                        // Opened from left column (`Live Note`): switch only the note,
+                        // leaving the right-panel PDF page unchanged.
+                        if let Ok(ch_content) =
+                            self.repo.load_chapter(&project_slug, &dom_slug, &rel_path)
+                        {
+                            self.live_note = Some(ChapterEditor::new(
+                                project_slug.clone(),
+                                dom_slug.clone(),
+                                rel_path.clone(),
+                                &ch_content,
+                            ));
+                        }
+                        self.last_opened_chapter =
+                            Some((project_slug.clone(), dom_slug.clone(), rel_path.clone()));
+                        self.select_chapter(&project_slug, &dom_slug, &rel_path);
+                    } else {
+                        self.open_chapter_in_pdf(
+                            &project_slug,
+                            &dom_slug,
+                            &rel_path,
+                            &display_name,
+                        );
+                        self.select_chapter(&project_slug, &dom_slug, &rel_path);
+                    }
+                }
+                self.floating_query.clear();
+                self.show_floating_browser = false;
+                self.focus = target;
+            }
+            KeyCode::Esc => {
+                let target = self.floating_target;
+                self.floating_query.clear();
+                self.show_floating_browser = false;
+                self.focus = target;
+            }
+            _ => {}
+        }
+    }
+
     fn handle_live_note_key(&mut self, key: KeyEvent) {
         let Some(mut ch) = self.live_note.take() else {
             return;
         };
 
-        // Live Note during /open is strictly read-only: j/k (and Up/Down) movement only.
+        // Live Note during /open is strictly read-only: j/k (and Up/Down) movement,
+        // `ff` opens the floating chapter Browser, `Tab` switches to PDF, `Esc` exits Focus Mode.
         match key.code {
             KeyCode::Char('/') => {
                 ch.pending_g = false;
                 ch.pending_d = false;
                 ch.count_buffer.clear();
+                self.pending_f = false;
                 self.command_input = "/".to_owned();
                 self.command_cursor = 1;
                 self.history_index = None;
@@ -4813,45 +5110,77 @@ impl App {
                 ch.pending_g = false;
                 ch.pending_d = false;
                 ch.count_buffer.clear();
+                self.pending_f = false;
                 self.command_input = ":".to_owned();
                 self.command_cursor = 1;
                 self.history_index = None;
                 self.mode = Mode::Command;
             }
+            KeyCode::Char('f') => {
+                ch.pending_g = false;
+                ch.pending_d = false;
+                ch.count_buffer.clear();
+                if self.pending_f {
+                    self.pending_f = false;
+                    self.live_note = Some(ch);
+                    self.open_floating_browser();
+                    return;
+                } else {
+                    self.pending_f = true;
+                }
+            }
             KeyCode::Tab => {
                 ch.pending_g = false;
                 ch.pending_d = false;
                 ch.count_buffer.clear();
+                self.pending_f = false;
                 self.focus = Focus::RightPanel;
             }
             KeyCode::Char(d) if d.is_ascii_digit() => {
+                self.pending_f = false;
                 if d != '0' || !ch.count_buffer.is_empty() {
                     ch.count_buffer.push(d);
                 }
             }
             KeyCode::Char('j') | KeyCode::Down => {
+                self.pending_f = false;
                 let n = ch.take_count();
                 ch.move_down(n);
             }
             KeyCode::Char('k') | KeyCode::Up => {
+                self.pending_f = false;
                 let n = ch.take_count();
                 ch.move_up(n);
             }
-            KeyCode::Esc => {
-                let had_pending =
-                    ch.pending_g || ch.pending_d || !ch.count_buffer.is_empty();
+            KeyCode::Char('q') => {
                 ch.pending_g = false;
                 ch.pending_d = false;
                 ch.count_buffer.clear();
-                if !had_pending && self.browser_locked {
-                    self.browser_locked = false;
-                    self.focus = Focus::Browser;
+                self.pending_f = false;
+                self.live_note = Some(ch);
+                self.close_right_panel();
+                return;
+            }
+            KeyCode::Esc => {
+                let had_pending = ch.pending_g
+                    || ch.pending_d
+                    || self.pending_f
+                    || !ch.count_buffer.is_empty();
+                ch.pending_g = false;
+                ch.pending_d = false;
+                ch.count_buffer.clear();
+                self.pending_f = false;
+                if !had_pending {
+                    self.live_note = Some(ch);
+                    self.close_right_panel();
+                    return;
                 }
             }
             _ => {
                 ch.pending_g = false;
                 ch.pending_d = false;
                 ch.count_buffer.clear();
+                self.pending_f = false;
             }
         }
 
@@ -5364,6 +5693,7 @@ impl App {
                 self.cite_active_underline_to_chapter();
                 true
             }
+            KeyCode::Char('q') => true,
             _ => false,
         }
     }

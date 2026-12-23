@@ -196,9 +196,10 @@ fn enter_on_chapter_locks_browser_tab_toggles_live_and_pdf_esc_returns_to_browse
     app.reload_tree().unwrap();
     app.select_chapter("project-01", &dom.slug, &ch.rel_path);
 
-    // Enter on chapter opens PDF, locks browser, and focuses PDF viewer (RightPanel).
+    // Enter on chapter enters Focus Mode (Live Note full left + PDF full right, floating browser hidden).
     app.handle_key_event(key(KeyCode::Enter));
-    assert!(app.browser_locked);
+    assert!(app.is_focus_mode());
+    assert!(!app.show_floating_browser);
     assert!(app.has_right_panel());
     assert_eq!(app.focus, Focus::RightPanel);
 
@@ -210,23 +211,33 @@ fn enter_on_chapter_locks_browser_tab_toggles_live_and_pdf_esc_returns_to_browse
     app.handle_key_event(key(KeyCode::Tab));
     assert_eq!(app.focus, Focus::LiveNote);
 
-    // Esc from LiveNote unlocks browser and focuses Browser while keeping PDF open.
-    app.handle_key_event(key(KeyCode::Esc));
-    assert!(!app.browser_locked);
+    // `ff` from LiveNote opens the floating chapter Browser window scoped to the open PDF.
+    app.handle_key_event(key(KeyCode::Char('f')));
+    app.handle_key_event(key(KeyCode::Char('f')));
+    assert!(app.show_floating_browser);
     assert_eq!(app.focus, Focus::Browser);
+    assert_eq!(app.mode, Mode::Normal);
+
+    // Esc inside floating browser closes the popup and restores the column that opened it (`LiveNote`).
+    app.handle_key_event(key(KeyCode::Esc));
+    assert!(!app.show_floating_browser);
+    assert_eq!(app.focus, Focus::LiveNote);
     assert!(app.has_right_panel());
 
-    // Enter again -> Esc from RightPanel also unlocks and returns to Browser.
-    app.select_chapter("project-01", &dom.slug, &ch.rel_path);
-    app.handle_key_event(key(KeyCode::Enter));
-    assert!(app.browser_locked);
+    // Tab to RightPanel, then `ff` opens the floating browser; Enter selects chapter & returns to RightPanel.
+    app.handle_key_event(key(KeyCode::Tab));
     assert_eq!(app.focus, Focus::RightPanel);
-    app.handle_key_event(key(KeyCode::Esc));
-    assert!(!app.browser_locked);
-    assert_eq!(app.focus, Focus::Browser);
-    assert!(app.has_right_panel());
+    app.handle_key_event(key(KeyCode::Char('f')));
+    app.handle_key_event(key(KeyCode::Char('f')));
+    assert!(app.show_floating_browser);
+    app.handle_key_event(key(KeyCode::Enter));
+    assert!(!app.show_floating_browser);
+    assert_eq!(app.focus, Focus::RightPanel);
+    assert!(app.is_focus_mode());
 
-    // Second Esc from unlocked Browser closes the right panel.
+    // Esc in Focus Mode (when floating browser is closed) exits Focus Mode back to full Browser.
     app.handle_key_event(key(KeyCode::Esc));
     assert!(!app.has_right_panel());
+    assert!(!app.show_floating_browser);
+    assert_eq!(app.focus, Focus::Browser);
 }

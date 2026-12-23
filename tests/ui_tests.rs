@@ -593,3 +593,114 @@ fn slash_during_edit_opens_global_note_search_and_jumps_to_line() {
     assert_eq!(ch.col, 2);
     assert_eq!(ch.search_query, "needle");
 }
+
+#[test]
+fn focus_mode_shows_full_height_live_note_and_ff_floating_pdf_browser() {
+    let dir = TempDir::new().unwrap();
+    let repo = Repository::init(Config::for_repo_root(dir.path())).unwrap();
+    repo.create_project("Books", "").unwrap();
+    repo.create_project("OtherProject", "").unwrap();
+    repo.create_note("otherproject", None, "Secret Note").unwrap();
+
+    let pdf_a = dir.path().join("alpha.pdf");
+    std::fs::write(&pdf_a, b"%PDF-1.4 stub").unwrap();
+    let dom_a = repo
+        .create_dom_from_pdf("books", "Alpha", &pdf_a, 3)
+        .unwrap();
+    let ch1 = repo.create_chapter("books", &dom_a.slug, "First").unwrap();
+    let ch2 = repo.create_chapter("books", &dom_a.slug, "Second").unwrap();
+
+    let pdf_b = dir.path().join("beta.pdf");
+    std::fs::write(&pdf_b, b"%PDF-1.4 stub").unwrap();
+    let dom_b = repo.create_dom_from_pdf("books", "Beta", &pdf_b, 2).unwrap();
+    repo.create_chapter("books", &dom_b.slug, "Unrelated")
+        .unwrap();
+
+    let mut app = App::new(repo).unwrap();
+    app.expand_dom("books", &dom_a.slug);
+    app.reload_tree().unwrap();
+    app.select_chapter("books", &dom_a.slug, &ch1.rel_path);
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+    let mut terminal = Terminal::new(TestBackend::new(110, 26)).unwrap();
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    let screen = buffer_text(&terminal);
+    // Focus mode: Live Note fills left column, no docked Browser split visible.
+    assert!(app.is_focus_mode());
+    assert!(!app.show_floating_browser);
+    assert!(!screen.contains("Browser (Normal)"));
+    assert!(!screen.contains("Chapters — Alpha"));
+
+    // Press `ff` -> floating Browser opens showing ONLY Alpha's chapters.
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    let popup_screen = buffer_text(&terminal);
+    assert!(app.show_floating_browser);
+    assert!(popup_screen.contains("Chapters — Alpha"));
+    assert!(popup_screen.contains("first"));
+    assert!(popup_screen.contains("second"));
+    assert!(!popup_screen.contains("unrelated"));
+    assert!(!popup_screen.contains("secret-note"));
+    assert!(!popup_screen.contains("OtherProject"));
+    // Floating popup must stay strictly within the left 40% column (never overlap right PDF panel).
+    let buf = terminal.backend().buffer();
+    let left_limit = (110u16 * 40) / 100;
+    let popup_right = (0..110u16)
+        .filter(|&x| (0..26u16).any(|y| buf[(x, y)].symbol() == "┐"))
+        .find(|&x| x > 0 && x < 109)
+        .unwrap_or(0);
+    assert!(
+        popup_right < left_limit,
+        "expected floating popup right edge ({popup_right}) strictly inside left panel (< {left_limit})"
+    );
+
+    // Type fuzzy query inside floating Browser -> filters to matching chapter only.
+    for ch in "sec".chars() {
+        app.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    let filtered_screen = buffer_text(&terminal);
+    assert!(filtered_screen.contains("> sec"));
+    assert!(filtered_screen.contains("(1/1)"));
+    assert!(filtered_screen.contains("second"));
+    let (_, filtered_nodes) = app.floating_pdf_chapter_nodes();
+    assert_eq!(filtered_nodes.len(), 1);
+    assert_eq!(filtered_nodes[0].entity.display_name(), "second.md");
+
+    // Press Enter -> switches Live Note to second chapter and closes popup.
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(!app.show_floating_browser);
+    assert!(app.floating_query.is_empty());
+    assert_eq!(
+        app.live_note.as_ref().map(|n| n.rel_path.as_str()),
+        Some(ch2.rel_path.as_str())
+    );
+
+    // Put chapter 2 on page 3, then press `ff` from LEFT column (`LiveNote`):
+    // selecting chapter 1 must change ONLY the Live Note and leave PDF page at 3.
+    repo_update_page(&app, "books", &dom_a.slug, &ch2.rel_path, 3);
+    app.pdf_goto_page(3);
+    assert_eq!(app.pdf_viewer.as_ref().unwrap().current_page, 3);
+    app.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(app.focus, copinote::app::Focus::LiveNote);
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    for ch in "fir".chars() {
+        app.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.focus, copinote::app::Focus::LiveNote);
+    assert_eq!(
+        app.live_note.as_ref().map(|n| n.rel_path.as_str()),
+        Some(ch1.rel_path.as_str())
+    );
+    assert_eq!(app.pdf_viewer.as_ref().unwrap().current_page, 3);
+}
+
+fn repo_update_page(app: &App, project: &str, dom: &str, rel_path: &str, page: usize) {
+    let md = format!("---\npage: {page}\n---\n\n# Note\n");
+    app.repo()
+        .save_chapter(project, dom, rel_path, &md)
+        .unwrap();
+}

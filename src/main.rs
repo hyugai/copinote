@@ -1,7 +1,7 @@
 use std::env;
 use std::io;
 use std::panic;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::cursor::SetCursorStyle;
 use crossterm::event::{self, Event, KeyEventKind};
@@ -40,6 +40,9 @@ fn desired_cursor_shape(app: &App) -> CursorShape {
     match app.mode {
         Mode::Command | Mode::FuzzySearch => CursorShape::Bar,
         Mode::Visual | Mode::VisualBlock => CursorShape::Block,
+        Mode::Normal if app.show_floating_browser && app.focus == Focus::Browser => {
+            CursorShape::Bar
+        }
         Mode::Normal if app.focus == Focus::LiveNote => CursorShape::Default,
         Mode::Normal
             if app.focus == Focus::RightPanel
@@ -116,8 +119,24 @@ fn main() -> anyhow::Result<()> {
                 );
                 return Ok(());
             }
+            "clean" => {
+                let (files, bytes) =
+                    copinote::pdf::cache::clear_all_rendered_page_pngs(&config.projects_dir());
+                let mb = bytes as f64 / (1024.0 * 1024.0);
+                println!("Cleaned {files} cached PDF page image(s) ({mb:.1} MB).");
+                return Ok(());
+            }
+            "update" => {
+                if env::args().nth(2).is_some() {
+                    anyhow::bail!("`copinote update` does not accept extra arguments.");
+                }
+                copinote::update::run_update().map_err(|e| anyhow::anyhow!(e))?;
+                return Ok(());
+            }
             other => {
-                anyhow::bail!("Unknown subcommand: {other} (expected login, logout, or sync)");
+                anyhow::bail!(
+                    "Unknown subcommand: {other} (expected login, logout, sync, clean, or update)"
+                );
             }
         }
     }
@@ -172,7 +191,10 @@ fn main() -> anyhow::Result<()> {
     app.set_picker(picker);
 
     let mut current_shape = CursorShape::Default;
+    let mut prev_overlay = false;
     let mut needs_redraw = true;
+    let mut last_activity = Instant::now();
+    const IDLE_IMAGE_RELEASE: Duration = Duration::from_secs(30);
 
     let run_result = (|| -> anyhow::Result<()> {
         loop {
@@ -182,8 +204,19 @@ fn main() -> anyhow::Result<()> {
             if app.poll_sync_status() {
                 needs_redraw = true;
             }
+            if last_activity.elapsed() >= IDLE_IMAGE_RELEASE {
+                app.release_idle_composited_image();
+            }
 
             if needs_redraw {
+                let has_overlay = app.show_floating_browser
+                    || matches!(app.mode, Mode::Help | Mode::ConfirmQuit | Mode::FuzzySearch);
+                if prev_overlay && !has_overlay {
+                    // Force Ratatui to re-emit Sixel/Kitty sequences after any popup closes.
+                    terminal.clear()?;
+                }
+                prev_overlay = has_overlay;
+
                 let next_shape = desired_cursor_shape(&app);
                 if next_shape != current_shape {
                     execute!(terminal.backend_mut(), next_shape.to_crossterm())?;
@@ -201,6 +234,7 @@ fn main() -> anyhow::Result<()> {
                 loop {
                     match event::read()? {
                         Event::Key(key) if key.kind == KeyEventKind::Press => {
+                            last_activity = Instant::now();
                             app.handle_key_event(key);
                             needs_redraw = true;
                             if app.should_quit {
@@ -208,6 +242,7 @@ fn main() -> anyhow::Result<()> {
                             }
                         }
                         Event::Resize(_, _) => {
+                            last_activity = Instant::now();
                             needs_redraw = true;
                         }
                         _ => {}

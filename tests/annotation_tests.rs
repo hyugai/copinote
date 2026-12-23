@@ -557,9 +557,7 @@ fn open_pdf_shows_live_note_with_normal_insert_and_i_enters_pdf_insert_mode() {
     app.handle_key_event(key(KeyCode::Esc));
     assert!(!app.pdf_viewer.as_ref().unwrap().annotate.active);
 
-    // Tab cycles RightPanel -> Browser -> LiveNote -> RightPanel.
-    app.handle_key_event(key(KeyCode::Tab));
-    assert_eq!(app.focus, Focus::Browser);
+    // In Focus Mode, Tab switches directly between RightPanel and LiveNote.
     app.handle_key_event(key(KeyCode::Tab));
     assert_eq!(app.focus, Focus::LiveNote);
 
@@ -718,4 +716,75 @@ fn pdf_visual_d_undoes_overlapping_annotations_staged_and_persisted() {
         .unwrap();
     assert!(!ch_after.contains("> Consensus requires"));
     assert!(ch_after.contains(&format!("> {kept_quote}")));
+}
+
+#[test]
+fn pdf_annotate_keeps_cursor_in_viewport_instead_of_jumping_to_top() {
+    use copinote::editor::PdfAnnotateState;
+    use copinote::pdf::{LineBox, PageBBoxes, WordBox};
+
+    let page = PageBBoxes {
+        page: 1,
+        width_pt: 100.0,
+        height_pt: 400.0,
+        lines: vec![
+            LineBox {
+                rect: NormalizedRect::new(0.1, 0.05, 0.8, 0.10).unwrap(),
+                words: vec![WordBox {
+                    text: "Top".to_owned(),
+                    rect: NormalizedRect::new(0.1, 0.05, 0.4, 0.10).unwrap(),
+                }],
+            },
+            LineBox {
+                rect: NormalizedRect::new(0.1, 0.45, 0.8, 0.50).unwrap(),
+                words: vec![
+                    WordBox {
+                        text: "Middle".to_owned(),
+                        rect: NormalizedRect::new(0.1, 0.45, 0.4, 0.50).unwrap(),
+                    },
+                    WordBox {
+                        text: "Word".to_owned(),
+                        rect: NormalizedRect::new(0.45, 0.45, 0.8, 0.50).unwrap(),
+                    },
+                ],
+            },
+            LineBox {
+                rect: NormalizedRect::new(0.1, 0.80, 0.8, 0.85).unwrap(),
+                words: vec![WordBox {
+                    text: "Bottom".to_owned(),
+                    rect: NormalizedRect::new(0.1, 0.80, 0.4, 0.85).unwrap(),
+                }],
+            },
+        ],
+    };
+
+    // Cursor at top (0, 0), scrolled to bottom [0.7, 1.0] -> snaps to line 2 ("Bottom").
+    let mut state = PdfAnnotateState::default();
+    state.ensure_cursor_in_viewport(&page, 0.7, 1.0);
+    assert_eq!((state.line_idx, state.word_idx), (2, 0));
+
+    // Cursor already visible at (1, 1) inside [0.3, 0.7] -> stays untouched!
+    state.line_idx = 1;
+    state.word_idx = 1;
+    state.ensure_cursor_in_viewport(&page, 0.3, 0.7);
+    assert_eq!((state.line_idx, state.word_idx), (1, 1));
+
+    // Entering PDF annotate mode (`i`) while scrolled down does not yank `scroll_px` to top.
+    let (dir, mut app) = setup_mock_app();
+    execute_raw(&mut app, "/project Read");
+    let pdf_path = dir.path().join("paper.pdf");
+    fs::write(&pdf_path, b"%PDF-1.4 mock").unwrap();
+    execute_raw(&mut app, &format!("/open {}", pdf_path.display()));
+    {
+        let viewer = app.pdf_viewer.as_mut().unwrap();
+        viewer.max_scroll_px = 180;
+        viewer.scroll_px = 160;
+        viewer.current_bboxes = Some(page);
+    }
+    app.focus = Focus::RightPanel;
+    app.handle_key_event(key(KeyCode::Char('i')));
+    let viewer = app.pdf_viewer.as_ref().unwrap();
+    assert!(viewer.annotate.active);
+    assert!(viewer.scroll_px > 0, "scroll_px should not jump back to 0");
+    assert_eq!(viewer.annotate.line_idx, 2);
 }

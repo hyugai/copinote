@@ -1,10 +1,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use crate::error::PdfError;
 use crate::pdf::{OutlineEntry, PageBBoxes, PdfBackend, PdfResult};
 
 pub const DEFAULT_RENDER_DPI: u16 = 200;
+/// Maximum total size of rendered `page-*.png` files kept per DOM `.cache/`.
+pub const DEFAULT_MAX_DOM_PNG_CACHE_BYTES: u64 = 50 * 1024 * 1024;
 
 pub fn page_png_path(cache_dir: &Path, page: usize, dpi: u16) -> PathBuf {
     cache_dir.join(format!("page-{page}-{dpi}.png"))
@@ -127,6 +130,8 @@ pub fn get_or_extract_page_bboxes(
 }
 
 /// Returns the cached PNG path for `(page, dpi)`, rendering via `backend` if missing.
+/// Evicts the oldest rendered `page-*.png` files when the DOM cache exceeds
+/// `DEFAULT_MAX_DOM_PNG_CACHE_BYTES`.
 pub fn get_or_render_page(
     backend: &dyn PdfBackend,
     pdf_path: &Path,
@@ -142,7 +147,9 @@ pub fn get_or_render_page(
         path: cache_dir.to_path_buf(),
         source,
     })?;
-    backend.render_page(pdf_path, page, dpi, &png_path)
+    let rendered = backend.render_page(pdf_path, page, dpi, &png_path)?;
+    let _ = evict_png_cache_to_limit(cache_dir, DEFAULT_MAX_DOM_PNG_CACHE_BYTES, Some(&rendered));
+    Ok(rendered)
 }
 
 /// Loads cached bounding boxes from `.cache/bboxes.json`, extracting via `backend` if missing.
@@ -175,19 +182,102 @@ pub fn get_or_extract_bboxes(
     Ok(pages)
 }
 
+fn is_rendered_page_png(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.starts_with("page-") && name.ends_with(".png"))
+}
+
+fn remove_page_pngs(cache_dir: &Path) -> (usize, u64) {
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return (0, 0);
+    };
+    let mut removed_files = 0usize;
+    let mut reclaimed_bytes = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if is_rendered_page_png(&path) {
+            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if fs::remove_file(&path).is_ok() {
+                removed_files += 1;
+                reclaimed_bytes += len;
+            }
+        }
+    }
+    (removed_files, reclaimed_bytes)
+}
+
+/// Evicts oldest rendered `page-*.png` files inside `cache_dir` until total size is
+/// `<= max_bytes`, skipping `protect` if provided. Preserves `outline.json` and `bboxes/`.
+pub fn evict_png_cache_to_limit(cache_dir: &Path, max_bytes: u64, protect: Option<&Path>) -> u64 {
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return 0;
+    };
+    let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total_bytes = 0u64;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !is_rendered_page_png(&path) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let len = meta.len();
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        total_bytes += len;
+        files.push((path, len, modified));
+    }
+
+    if total_bytes <= max_bytes {
+        return 0;
+    }
+
+    files.sort_by_key(|(_, _, modified)| *modified);
+    let mut reclaimed = 0u64;
+    for (path, len, _) in files {
+        if total_bytes <= max_bytes {
+            break;
+        }
+        if protect.is_some_and(|p| p == path.as_path()) {
+            continue;
+        }
+        if fs::remove_file(&path).is_ok() {
+            total_bytes = total_bytes.saturating_sub(len);
+            reclaimed += len;
+        }
+    }
+    reclaimed
+}
+
 /// Removes cached rendered `page-*.png` images inside `.cache/`, preserving
 /// `.cache/outline.json` and `.cache/bboxes/`.
 pub fn clear_rendered_page_pngs(cache_dir: &Path) {
-    let Ok(entries) = fs::read_dir(cache_dir) else {
-        return;
+    let _ = remove_page_pngs(cache_dir);
+}
+
+/// Removes regeneratable `page-*.png` caches across all DOMs under `projects_dir`,
+/// preserving PDFs, annotations, outlines, bboxes, and Markdown notes.
+pub fn clear_all_rendered_page_pngs(projects_dir: &Path) -> (usize, u64) {
+    let Ok(projects) = fs::read_dir(projects_dir) else {
+        return (0, 0);
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if let Some(name) = path.file_name().and_then(|n| n.to_str())
-            && name.starts_with("page-")
-            && name.ends_with(".png")
-        {
-            let _ = fs::remove_file(&path);
+    let mut total_files = 0usize;
+    let mut total_bytes = 0u64;
+    for project in projects.flatten() {
+        let doms_dir = project.path().join(crate::config::DOMS_DIR_NAME);
+        let Ok(doms) = fs::read_dir(doms_dir) else {
+            continue;
+        };
+        for dom in doms.flatten() {
+            let cache_dir = dom.path().join(crate::config::CACHE_DIR_NAME);
+            if cache_dir.is_dir() {
+                let (files, bytes) = remove_page_pngs(&cache_dir);
+                total_files += files;
+                total_bytes += bytes;
+            }
         }
     }
+    (total_files, total_bytes)
 }

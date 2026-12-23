@@ -1,6 +1,6 @@
 # AGENTS
 - do NOT modify this file
-- export implementation changes/updates to `implementation.md`
+- export implementation updates to `implementation.md`
 - always propose plan/fixes and wait for explicit approval
 
 # expected features
@@ -106,11 +106,21 @@
                 - pdf
                     - underline
 
-- when press Enter on a chapter inside browser, the browser should be blocked. Tab only switches between live preview and pdf viewer, Esc will help focus back to only the browser
+- focus mode
+    - triggered when a pdf is open
+    - left column is live note
+    - right column is opened pdf
+    - the browser is now a floating window
+        - triggered by ff, closed by Esc
+            - ff triggers fuzzy finding
+                - if the focus column is left, only note is changed, otherwise chapter
+        - contain notes of that pdf only
 
 - /edit enter modes for that entity
     - Vim Normal
     - Vim Insert
+
+- use `copinote update` to update the app
 
 # expected techstack
 - TUI

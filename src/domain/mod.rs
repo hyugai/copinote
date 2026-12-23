@@ -10,6 +10,7 @@ pub use chapter::{
     extract_paragraphs, extract_underline_links, format_chapter_rel_path, format_underline_quote,
     normalize_blockquote_text, parse_chapter_frontmatter_page, parse_chapter_index,
     parse_legacy_chapter_rename, remove_underline_quote, resolve_chapter_page,
+    strip_legacy_underline_link_lines,
 };
 pub use dom::Dom;
 pub use note::{Note, derive_note_title, note_child_dir_rel};
