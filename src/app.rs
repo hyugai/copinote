@@ -4645,7 +4645,7 @@ impl App {
                     if self.show_floating_browser {
                         self.show_floating_browser = false;
                         self.focus = Focus::RightPanel;
-                    } else if self.has_right_panel() {
+                    } else if self.has_right_panel() && !self.is_focus_mode() {
                         self.close_right_panel();
                     }
                 }
@@ -5094,7 +5094,7 @@ impl App {
         };
 
         // Live Note during /open is strictly read-only: j/k (and Up/Down) movement,
-        // `ff` opens the floating chapter Browser, `Tab` switches to PDF, `Esc` exits Focus Mode.
+        // `ff` opens the floating chapter Browser, `Tab` switches to PDF, `q` exits Focus Mode.
         match key.code {
             KeyCode::Char('/') => {
                 ch.pending_g = false;
@@ -5162,19 +5162,10 @@ impl App {
                 return;
             }
             KeyCode::Esc => {
-                let had_pending = ch.pending_g
-                    || ch.pending_d
-                    || self.pending_f
-                    || !ch.count_buffer.is_empty();
                 ch.pending_g = false;
                 ch.pending_d = false;
                 ch.count_buffer.clear();
                 self.pending_f = false;
-                if !had_pending {
-                    self.live_note = Some(ch);
-                    self.close_right_panel();
-                    return;
-                }
             }
             _ => {
                 ch.pending_g = false;

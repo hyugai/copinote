@@ -235,8 +235,22 @@ fn enter_on_chapter_locks_browser_tab_toggles_live_and_pdf_esc_returns_to_browse
     assert_eq!(app.focus, Focus::RightPanel);
     assert!(app.is_focus_mode());
 
-    // Esc in Focus Mode (when floating browser is closed) exits Focus Mode back to full Browser.
+    // Esc in Focus Mode (when floating browser is closed) does NOT exit Focus Mode.
     app.handle_key_event(key(KeyCode::Esc));
+    assert!(app.is_focus_mode());
+    assert!(app.has_right_panel());
+    assert_eq!(app.focus, Focus::RightPanel);
+
+    app.handle_key_event(key(KeyCode::Tab));
+    assert_eq!(app.focus, Focus::LiveNote);
+    app.handle_key_event(key(KeyCode::Esc));
+    assert!(app.is_focus_mode());
+    assert!(app.has_right_panel());
+    assert_eq!(app.focus, Focus::LiveNote);
+
+    // Only `q` exits Focus Mode back to full Browser.
+    app.handle_key_event(key(KeyCode::Char('q')));
+    assert!(!app.should_quit);
     assert!(!app.has_right_panel());
     assert!(!app.show_floating_browser);
     assert_eq!(app.focus, Focus::Browser);

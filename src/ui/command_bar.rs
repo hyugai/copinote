@@ -124,12 +124,17 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
             Mode::Normal if is_editing && chapter_visual.is_some() => {
                 "  |  h/j/k/l 0/$ gg/G  y: yank  d/x: del  o: swap  Esc: normal"
             }
-            Mode::Normal if is_live_note => "  |  j/k: scroll  ff: chapters  Tab: panel  q/Esc: exit  /: cmd",
+            Mode::Normal if is_live_note => {
+                "  |  j/k: scroll  ff: chapters  Tab: panel  q: exit  /: cmd"
+            }
             Mode::Normal if is_editing => {
                 "  |  i/a/o: insert  v/Ctrl+Q: visual  f/F: search  :w/:q/:wq  Esc: browser"
             }
             Mode::Normal if is_annotating => {
                 "  |  h/j/k/l: span  v: visual  u: underline  d: undo  c: cite  Esc: read-only"
+            }
+            Mode::Normal if app.is_focus_mode() => {
+                "  |  j/k: scroll  Up/Dn: page  +/-: zoom  t: text  i: annotate  ff: chapters  Tab: panel  q: exit"
             }
             Mode::Normal if app.has_right_panel() => {
                 "  |  j/k: move  h/l: fold  v/Ctrl+Q: visual  Tab: panel  Esc: close  /: cmd"

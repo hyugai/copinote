@@ -145,7 +145,7 @@ src/
 | **Browser Normal** | `/` / `:` / `q` | Command mode / Ex mode / **Quit app** (prompts if dirty) |
 | **Focus Mode (`Live Note` ↔ `PDF`)** | `Tab` | Toggle strictly `LiveNote ↔ RightPanel` |
 | **Focus Mode** | `ff` | Open column-aware fuzzy chapter Browser anchored inside left column (`LiveNote`: swaps only Live Note; `RightPanel`: jumps PDF + Live Note; `Esc` restores target column) |
-| **Focus Mode** | `q` / `Esc` | Exit Focus Mode back to full Browser (does not exit app) |
+| **Focus Mode** | `q` | Exit Focus Mode back to full Browser (sole exit key; `Esc` only clears pending keys, closes `ff` popup, or leaves PDF `INSERT`) |
 | **PDF Read-Only** | `j`/`k` (counts), `Up`/`Down`, `+`/`-`, `t`, `i` | Scroll (backward jump lands at bottom of prev page), prev/next page, zoom, Image/Text toggle, enter PDF `INSERT` (annotate) mode |
 | **PDF Annotate (`INSERT`)** | `h`/`j`/`k`/`l`, `w`/`b`, `v`, `u`, `d`, `c`, `Esc` | Move span cursor (kept in viewport, not jumped to top), visual select, underline (staged, red), undo overlapping in visual mode, cite to chapter, return to read-only (`q` ignored) |
 | **Chapter/Note `/edit`** | `i`/`a`/`o`, `w`/`b`, `v`/`Ctrl+q`, `dd`/`dw`/`D`, `y`/`p`/`P` | Vim editing, soft-wrapped quotes, relative gutter |

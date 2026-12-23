@@ -396,18 +396,24 @@ fn q_exits_focus_mode_first_and_only_exits_app_from_browser_normal() {
     app.expand_dom("study", &dom.slug);
     app.reload_tree().unwrap();
 
-    // 1) In Focus Mode focused on PDF viewer: `q` exits Focus Mode (does NOT exit app).
+    // 1) In Focus Mode focused on PDF viewer: Esc does NOT exit; `q` exits Focus Mode (not app).
     app.open_chapter_in_pdf("study", &dom.slug, &ch.rel_path, "One");
     app.focus = Focus::RightPanel;
+    assert!(app.is_focus_mode());
+    app.handle_key_event(key(KeyCode::Esc));
+    assert!(!app.should_quit);
     assert!(app.is_focus_mode());
     app.handle_key_event(key(KeyCode::Char('q')));
     assert!(!app.should_quit);
     assert!(!app.is_focus_mode());
     assert_eq!(app.focus, Focus::Browser);
 
-    // 2) In Focus Mode focused on Live Note: `q` exits Focus Mode (does NOT exit app).
+    // 2) In Focus Mode focused on Live Note: Esc does NOT exit; `q` exits Focus Mode (not app).
     app.open_chapter_in_pdf("study", &dom.slug, &ch.rel_path, "One");
     app.focus = Focus::LiveNote;
+    app.handle_key_event(key(KeyCode::Esc));
+    assert!(!app.should_quit);
+    assert!(app.is_focus_mode());
     app.handle_key_event(key(KeyCode::Char('q')));
     assert!(!app.should_quit);
     assert!(!app.is_focus_mode());
