@@ -767,8 +767,8 @@ fn editing_note_in_focus_mode_stays_in_left_column_and_keeps_pdf_open() {
     assert!(app.is_focus_mode());
     assert!(!app.is_editing_in_focus_mode());
 
-    // Run /edit from Live Note -> stays in Focus Mode (PDF stays on right), Vim editor on left.
-    execute_raw(&mut app, "/edit");
+    // Press `i` from Live Note -> stays in Focus Mode (PDF stays on right), Vim editor on left.
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
     assert!(app.is_focus_mode());
     assert!(app.is_editing_in_focus_mode());
     assert!(matches!(

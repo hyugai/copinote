@@ -141,13 +141,13 @@ fn command_mode_project_chapter_edit_del_and_quit() {
     assert_eq!(app.command_history, vec!["/project Systems".to_owned()]);
 
     // `/edit` is restricted to notes and PDFs (rejects Project).
-    execute_raw(&mut app, "/edit");
+    app.handle_key_event(key(KeyCode::Char('i')));
     assert!(app.active_editor.is_none());
     assert_eq!(app.focus, Focus::Browser);
 
     // Create a note and verify /edit opens it in RightPanel; Tab returns focus to Browser.
     execute_raw(&mut app, "/note Scratch");
-    execute_raw(&mut app, "/edit");
+    app.handle_key_event(key(KeyCode::Char('i')));
     assert_eq!(app.focus, Focus::RightPanel);
     assert_eq!(app.right_panel, RightPanelView::Edit);
     assert!(matches!(app.active_editor, Some(RightEditor::Note(_))));
@@ -257,7 +257,7 @@ fn pdf_command_external_picker_outcomes() {
     assert_eq!(app.right_panel, RightPanelView::Hidden);
 
     // /edit on unopened PDF opens the PDF directly (into annotate mode or scanned notice).
-    execute_raw(&mut app, "/edit");
+    app.handle_key_event(key(KeyCode::Char('i')));
     assert!(matches!(app.right_panel, RightPanelView::OpenDom { .. }));
     assert!(app.active_editor.is_none());
     app.force_close_right_panel();
@@ -295,7 +295,7 @@ fn dirty_editor_prompts_before_quit() {
     let (_dir, mut app) = setup_app();
     execute_raw(&mut app, "/project Notes");
     execute_raw(&mut app, "/note Scratch");
-    execute_raw(&mut app, "/edit");
+    app.handle_key_event(key(KeyCode::Char('i')));
     app.handle_key_event(key(KeyCode::Char('o')));
     app.handle_key_event(key(KeyCode::Char('!'))); // Make note dirty.
     app.handle_key_event(key(KeyCode::Esc));
@@ -328,7 +328,7 @@ fn ex_commands_w_q_qbang_and_wq() {
     let (_dir, mut app) = setup_app();
     execute_raw(&mut app, "/project Alpha");
     execute_raw(&mut app, "/note Draft");
-    execute_raw(&mut app, "/edit");
+    app.handle_key_event(key(KeyCode::Char('i')));
     app.handle_key_event(key(KeyCode::Char('o')));
     app.handle_key_event(key(KeyCode::Char('!')));
     app.handle_key_event(key(KeyCode::Esc));
@@ -349,7 +349,7 @@ fn ex_commands_w_q_qbang_and_wq() {
         .contains('!'));
 
     // :wq saves and closes editor.
-    execute_raw(&mut app, "/edit");
+    app.handle_key_event(key(KeyCode::Char('i')));
     app.handle_key_event(key(KeyCode::Char('o')));
     app.handle_key_event(key(KeyCode::Char('?')));
     app.handle_key_event(key(KeyCode::Esc));
@@ -454,13 +454,13 @@ fn exiting_note_or_chapter_edit_restores_last_opened_chapter_or_attached_pdf() {
 
     // Case 1: No prior /open -> /edit standalone note -> :q closes to Hidden.
     app.select_note("study", "notes/scratch.md");
-    execute_raw(&mut app, "/edit");
+    app.handle_key_event(key(KeyCode::Char('i')));
     execute_raw(&mut app, ":q");
     assert_eq!(app.right_panel, RightPanelView::Hidden);
 
     // Case 2: No prior /open -> /edit chapter note directly -> :wq opens attached chapter PDF.
     app.select_chapter("study", &dom.slug, &ch2.rel_path);
-    execute_raw(&mut app, "/edit");
+    app.handle_key_event(key(KeyCode::Char('i')));
     app.handle_key_event(key(KeyCode::Char('o')));
     app.handle_key_event(key(KeyCode::Char('!')));
     app.handle_key_event(key(KeyCode::Esc));
@@ -487,7 +487,7 @@ fn exiting_note_or_chapter_edit_restores_last_opened_chapter_or_attached_pdf() {
     app.open_chapter_in_pdf("study", &dom.slug, &ch1.rel_path, "One");
     app.focus = Focus::Browser;
     app.select_note("study", "notes/scratch.md");
-    execute_raw(&mut app, "/edit");
+    app.handle_key_event(key(KeyCode::Char('i')));
     execute_raw(&mut app, ":q");
     assert!(matches!(
         &app.right_panel,

@@ -1390,7 +1390,7 @@ impl App {
             EntityRef::Project { .. } | EntityRef::Dom { .. } => {
                 self.set_status(
                     StatusLevel::Error,
-                    "/edit is effective for notes and PDFs",
+                    "i (edit) is effective for notes and PDFs",
                 );
             }
             EntityRef::Note {
@@ -4975,6 +4975,12 @@ impl App {
                     self.enter_pdf_annotate_mode(project_slug, dom_slug);
                 }
             }
+            KeyCode::Char('i') if self.focus == Focus::Browser => {
+                self.pending_g = false;
+                self.pending_f = false;
+                self.count_buffer.clear();
+                self.edit_selected_entity();
+            }
             KeyCode::Tab => {
                 self.pending_g = false;
                 self.pending_f = false;
@@ -5615,6 +5621,15 @@ impl App {
                 } else {
                     self.pending_f = true;
                 }
+            }
+            KeyCode::Char('i') => {
+                ch.pending_g = false;
+                ch.pending_d = false;
+                ch.count_buffer.clear();
+                self.pending_f = false;
+                self.live_note = Some(ch);
+                self.edit_selected_entity();
+                return;
             }
             KeyCode::Tab => {
                 ch.pending_g = false;

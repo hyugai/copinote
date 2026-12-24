@@ -126,7 +126,7 @@ fn universal_edit_project_dom_and_chapter_editors() {
     execute_raw(&mut app, "/project Systems");
 
     // 1) /edit is restricted to notes and PDFs (rejects Project).
-    execute_raw(&mut app, "/edit");
+    app.handle_key_event(key(KeyCode::Char('i')));
     assert!(app.active_editor.is_none());
     assert!(app
         .status
@@ -143,7 +143,7 @@ fn universal_edit_project_dom_and_chapter_editors() {
         .repo()
         .note_path("systems", "notes/overview/details.md")
         .exists());
-    execute_raw(&mut app, "/edit");
+    app.handle_key_event(key(KeyCode::Char('i')));
     assert!(matches!(app.active_editor, Some(RightEditor::Note(_))));
     app.handle_key_event(key(KeyCode::Char('o')));
     for ch in "Nested note body".chars() {
@@ -171,7 +171,7 @@ fn universal_edit_project_dom_and_chapter_editors() {
     // 2) Edit Chapter note: inline Vim editor (o + insert + Esc + :w; Ctrl-s no longer saves).
     app.focus = Focus::Browser;
     app.select_chapter("systems", "raft", "chapters/intro.md");
-    execute_raw(&mut app, "/edit");
+    app.handle_key_event(key(KeyCode::Char('i')));
     assert!(matches!(app.active_editor, Some(RightEditor::Chapter(_))));
     app.handle_key_event(key(KeyCode::Char('o')));
     for ch in "Hello note".chars() {
@@ -207,7 +207,7 @@ fn pdf_annotate_underline_cite_two_way_jump_and_delete_strips_link() {
     // Select PDF node and enter /edit (PDF annotate mode).
     app.focus = Focus::Browser;
     app.select_pdf("reading", "paper");
-    execute_raw(&mut app, "/edit");
+    app.handle_key_event(key(KeyCode::Char('i')));
     assert!(app.pdf_viewer.as_ref().unwrap().annotate.active);
 
     // Move to page 2, select "Consensus requires", underline with 'u'.
@@ -285,7 +285,7 @@ fn pdf_annotate_underline_cite_two_way_jump_and_delete_strips_link() {
     assert_eq!(app.pdf_viewer.as_ref().unwrap().current_page, 1);
     app.focus = Focus::Browser;
     app.select_chapter("reading", "paper", "chapters/paper.md");
-    execute_raw(&mut app, "/edit");
+    app.handle_key_event(key(KeyCode::Char('i')));
     app.handle_key_event(key(KeyCode::Char('G'))); // Last line has the quote.
     app.handle_key_event(key(KeyCode::Enter));
     assert!(matches!(app.right_panel, RightPanelView::OpenDom { .. }));
@@ -347,7 +347,7 @@ fn edit_on_closed_pdf_or_focused_pdf_viewer_enters_annotate_mode() {
     app.focus = Focus::Browser;
     app.select_pdf("docs", &dom.slug);
     assert_eq!(app.right_panel, RightPanelView::Hidden);
-    execute_raw(&mut app, "/edit");
+    app.handle_key_event(key(KeyCode::Char('i')));
     assert!(matches!(app.right_panel, RightPanelView::OpenDom { .. }));
     assert!(app.active_editor.is_none());
     assert!(app.pdf_viewer.as_ref().unwrap().annotate.active);
@@ -367,7 +367,7 @@ fn edit_on_closed_pdf_or_focused_pdf_viewer_enters_annotate_mode() {
     //    must annotate the open PDF rather than opening the Chapter Markdown editor.
     app.select_chapter("docs", &dom.slug, "chapters/intro.md");
     app.focus = Focus::RightPanel;
-    execute_raw(&mut app, "/edit");
+    app.handle_key_event(key(KeyCode::Char('i')));
     assert!(matches!(app.right_panel, RightPanelView::OpenDom { .. }));
     assert!(app.active_editor.is_none());
     assert!(app.pdf_viewer.as_ref().unwrap().annotate.active);
@@ -375,7 +375,7 @@ fn edit_on_closed_pdf_or_focused_pdf_viewer_enters_annotate_mode() {
     // 3) Focus Browser on Chapter `.md` row and run `/edit` -> opens Chapter Markdown editor.
     app.focus = Focus::Browser;
     app.select_chapter("docs", &dom.slug, "chapters/intro.md");
-    execute_raw(&mut app, "/edit");
+    app.handle_key_event(key(KeyCode::Char('i')));
     assert!(matches!(app.active_editor, Some(RightEditor::Chapter(_))));
 }
 
@@ -394,7 +394,7 @@ fn chapter_editor_w_and_b_word_motions_wrap_and_support_counts() {
         .unwrap();
     app.focus = Focus::Browser;
     app.select_chapter("docs", "guide", "chapters/notes.md");
-    execute_raw(&mut app, "/edit");
+    app.handle_key_event(key(KeyCode::Char('i')));
 
     let pos = |app: &App| match app.active_editor.as_ref().unwrap() {
         RightEditor::Chapter(ch) => (ch.row, ch.col),
@@ -508,7 +508,7 @@ fn refresh_targets_focused_chapter_editor_and_reloads_clean_buffer() {
     app.reload_tree().unwrap();
     app.focus = Focus::Browser;
     app.select_chapter("alpha", "paper", "chapters/paper.md");
-    execute_raw(&mut app, "/edit");
+    app.handle_key_event(key(KeyCode::Char('i')));
     app.select_project("other");
     app.focus = Focus::RightPanel; // Focused inside ChapterEditor, not Browser!
 
@@ -570,7 +570,7 @@ fn open_pdf_shows_live_note_with_normal_insert_and_i_enters_pdf_insert_mode() {
     assert!(app.is_focus_mode());
 
     // Dirty PDF annotate: :q warns, :q! discards & exits annotate while keeping Focus Mode open.
-    execute_raw(&mut app, "/edit");
+    app.handle_key_event(key(KeyCode::Char('i')));
     app.pdf_viewer.as_mut().unwrap().dirty = true;
     execute_raw(&mut app, ":q");
     assert!(app.pdf_viewer.as_ref().unwrap().annotate.active);
@@ -598,22 +598,18 @@ fn open_pdf_shows_live_note_with_normal_insert_and_i_enters_pdf_insert_mode() {
     assert!(live_screen.contains("[NORMAL]"));
     assert!(!live_screen.contains("VIM NORMAL"));
 
-    app.handle_key_event(key(KeyCode::Char('i')));
-    assert!(!app.live_note.as_ref().unwrap().insert_mode);
     app.handle_key_event(key(KeyCode::Char('j')));
     assert_eq!(app.live_note.as_ref().unwrap().row, 1);
     app.handle_key_event(key(KeyCode::Char('k')));
     assert_eq!(app.live_note.as_ref().unwrap().row, 0);
-    // Non-j/k edit keys are ignored inside Live Note.
+    // Non-j/k edit keys are ignored inside read-only Live Note.
     app.handle_key_event(key(KeyCode::Char('d')));
     app.handle_key_event(key(KeyCode::Char('d')));
     assert!(!app.live_note.as_ref().unwrap().dirty);
 
-    // Edit via /edit -> VIM NORMAL / VIM INSERT badges work.
-    app.handle_key_event(key(KeyCode::Tab)); // Back to RightPanel
-    app.handle_key_event(key(KeyCode::Tab)); // Browser
-    app.select_chapter("study", "book", "chapters/book.md");
-    execute_raw(&mut app, "/edit");
+    // Pressing `i` in Live Note enters left-column VIM NORMAL; second `i` enters VIM INSERT.
+    app.handle_key_event(key(KeyCode::Char('i')));
+    assert!(app.is_editing_in_focus_mode());
     terminal
         .draw(|frame| copinote::ui::render(frame, &mut app))
         .unwrap();
@@ -832,7 +828,7 @@ fn gg_count_g_bottom_g_and_dollar_in_note_and_pdf_edit_modes() {
     // 1) Note editing (Normal & Visual): gg, <number>G, G, $.
     app.open_chapter_in_pdf("read", &dom.slug, &ch.rel_path, "notes");
     app.focus = Focus::LiveNote;
-    execute_raw(&mut app, "/edit");
+    app.handle_key_event(key(KeyCode::Char('i')));
     assert!(app.is_editing_in_focus_mode());
 
     let pos = |app: &App| match app.active_editor.as_ref().unwrap() {
@@ -889,7 +885,7 @@ fn gg_count_g_bottom_g_and_dollar_in_note_and_pdf_edit_modes() {
         ],
     };
     app.focus = Focus::RightPanel;
-    execute_raw(&mut app, "/edit");
+    app.handle_key_event(key(KeyCode::Char('i')));
     app.pdf_viewer.as_mut().unwrap().current_bboxes = Some(page);
 
     app.handle_key_event(key(KeyCode::Char('G')));

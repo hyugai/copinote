@@ -46,6 +46,7 @@
                 - note linked to a pdf
             - extract annotated texts that are existing or created by external softwares
         - /edit
+            - alias `i`
             - effective:
                 - note
                 - pdf

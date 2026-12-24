@@ -196,3 +196,10 @@ src/
   - Added `App::record_current_chapter_save_point()` (writes only when changed) called on chapter switch, floating browser note/chapter switch, DOM switch, Focus Mode exit / close, `:w` saves, and `request_quit()`.
   - Added `App::apply_chapter_save_point()` and wired restoration into `open_chapter_in_pdf()`, `open_dom_pdf()`, and floating browser note switching.
 - **Tests:** Added `chapter_save_points_round_trip_and_cleanup_on_delete` (`tests/storage_tests.rs`) and `focus_mode_ctrl_f_fuzzy_searches_entire_pdf_and_restores_chapter_save_points` (`tests/ui_tests.rs`).
+
+### `/edit` Command With `i` Alias
+
+- Restored `Command::Edit` / `/edit` in `src/command/mod.rs` (`COMMAND_SPECS`, `Command`, `parse_command`) and `src/command/handlers.rs`.
+- Kept `KeyCode::Char('i')` wired as an alias in `handle_normal_key()` (`Focus::Browser`), `handle_live_note_key()`, and read-only PDF viewer (`src/app.rs`) to call `edit_selected_entity()` (effective for notes, chapters, and PDFs; rejects projects/DOMs).
+- Updated UI hints and help text in `src/ui/command_bar.rs` and `src/ui/confirm.rs` to show both `/edit` and `i`.
+- Updated `tests/command_tests.rs` to verify `parse_command("/edit") == Ok(Command::Edit)` while keeping `i` coverage across `tests/annotation_tests.rs`, `tests/command_tests.rs`, and `tests/ui_tests.rs`.

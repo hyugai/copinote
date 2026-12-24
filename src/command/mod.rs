@@ -8,7 +8,7 @@ pub const COMMAND_SPECS: &[(&str, &str)] = &[
     ("pdf [start-dir]", "Open external file explorer to pick a PDF"),
     ("open [pdf-path]", "Open PDF in read-only view (creates/reuses DOM)"),
     ("refresh", "Sync & detect external PDF underlines/highlights"),
-    ("edit", "Edit selected note or PDF in right panel"),
+    ("edit", "Edit selected note or PDF (alias: i)"),
     ("chapter <title>", "Add a new chapter note to selected PDF"),
     ("del", "Delete selected entity (or active underline)"),
     ("help", "Toggle keybindings & command help"),

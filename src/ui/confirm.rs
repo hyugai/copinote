@@ -51,7 +51,7 @@ Normal Mode:\n  \
   j / k         Move down / up (scroll inside PDF)\n  \
   <n>j / <n>k   Count-prefixed movement\n  \
   Up / Down     Prev / next page (PDF viewer)\n  \
-  w / b         Next / prev word (Chapter /edit & PDF annotate)\n  \
+  w / b         Next / prev word (note editor & PDF annotate)\n  \
   gg / G        Jump to top / bottom\n  \
   +/- / t       Zoom / text (PDF viewer)\n  \
   l / Right     Expand node\n  \
@@ -59,7 +59,7 @@ Normal Mode:\n  \
   h             Collapse node or jump to parent\n  \
   v / Ctrl+q    Visual / Visual-Block (d/x: delete, o: swap)\n  \
   ff            Fuzzy search (Tab/S-Tab: move, Enter: jump)\n  \
-  i             Insert mode (note editor & PDF underline)\n  \
+  i             Edit selected note/PDF (or Insert inside Vim editor)\n  \
   Tab           Cycle focus (Browser -> Live Note -> PDF)\n  \
   /                 Enter Command mode\n  \
   :                 Ex command (:w, :q, :q!, :wq)\n  \
@@ -71,7 +71,7 @@ Commands:\n  \
   /pdf [start-dir]  Pick PDF and extract outline chapters\n  \
   /open [pdf-path]  Open selected PDF in right panel\n  \
   /refresh          Sync & detect external underlines/highlights\n  \
-  /edit             Edit selected note or PDF in right panel\n  \
+  /edit             Edit selected note or PDF (alias: i)\n  \
   /chapter <title>  Create chapter note in selected PDF\n  \
   /del              Delete selected entity (inline confirm)\n  \
   /help             Toggle this overlay\n\n\

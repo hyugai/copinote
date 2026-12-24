@@ -236,7 +236,7 @@ pub fn render_command_box(frame: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(Color::DarkGray),
             " Command ",
             Line::from(Span::styled(
-                "Press / for commands (/project, /pdf, /open, /refresh, /edit, /chapter, /del, /help), :w/:q/:wq, or q to quit",
+                "Press / for commands (/project, /pdf, /open, /refresh, /edit, /chapter, /del, /help), i to edit, :w/:q/:wq, or q to quit",
                 Style::default().fg(Color::DarkGray),
             )),
         ),

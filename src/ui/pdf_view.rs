@@ -57,7 +57,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 Some(if is_halfblocks {
                     "Text (Halfblocks) | t: image | COPINOTE_IMAGE_PROTOCOL=sixel".to_owned()
                 } else {
-                    format!("Text [{proto_label}] | j/k:scroll [/]:page t:image /edit:ul")
+                    format!("Text [{proto_label}] | j/k:scroll [/]:page t:image i:ul")
                 })
             } else if is_halfblocks {
                 Some("Halfblocks (low-res) | t: text | COPINOTE_IMAGE_PROTOCOL=sixel".to_owned())
