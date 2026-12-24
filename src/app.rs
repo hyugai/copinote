@@ -5379,10 +5379,11 @@ impl App {
                 self.mode = Mode::Normal;
             }
             KeyCode::Enter => {
-                if let Some(idx) = self.command_hint_idx {
+                if self.command_input.trim_start().starts_with("/project ") {
                     let candidates = self.project_inline_hint_candidates();
-                    if let Some(cand) = candidates.get(idx) {
-                        self.command_input = format!("/project {cand}");
+                    if !candidates.is_empty() {
+                        let idx = self.command_hint_idx.unwrap_or(0).min(candidates.len() - 1);
+                        self.command_input = format!("/project {}", candidates[idx]);
                         self.command_cursor = self.command_input.chars().count();
                         self.command_hint_idx = None;
                         return;

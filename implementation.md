@@ -247,3 +247,8 @@ src/
 - Highlighted item 1 (`idx = 0`) by default in the `Projects` popup (`src/ui/command_bar.rs`).
 - Updated `Tab` and `Shift-Tab` (`BackTab`) in `handle_command_key()` (`src/app.rs`) to cycle from `command_hint_idx.unwrap_or(0)` instead of `None` so the first `Tab` moves straight from item 1 to item 2.
 - Updated `project_command_inline_hint_tab_switches_and_enter_approves` in `tests/ui_tests.rs`.
+
+### `/project` `Enter` Approves Default-Highlighted Suggestion
+
+- Updated `handle_command_key()` (`KeyCode::Enter` in `src/app.rs`) so pressing `Enter` on `/project <arg>` when candidates are non-empty approves `candidates[command_hint_idx.unwrap_or(0)]` directly—matching the default-highlighted row in the `Projects` popup even before pressing `Tab`/`Shift-Tab`.
+- Extended `project_command_inline_hint_tab_switches_and_enter_approves` in `tests/ui_tests.rs` to verify immediate `Enter` approval of item 1 (`alpha/`).

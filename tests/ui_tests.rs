@@ -929,6 +929,18 @@ fn project_command_inline_hint_tab_switches_and_enter_approves() {
     assert!(!initial_screen.contains("<parent>/<child>"));
     assert!(!initial_screen.contains("<child>"));
 
+    // Enter immediately (without pressing Tab first) approves highlighted item 1 (`alpha/`).
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.mode, Mode::Command);
+    assert_eq!(app.command_input, "/project alpha/");
+    assert_eq!(app.command_hint_idx, None);
+
+    // Clear back to `/project ` and test Tab/Shift-Tab cycling.
+    for _ in 0.."alpha/".len() {
+        app.handle_key_event(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    }
+    assert_eq!(app.command_input, "/project ");
+
     // First Tab advances straight from item 1 (`alpha/`) to item 2 (`beta/`).
     app.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
     assert_eq!(app.command_hint_idx, Some(1));
