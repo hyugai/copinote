@@ -3,13 +3,13 @@ pub mod handlers;
 use thiserror::Error;
 
 pub const COMMAND_SPECS: &[(&str, &str)] = &[
-    ("project <name|parent/name>", "Create root or nested project"),
-    ("note <title>", "Create a note under project or selected note"),
-    ("pdf [start-dir]", "Open external file explorer to pick a PDF"),
-    ("open [pdf-path]", "Open PDF in read-only view (creates/reuses DOM)"),
+    ("project", "Create root or nested project"),
+    ("note", "Create a note under project or selected note"),
+    ("pdf", "Open external file explorer to pick a PDF"),
+    ("open", "Open PDF in read-only view (creates/reuses DOM)"),
     ("refresh", "Sync & detect external PDF underlines/highlights"),
     ("edit", "Edit selected note or PDF (alias: i)"),
-    ("chapter <title>", "Add a new chapter note to selected PDF"),
+    ("chapter", "Add a new chapter note to selected PDF"),
     ("del", "Delete selected entity (or active underline)"),
     ("help", "Toggle keybindings & command help"),
 ];
@@ -66,10 +66,7 @@ pub fn autocomplete_candidate(input: &str) -> Option<&'static str> {
 
 /// Returns whether the named command accepts arguments (used to append a trailing space).
 pub fn command_takes_args(cmd_name: &str) -> bool {
-    COMMAND_SPECS
-        .iter()
-        .find(|(usage, _)| usage.split_whitespace().next() == Some(cmd_name))
-        .is_some_and(|(usage, _)| usage.contains(' '))
+    matches!(cmd_name, "project" | "note" | "pdf" | "open" | "chapter")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

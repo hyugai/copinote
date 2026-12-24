@@ -921,18 +921,28 @@ fn project_command_inline_hint_tab_switches_and_enter_approves() {
 
     let mut terminal = Terminal::new(TestBackend::new(100, 16)).unwrap();
     terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
-    assert!(buffer_text(&terminal).contains("<name> or <parent>/<child>"));
+    let initial_screen = buffer_text(&terminal);
+    // Minimal popup and zero placeholders in inline suggestion.
+    assert!(initial_screen.contains("Projects"));
+    assert!(!initial_screen.contains("<name>"));
+    assert!(!initial_screen.contains("<parent>/<child>"));
+    assert!(!initial_screen.contains("<child>"));
 
-    // Tab cycles candidates (alpha/ -> beta/).
+    // Tab cycles forward (alpha/ -> beta/), Shift-Tab cycles backward (beta/ -> alpha/ -> beta/).
     app.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
     assert_eq!(app.command_hint_idx, Some(0));
     terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
-    assert!(buffer_text(&terminal).contains("alpha/"));
+    assert!(buffer_text(&terminal).contains("> alpha/"));
 
     app.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
     assert_eq!(app.command_hint_idx, Some(1));
     terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
-    assert!(buffer_text(&terminal).contains("beta/"));
+    assert!(buffer_text(&terminal).contains("> beta/"));
+
+    app.handle_key_event(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+    assert_eq!(app.command_hint_idx, Some(0));
+    app.handle_key_event(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+    assert_eq!(app.command_hint_idx, Some(1));
 
     // Enter approves the highlighted hint candidate (`beta/`) without running command yet.
     app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -949,7 +959,7 @@ fn project_command_inline_hint_tab_switches_and_enter_approves() {
     let created = app.repo().load_project("child").unwrap();
     assert_eq!(created.parent.as_deref(), Some("beta"));
 
-    // Mixed-case / display-name typing (with spaces) matches and renders Projects popup + inline hint.
+    // Mixed-case / display-name typing shows only the matching name (no `<child>` placeholder).
     app.repo().create_project("SR Quantum", "").unwrap();
     app.handle_key_event(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
     for c in "project SR Q".chars() {
@@ -957,10 +967,10 @@ fn project_command_inline_hint_tab_switches_and_enter_approves() {
     }
     terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
     let popup_screen = buffer_text(&terminal);
-    assert!(popup_screen.contains("Projects (Tab: cycle | Enter: pick)"));
+    assert!(popup_screen.contains(" Projects "));
     assert!(popup_screen.contains("sr-quantum/"));
-    assert!(popup_screen.contains("SR Quantum"));
-    assert!(popup_screen.contains("-> sr-quantum/<child>"));
+    assert!(popup_screen.contains("-> sr-quantum/"));
+    assert!(!popup_screen.contains("<child>"));
 
     // Tab highlights row 0 and Enter approves `/project sr-quantum/`.
     app.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));

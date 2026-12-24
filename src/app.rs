@@ -5454,13 +5454,24 @@ impl App {
                 if let Some((usage, _)) = suggestions.first() {
                     let cmd_word = usage.split_whitespace().next().unwrap_or("");
                     if !cmd_word.is_empty() {
-                        self.command_input = if usage.contains(' ') {
+                        self.command_input = if command_takes_args(cmd_word) {
                             format!("/{cmd_word} ")
                         } else {
                             format!("/{cmd_word}")
                         };
                         self.command_cursor = self.command_input.chars().count();
                         self.command_hint_idx = None;
+                    }
+                }
+            }
+            KeyCode::BackTab => {
+                if self.command_input.trim_start().starts_with("/project ") {
+                    let candidates = self.project_inline_hint_candidates();
+                    if !candidates.is_empty() {
+                        self.command_hint_idx = Some(match self.command_hint_idx {
+                            None => candidates.len() - 1,
+                            Some(i) => (i + candidates.len() - 1) % candidates.len(),
+                        });
                     }
                 }
             }

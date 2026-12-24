@@ -211,28 +211,22 @@ pub fn render_command_box(frame: &mut Frame, area: Rect, app: &App) {
                         .fg(Color::Cyan)
                         .add_modifier(Modifier::BOLD);
                     if let Some(rest) = case_insensitive_suffix(cand, arg) {
-                        spans.push(Span::styled(format!("{rest}<child>"), active_style));
+                        spans.push(Span::styled(rest.to_owned(), active_style));
                     } else {
-                        spans.push(Span::styled(format!("  -> {cand}<child>"), active_style));
+                        spans.push(Span::styled(format!(" -> {cand}"), active_style));
                     }
-                } else if arg.is_empty() {
-                    let hint = if !candidates.is_empty() {
-                        "<name> or <parent>/<child> (Tab: cycle)"
-                    } else {
-                        "<name> or <parent>/<child>"
-                    };
-                    spans.push(Span::styled(hint, Style::default().fg(Color::Gray)));
-                } else if arg.ends_with('/') {
-                    spans.push(Span::styled("<child>", Style::default().fg(Color::Gray)));
-                } else if let Some(first) = candidates.first() {
+                } else if !arg.is_empty()
+                    && !arg.ends_with('/')
+                    && let Some(first) = candidates.first()
+                {
                     if let Some(rest) = case_insensitive_suffix(first, arg) {
                         spans.push(Span::styled(
-                            format!("{rest}<child>"),
+                            rest.to_owned(),
                             Style::default().fg(Color::Gray),
                         ));
                     } else {
                         spans.push(Span::styled(
-                            format!("  -> {first}<child>"),
+                            format!(" -> {first}"),
                             Style::default().fg(Color::Gray),
                         ));
                     }
@@ -343,14 +337,20 @@ pub fn render_suggestions_popup(frame: &mut Frame, command_area: Rect, app: &App
         if command_area.y < height {
             return;
         }
-        let width = command_area.width.min(68);
+        let max_len = entries
+            .iter()
+            .take(max_rows)
+            .map(|(path, _)| path.chars().count())
+            .max()
+            .unwrap_or(8);
+        let width = ((max_len + 6) as u16).max(14).min(command_area.width);
         let popup_area = Rect::new(command_area.x, command_area.y - height, width, height);
         let active_idx = app.command_hint_idx;
         let items: Vec<ListItem> = entries
             .iter()
             .take(max_rows)
             .enumerate()
-            .map(|(idx, (path, name))| {
+            .map(|(idx, (path, _))| {
                 let is_active = active_idx == Some(idx);
                 let prefix = if is_active { "> " } else { "  " };
                 let item_style = if is_active {
@@ -366,12 +366,11 @@ pub fn render_suggestions_popup(frame: &mut Frame, command_area: Rect, app: &App
                             .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
-                        format!("{path:<24}"),
+                        path.clone(),
                         Style::default()
                             .fg(Color::Cyan)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(name.clone(), Style::default().fg(Color::Gray)),
                 ]))
                 .style(item_style)
             })
@@ -381,7 +380,7 @@ pub fn render_suggestions_popup(frame: &mut Frame, command_area: Rect, app: &App
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Cyan))
-                .title(" Projects (Tab: cycle | Enter: pick) "),
+                .title(" Projects "),
         );
         frame.render_widget(list, popup_area);
         return;
@@ -418,7 +417,7 @@ pub fn render_suggestions_popup(frame: &mut Frame, command_area: Rect, app: &App
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    format!("/{usage:<18}"),
+                    format!("/{usage:<10}"),
                     Style::default()
                         .fg(Color::Yellow)
                         .add_modifier(Modifier::BOLD),

@@ -6,7 +6,10 @@
 # expected features
 - hierarchical structure with below entities
     - project can be nested under another project
+        - pop-up window
+            - minimalism
         - inline suggestion
+            - show only the matching name (no placeholders)
             - Tab/Shift-Tab: moving backward/forward
 
     - project

@@ -229,3 +229,15 @@ src/
 - Updated `render_suggestions_popup()` (`src/ui/command_bar.rs`) to display a `Projects (Tab: cycle | Enter: pick)` popup listing matching parent projects (`> <slug>/  <Name>`) while typing `/project <arg>`.
 - Added `case_insensitive_suffix()` in `src/ui/command_bar.rs` with higher-contrast `Color::Gray` passive hints and bold `Color::Cyan` active hints (showing `-> <slug>/<child>` when typing by display name with spaces).
 - Extended `project_command_inline_hint_tab_switches_and_enter_approves` in `tests/ui_tests.rs`.
+
+### Minimalist `/project` Popup, No Placeholders & `Shift-Tab` Cycling
+
+- Minimalized the `Projects` popup in `render_suggestions_popup()` (`src/ui/command_bar.rs`): title `" Projects "`, compact width fitted to the longest slug path, and slug-only rows (`> <slug>/`).
+- Removed all placeholder text (`<name>`, `<parent>/<child>`, `<child>`, `(Tab: cycle)`) from `render_command_box()` so inline suggestions show only the matching name suffix (or ` -> <slug>/`).
+- Added `KeyCode::BackTab` (`Shift-Tab`) reverse cycling in `handle_command_key()` (`src/app.rs`).
+- Updated `project_command_inline_hint_tab_switches_and_enter_approves` in `tests/ui_tests.rs`.
+
+### Remove Placeholders From `Commands` Popup
+
+- Stripped `<...>` / `[...]` placeholders from `COMMAND_SPECS` (`src/command/mod.rs`) so the `Commands` popup lists bare command names (`/project`, `/note`, `/pdf`, `/open`, `/chapter`, etc.) with compact column width (`/{usage:<10}` in `src/ui/command_bar.rs`).
+- Updated `command_takes_args()` (`src/command/mod.rs`) and `Tab` command completion (`src/app.rs`) to match argument-taking commands explicitly instead of checking `usage.contains(' ')`.
