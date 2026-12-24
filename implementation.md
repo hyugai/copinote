@@ -182,4 +182,17 @@ src/
 - `pdf_poppler_tests.rs` (17) — bbox XML, lazy cache/migration, PNG eviction & `clean`, Sixel encoding, atomic PNG/corrupt heal, backward bottom jump, `lopdf` annotations & `/refresh`, Part unwrapping, legacy link stripping
 - `remote_tests.rs` (5) — PKCE, `0600` credentials/token, Drive metadata/retry, offline fallback, `.conflict.md`
 - `storage_tests.rs` (8) — XDG resolution, CRUD, atomic writes, nested notes, chapter migration, underline refs
-- `ui_tests.rs` (14) — layout, gutter, fuzzy search, anchored floating browser, Focus Mode left-column editing, soft wrap & full last-line scroll, `dd`/`dw`/`D`, inline `f`/`F` & global `/` search, remote sync badge
+- `ui_tests.rs` (15) — layout, gutter, fuzzy search, anchored floating browser, Focus Mode left-column editing, soft wrap & full last-line scroll, `dd`/`dw`/`D`, inline `f`/`F` & global `/` search, Focus Mode `Ctrl-F` full-PDF fuzzy search, chapter save points, remote sync badge
+
+### Focus Mode `Ctrl-F` Fuzzy Content Search & Chapter Save Points
+
+- **Full-PDF fuzzy content search (`Ctrl-F` in Focus Mode — `src/pdf/cache.rs`, `src/app.rs`, `src/ui/command_bar.rs`):**
+  - Added `get_or_extract_all_page_bboxes()` in `src/pdf/cache.rs` to lazily read or extract all per-page text layouts sorted by page number.
+  - Added `PdfViewerState::search_index`, `FuzzyMatch::matched_page`, `App::{focus_content_search, search_return_focus}`, `ensure_pdf_search_index()`, `open_focus_content_search()`, and `focus_pdf_content_matches()`.
+  - Pressing `Ctrl-F` in Focus Mode (from `Live Note`, PDF viewer, or left-column edit Normal mode) opens `Mode::FuzzySearch` with ` SEARCH ` badge and `PDF Content Search` prompt, fuzzy-searching both all chapter notes of the opened PDF and all indexed PDF page text lines (`p.<page>` / `:<line>` + snippet).
+  - `Enter` records the current chapter save point and jumps straight to the matched chapter note line or PDF page; `Esc` cancels and restores focus to the launching pane.
+- **Chapter save points (`src/domain/dom.rs`, `src/domain/mod.rs`, `src/app.rs`):**
+  - Added backwards-compatible `ChapterSavePoint { page, scroll_px, text_scroll, note_row }` and `Dom::chapter_save_points` (`BTreeMap`, `#[serde(default)]`) in `dom.toml` with automatic cleanup in `Dom::remove_chapter_ref()`.
+  - Added `App::record_current_chapter_save_point()` (writes only when changed) called on chapter switch, floating browser note/chapter switch, DOM switch, Focus Mode exit / close, `:w` saves, and `request_quit()`.
+  - Added `App::apply_chapter_save_point()` and wired restoration into `open_chapter_in_pdf()`, `open_dom_pdf()`, and floating browser note switching.
+- **Tests:** Added `chapter_save_points_round_trip_and_cleanup_on_delete` (`tests/storage_tests.rs`) and `focus_mode_ctrl_f_fuzzy_searches_entire_pdf_and_restores_chapter_save_points` (`tests/ui_tests.rs`).

@@ -806,3 +806,102 @@ fn editing_note_in_focus_mode_stays_in_left_column_and_keeps_pdf_open() {
     assert_eq!(app.focus, copinote::app::Focus::LiveNote);
     assert!(app.live_note.as_ref().unwrap().to_markdown().contains('!'));
 }
+
+#[test]
+fn focus_mode_ctrl_f_fuzzy_searches_entire_pdf_and_restores_chapter_save_points() {
+    let dir = TempDir::new().unwrap();
+    let repo = Repository::init(Config::for_repo_root(dir.path())).unwrap();
+    repo.create_project("Books", "").unwrap();
+    let pdf_path = dir.path().join("quantum.pdf");
+    std::fs::write(&pdf_path, b"%PDF-1.4 stub").unwrap();
+    let dom = repo
+        .create_dom_from_pdf("books", "Quantum", &pdf_path, 5)
+        .unwrap();
+    let ch1 = repo.create_chapter("books", &dom.slug, "Intro").unwrap();
+    let ch2 = repo.create_chapter("books", &dom.slug, "Gates").unwrap();
+    repo.save_chapter(
+        "books",
+        &dom.slug,
+        &ch1.rel_path,
+        "# Intro\nline one\nline two\nline three\n",
+    )
+    .unwrap();
+    repo.save_chapter(
+        "books",
+        &dom.slug,
+        &ch2.rel_path,
+        "# Gates\nnotes\nHadamard transform creates superposition\n",
+    )
+    .unwrap();
+
+    let mut app = App::new(repo.clone()).unwrap();
+    app.open_chapter_in_pdf("books", &dom.slug, &ch1.rel_path, "Intro");
+    // Move PDF to page 4 and Live Note to row 2 in ch1.
+    app.pdf_goto_page(4);
+    app.focus = copinote::app::Focus::LiveNote;
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+    assert_eq!(app.live_note.as_ref().unwrap().row, 2);
+
+    // Seed a synthetic PDF page index entry on page 5 to test full-PDF search.
+    if let Some(viewer) = app.pdf_viewer.as_mut() {
+        viewer.search_index = Some(vec![
+            (1, vec!["Preface and overview".to_owned()]),
+            (5, vec!["Entanglement Bell State formula".to_owned()]),
+        ]);
+    }
+
+    // Ctrl-F from LiveNote opens fuzzy PDF content search.
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+    assert_eq!(app.mode, Mode::FuzzySearch);
+    assert!(app.focus_content_search);
+    assert_eq!(app.search_return_focus, copinote::app::Focus::LiveNote);
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 22)).unwrap();
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    assert!(buffer_text(&terminal).contains("PDF Content Search"));
+
+    // Esc cancels and restores focus to LiveNote.
+    app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.mode, Mode::Normal);
+    assert!(!app.focus_content_search);
+    assert_eq!(app.focus, copinote::app::Focus::LiveNote);
+
+    // Fuzzy query "hdmrd" matches ch2's "Hadamard transform..." note line.
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+    for c in "hdmrd".chars() {
+        app.handle_key_event(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    let note_screen = buffer_text(&terminal);
+    assert!(note_screen.contains("Hadamard transform"));
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        app.live_note.as_ref().map(|n| n.rel_path.as_str()),
+        Some(ch2.rel_path.as_str())
+    );
+    assert_eq!(app.live_note.as_ref().unwrap().row, 2);
+
+    // Verify ch1 save point was persisted to dom.toml before switching to ch2!
+    let saved_dom = repo.load_dom("books", &dom.slug).unwrap();
+    let sp = saved_dom.save_point(&ch1.rel_path).expect("expected ch1 save point");
+    assert_eq!(sp.page, 4);
+    assert_eq!(sp.note_row, 2);
+
+    // Ctrl-F from PDF pane matching "bellstate" jumps PDF viewer to page 5.
+    app.focus = copinote::app::Focus::RightPanel;
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+    for c in "bellstate".chars() {
+        app.handle_key_event(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    assert!(buffer_text(&terminal).contains("p.5"));
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.pdf_viewer.as_ref().unwrap().current_page, 5);
+
+    // Re-opening ch1 on a fresh App instance restores page 4 and Live Note row 2.
+    let mut restarted = App::new(repo).unwrap();
+    restarted.open_chapter_in_pdf("books", &dom.slug, &ch1.rel_path, "Intro");
+    assert_eq!(restarted.pdf_viewer.as_ref().unwrap().current_page, 4);
+    assert_eq!(restarted.live_note.as_ref().unwrap().row, 2);
+}

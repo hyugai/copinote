@@ -129,6 +129,62 @@ pub fn get_or_extract_page_bboxes(
     Ok(pages.into_iter().find(|p| p.page == page))
 }
 
+/// Loads per-page `PageBBoxes` for the entire PDF (sorted by page number).
+/// Reuses existing `.cache/bboxes/page-*.json` files when present, migrates legacy
+/// `.cache/bboxes.json` once if found, or extracts via `backend` otherwise.
+pub fn get_or_extract_all_page_bboxes(
+    backend: &dyn PdfBackend,
+    pdf_path: &Path,
+    cache_dir: &Path,
+) -> PdfResult<Vec<PageBBoxes>> {
+    let dir = bboxes_dir(cache_dir);
+    let mut pages = read_all_per_page_bboxes(&dir);
+    if !pages.is_empty() {
+        return Ok(pages);
+    }
+
+    let legacy_path = bboxes_json_path(cache_dir);
+    if legacy_path.exists() {
+        let content = fs::read_to_string(&legacy_path).map_err(|source| PdfError::Io {
+            path: legacy_path.clone(),
+            source,
+        })?;
+        if let Ok(mut parsed) = serde_json::from_str::<Vec<PageBBoxes>>(&content) {
+            write_per_page_bboxes(cache_dir, &parsed)?;
+            parsed.sort_by_key(|p| p.page);
+            return Ok(parsed);
+        }
+    }
+
+    pages = backend.extract_bboxes(pdf_path)?;
+    if !pages.is_empty() {
+        write_per_page_bboxes(cache_dir, &pages)?;
+        pages.sort_by_key(|p| p.page);
+    }
+    Ok(pages)
+}
+
+fn read_all_per_page_bboxes(dir: &Path) -> Vec<PageBBoxes> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("page-") || !name.ends_with(".json") {
+            continue;
+        }
+        if let Ok(Some(page)) = read_page_bboxes_file(&path) {
+            out.push(page);
+        }
+    }
+    out.sort_by_key(|p| p.page);
+    out
+}
+
 /// Returns the cached PNG path for `(page, dpi)`, rendering via `backend` if missing.
 /// Evicts the oldest rendered `page-*.png` files when the DOM cache exceeds
 /// `DEFAULT_MAX_DOM_PNG_CACHE_BYTES`.

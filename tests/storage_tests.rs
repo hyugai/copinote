@@ -280,3 +280,55 @@ fn chapter_and_underline_linking_round_trip() {
     assert_eq!(dom_after.chapters, vec![ch2.rel_path]);
     assert!(!repo.chapter_path(&project.slug, &dom.slug, &ch1.rel_path).exists());
 }
+
+#[test]
+fn chapter_save_points_round_trip_and_cleanup_on_delete() {
+    use copinote::domain::ChapterSavePoint;
+
+    let dir = TempDir::new().unwrap();
+    let repo = Repository::init(Config::for_repo_root(dir.path())).unwrap();
+    let project = repo.create_project("Study", "").unwrap();
+    let pdf_path = dir.path().join("book.pdf");
+    std::fs::write(&pdf_path, b"%PDF-1.4 stub").unwrap();
+    let mut dom = repo
+        .create_dom_from_pdf(&project.slug, "Book", &pdf_path, 10)
+        .unwrap();
+    let ch1 = repo.create_chapter(&project.slug, &dom.slug, "Intro").unwrap();
+    let ch2 = repo
+        .create_chapter(&project.slug, &dom.slug, "Methods")
+        .unwrap();
+
+    // Legacy dom.toml without chapter_save_points loads cleanly with empty map.
+    dom = repo.load_dom(&project.slug, &dom.slug).unwrap();
+    assert!(dom.chapter_save_points.is_empty());
+
+    let sp = ChapterSavePoint {
+        page: 7,
+        scroll_px: 120,
+        text_scroll: 4,
+        note_row: 3,
+    };
+    assert!(dom.set_save_point(&ch1.rel_path, sp.clone()));
+    assert!(!dom.set_save_point(&ch1.rel_path, sp.clone()));
+    dom.set_save_point(
+        &ch2.rel_path,
+        ChapterSavePoint {
+            page: 9,
+            scroll_px: 0,
+            text_scroll: 0,
+            note_row: 1,
+        },
+    );
+    let dom_slug = dom.slug.clone();
+    repo.update_dom(&project.slug, &dom_slug, dom).unwrap();
+
+    let reloaded = repo.load_dom(&project.slug, &dom_slug).unwrap();
+    assert_eq!(reloaded.save_point(&ch1.rel_path), Some(&sp));
+
+    // Deleting ch1 removes its save point while preserving ch2's.
+    repo.delete_chapter(&project.slug, &dom_slug, &ch1.rel_path)
+        .unwrap();
+    let after = repo.load_dom(&project.slug, &dom_slug).unwrap();
+    assert!(after.save_point(&ch1.rel_path).is_none());
+    assert_eq!(after.save_point(&ch2.rel_path).map(|s| s.page), Some(9));
+}

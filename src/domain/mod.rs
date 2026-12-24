@@ -12,7 +12,7 @@ pub use chapter::{
     parse_legacy_chapter_rename, remove_underline_quote, resolve_chapter_page,
     strip_legacy_underline_link_lines,
 };
-pub use dom::Dom;
+pub use dom::{ChapterSavePoint, Dom};
 pub use note::{Note, derive_note_title, note_child_dir_rel};
 pub use project::Project;
 

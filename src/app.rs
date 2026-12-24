@@ -12,16 +12,17 @@ use ratatui_image::{FilterType, Resize};
 use crate::command::{autocomplete_candidate, command_takes_args, handlers, suggest_commands};
 use crate::domain::chapter::{remove_underline_quote, remove_underline_references};
 use crate::domain::{
-    ChapterSection, NormalizedRect, Underline, contains_underline_quote, format_underline_quote,
-    normalize_blockquote_text, resolve_chapter_page, slugify, strip_legacy_underline_link_lines,
+    ChapterSavePoint, ChapterSection, NormalizedRect, Underline, contains_underline_quote,
+    format_underline_quote, normalize_blockquote_text, resolve_chapter_page, slugify,
+    strip_legacy_underline_link_lines,
 };
 use crate::editor::{
     ChapterEditor, DomEditor, EditorVisualKind, PdfAnnotateState, ProjectEditor, RightEditor,
 };
 use crate::error::Result;
 use crate::pdf::cache::{
-    DEFAULT_RENDER_DPI, clear_rendered_page_pngs, get_or_extract_outline,
-    get_or_extract_page_bboxes, get_or_render_page,
+    DEFAULT_RENDER_DPI, clear_rendered_page_pngs, get_or_extract_all_page_bboxes,
+    get_or_extract_outline, get_or_extract_page_bboxes, get_or_render_page,
 };
 use crate::pdf::overlay::{apply_underlines_into, draw_highlight_rect};
 use crate::pdf::poppler::PopplerBackend;
@@ -350,6 +351,7 @@ pub struct FuzzyMatch {
     pub entity: EntityRef,
     pub score: usize,
     pub matched_line: Option<usize>,
+    pub matched_page: Option<usize>,
     pub snippet: Option<String>,
 }
 
@@ -640,6 +642,8 @@ pub struct PdfViewerState {
     pub pending_annotations: Option<crate::domain::AnnotationsFile>,
     pub dirty: bool,
     pub last_error: Option<String>,
+    /// Lazy in-memory text index `(page_num, lines)` for Focus Mode `Ctrl-F` fuzzy search.
+    pub search_index: Option<Vec<(usize, Vec<String>)>>,
 }
 
 impl PdfViewerState {
@@ -842,6 +846,8 @@ pub struct App {
     pub fuzzy_cursor: usize,
     pub fuzzy_selected: usize,
     pub global_search_only: bool,
+    pub focus_content_search: bool,
+    pub search_return_focus: Focus,
     pub command_history: Vec<String>,
     history_index: Option<usize>,
     pub status: Option<StatusMessage>,
@@ -902,6 +908,8 @@ impl App {
             fuzzy_cursor: 0,
             fuzzy_selected: 0,
             global_search_only: false,
+            focus_content_search: false,
+            search_return_focus: Focus::RightPanel,
             command_history: Vec::new(),
             history_index: None,
             status: None,
@@ -1076,6 +1084,7 @@ impl App {
     }
 
     pub fn request_quit(&mut self) {
+        self.record_current_chapter_save_point();
         if self.is_dirty() {
             self.mode = Mode::ConfirmQuit;
         } else {
@@ -1249,6 +1258,7 @@ impl App {
             Ok(()) => {
                 note_ed.dirty = false;
                 self.live_note = Some(note_ed.clone());
+                self.record_current_chapter_save_point();
                 self.trigger_auto_sync();
                 self.set_status(StatusLevel::Info, format!("Saved {}", note_ed.rel_path));
             }
@@ -1612,6 +1622,7 @@ impl App {
                     Ok(()) => {
                         ch_ed.dirty = false;
                         self.active_editor = Some(RightEditor::Chapter(ch_ed.clone()));
+                        self.record_current_chapter_save_point();
                         self.trigger_auto_sync();
                         self.refresh_preview();
                         self.set_status(StatusLevel::Info, format!("Saved {}", ch_ed.rel_path));
@@ -1720,6 +1731,7 @@ impl App {
             v.invalidate_protocol_cache();
         }
         self.reload_live_note_if_clean();
+        self.record_current_chapter_save_point();
         self.trigger_auto_sync();
         self.refresh_preview();
         if let Some(err) = append_err {
@@ -2504,6 +2516,7 @@ impl App {
             && let Some(viewer) = self.pdf_viewer.as_mut()
         {
             viewer.current_bboxes = None;
+            viewer.search_index = None;
             viewer.invalidate_protocol_cache();
         }
 
@@ -2682,6 +2695,7 @@ impl App {
             pending_annotations: None,
             dirty: false,
             last_error: None,
+            search_index: None,
         });
 
         self.reload_pdf_page_image();
@@ -2699,11 +2713,11 @@ impl App {
         if let Some(live) = self.live_note.as_ref()
             && !live.dom_slug.is_empty()
         {
-            self.last_opened_chapter = Some((
-                live.project_slug.clone(),
-                live.dom_slug.clone(),
-                live.rel_path.clone(),
-            ));
+            let p = live.project_slug.clone();
+            let d = live.dom_slug.clone();
+            let rel = live.rel_path.clone();
+            self.last_opened_chapter = Some((p.clone(), d.clone(), rel.clone()));
+            self.apply_chapter_save_point(&p, &d, &rel, true);
         }
         self.trigger_auto_sync();
         self.focus_right_panel();
@@ -3164,6 +3178,7 @@ impl App {
             }
         }
 
+        self.record_current_chapter_save_point();
         self.right_panel = RightPanelView::Hidden;
         self.live_note = None;
         self.last_opened_chapter = None;
@@ -3293,6 +3308,7 @@ impl App {
                                 },
                                 score,
                                 matched_line: Some(line_idx),
+                                matched_page: None,
                                 snippet: Some(snippet),
                             });
                         }
@@ -3335,6 +3351,7 @@ impl App {
                                 },
                                 score,
                                 matched_line: Some(line_idx),
+                                matched_page: None,
                                 snippet: Some(snippet),
                             });
                         }
@@ -3351,7 +3368,251 @@ impl App {
         out
     }
 
+    /// Persists the active chapter's reading/cursor position into `dom.toml` if changed.
+    pub fn record_current_chapter_save_point(&mut self) {
+        let Some(viewer) = self.pdf_viewer.as_ref() else {
+            return;
+        };
+        let p = viewer.project_slug.clone();
+        let d = viewer.dom_slug.clone();
+        let rel = self
+            .last_opened_chapter
+            .as_ref()
+            .filter(|(lp, ld, _)| lp == &p && ld == &d)
+            .map(|(_, _, r)| r.clone())
+            .or_else(|| {
+                self.live_note
+                    .as_ref()
+                    .filter(|n| n.project_slug == p && n.dom_slug == d)
+                    .map(|n| n.rel_path.clone())
+            });
+        let Some(rel_path) = rel else {
+            return;
+        };
+        let note_row = self
+            .active_editor
+            .as_ref()
+            .and_then(|ed| match ed {
+                RightEditor::Chapter(ch)
+                    if ch.project_slug == p && ch.dom_slug == d && ch.rel_path == rel_path =>
+                {
+                    Some(ch.row)
+                }
+                _ => None,
+            })
+            .or_else(|| {
+                self.live_note
+                    .as_ref()
+                    .filter(|n| n.project_slug == p && n.dom_slug == d && n.rel_path == rel_path)
+                    .map(|n| n.row)
+            })
+            .unwrap_or(0);
+        let sp = ChapterSavePoint {
+            page: viewer.current_page.max(1),
+            scroll_px: viewer.scroll_px,
+            text_scroll: viewer.text_scroll,
+            note_row,
+        };
+        if let Ok(mut dom) = self.repo.load_dom(&p, &d)
+            && dom.set_save_point(&rel_path, sp)
+        {
+            let _ = self.repo.update_dom(&p, &d, dom);
+        }
+    }
+
+    fn apply_chapter_save_point(
+        &mut self,
+        project_slug: &str,
+        dom_slug: &str,
+        rel_path: &str,
+        restore_pdf: bool,
+    ) {
+        let Ok(dom) = self.repo.load_dom(project_slug, dom_slug) else {
+            return;
+        };
+        let Some(sp) = dom.save_point(rel_path).cloned() else {
+            return;
+        };
+        if restore_pdf {
+            let target_page = sp.page.max(1);
+            self.pdf_goto_page(target_page);
+            if let Some(viewer) = self.pdf_viewer.as_mut() {
+                viewer.scroll_px = sp.scroll_px;
+                viewer.text_scroll = sp.text_scroll;
+                viewer.last_slice_key = None;
+            }
+        }
+        if let Some(live) = self.live_note.as_mut()
+            && live.project_slug == project_slug
+            && live.dom_slug == dom_slug
+            && live.rel_path == rel_path
+        {
+            live.row = sp.note_row.min(live.lines.len().saturating_sub(1));
+        }
+    }
+
+    /// Lazily indexes all extracted PDF page lines for Focus Mode `Ctrl-F` fuzzy search.
+    pub fn ensure_pdf_search_index(&mut self) {
+        let (pdf_path, cache_dir, needs_index) = match self.pdf_viewer.as_ref() {
+            Some(v) => (v.pdf_path.clone(), v.cache_dir.clone(), v.search_index.is_none()),
+            None => return,
+        };
+        if !needs_index {
+            return;
+        }
+        let pages = get_or_extract_all_page_bboxes(
+            self.pdf_backend.as_ref(),
+            &pdf_path,
+            &cache_dir,
+        )
+        .unwrap_or_default();
+        let index: Vec<(usize, Vec<String>)> = pages
+            .into_iter()
+            .map(|p| {
+                let lines = p
+                    .lines
+                    .into_iter()
+                    .map(|l| {
+                        l.words
+                            .into_iter()
+                            .map(|w| w.text)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .filter(|s| !s.trim().is_empty())
+                    .collect();
+                (p.page, lines)
+            })
+            .collect();
+        if let Some(viewer) = self.pdf_viewer.as_mut() {
+            viewer.search_index = Some(index);
+        }
+    }
+
+    /// Opens Focus Mode `Ctrl-F` fuzzy content search across the entire opened PDF
+    /// (all its chapter notes and all extracted PDF page text).
+    pub fn open_focus_content_search(&mut self) {
+        if !self.is_focus_mode() {
+            return;
+        }
+        self.search_return_focus = if self.focus == Focus::LiveNote {
+            Focus::LiveNote
+        } else {
+            Focus::RightPanel
+        };
+        self.show_floating_browser = false;
+        self.pending_g = false;
+        self.pending_f = false;
+        self.pending_d = false;
+        self.count_buffer.clear();
+        self.ensure_pdf_search_index();
+        self.fuzzy_input.clear();
+        self.fuzzy_cursor = 0;
+        self.fuzzy_selected = 0;
+        self.global_search_only = false;
+        self.focus_content_search = true;
+        self.mode = Mode::FuzzySearch;
+    }
+
+    /// Fuzzy-searches the entire opened PDF: all of its chapter notes and all PDF page lines.
+    pub fn focus_pdf_content_matches(&self) -> Vec<FuzzyMatch> {
+        let query = self.fuzzy_input.trim();
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let Some(viewer) = self.pdf_viewer.as_ref() else {
+            return Vec::new();
+        };
+        let q_chars: Vec<char> = query.to_lowercase().chars().collect();
+        let q_lower = query.to_lowercase();
+        let score_line = |text: &str| -> Option<usize> {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if trimmed.to_lowercase().contains(&q_lower) {
+                return Some(2000 + subseq_score(&q_chars, trimmed).unwrap_or(0));
+            }
+            subseq_score(&q_chars, trimmed)
+        };
+
+        let mut out = Vec::new();
+        let project_slug = &viewer.project_slug;
+        let dom_slug = &viewer.dom_slug;
+        let dom_title = &viewer.dom_title;
+
+        // 1. Search all chapter notes belonging to the opened PDF.
+        if let Ok(dom) = self.repo.load_dom(project_slug, dom_slug) {
+            for rel_path in &dom.chapters {
+                let Ok(content) = self.repo.load_chapter(project_slug, dom_slug, rel_path) else {
+                    continue;
+                };
+                let display_name = rel_path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(rel_path.as_str())
+                    .strip_suffix(".md")
+                    .unwrap_or(rel_path.as_str())
+                    .to_owned();
+                for (line_idx, line) in content.lines().enumerate() {
+                    if let Some(score) = score_line(line) {
+                        out.push(FuzzyMatch {
+                            name: display_name.clone(),
+                            breadcrumb: dom_title.clone(),
+                            entity: EntityRef::Chapter {
+                                project_slug: project_slug.clone(),
+                                dom_slug: dom_slug.clone(),
+                                rel_path: rel_path.clone(),
+                                display_name: display_name.clone(),
+                            },
+                            score: score + 50, // Slight preference for user notes on ties.
+                            matched_line: Some(line_idx),
+                            matched_page: None,
+                            snippet: Some(line.trim().to_owned()),
+                        });
+                    }
+                }
+            }
+        }
+
+        // 2. Search all indexed PDF pages.
+        if let Some(index) = viewer.search_index.as_ref() {
+            for (page_num, lines) in index {
+                for line in lines {
+                    if let Some(score) = score_line(line) {
+                        out.push(FuzzyMatch {
+                            name: dom_title.clone(),
+                            breadcrumb: format!("PDF p.{page_num}"),
+                            entity: EntityRef::Pdf {
+                                project_slug: project_slug.clone(),
+                                dom_slug: dom_slug.clone(),
+                                filename: dom_title.clone(),
+                            },
+                            score,
+                            matched_line: None,
+                            matched_page: Some(*page_num),
+                            snippet: Some(line.trim().to_owned()),
+                        });
+                    }
+                }
+            }
+        }
+
+        out.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| a.matched_page.cmp(&b.matched_page))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| a.matched_line.cmp(&b.matched_line))
+        });
+        out.truncate(60);
+        out
+    }
+
     pub fn fuzzy_matches(&self) -> Vec<FuzzyMatch> {
+        if self.focus_content_search {
+            return self.focus_pdf_content_matches();
+        }
         if self.global_search_only {
             return self.global_note_matches();
         }
@@ -3374,6 +3635,7 @@ impl App {
                     },
                     score,
                     matched_line: None,
+                    matched_page: None,
                     snippet: None,
                 });
             }
@@ -3395,6 +3657,7 @@ impl App {
                         },
                         score,
                         matched_line: None,
+                        matched_page: None,
                         snippet: None,
                     });
                 }
@@ -3418,6 +3681,7 @@ impl App {
                             },
                             score,
                             matched_line: None,
+                            matched_page: None,
                             snippet: None,
                         });
                     }
@@ -3884,13 +4148,23 @@ impl App {
         rel_path: &str,
         display_name: &str,
     ) {
+        self.record_current_chapter_save_point();
+        let saved_point = self
+            .repo
+            .load_dom(project_slug, dom_slug)
+            .ok()
+            .and_then(|dom| dom.save_point(rel_path).cloned());
         let content = self
             .repo
             .load_chapter(project_slug, dom_slug, rel_path)
             .unwrap_or_default();
         let annotations = self.repo.load_annotations(project_slug, dom_slug).ok();
         let resolved = resolve_chapter_page(&content, annotations.as_ref());
-        let target_page = resolved.unwrap_or(1);
+        let target_page = saved_point
+            .as_ref()
+            .map(|s| s.page.max(1))
+            .or(resolved)
+            .unwrap_or(1);
 
         let already_open = matches!(self.right_panel, RightPanelView::OpenDom { .. })
             && self
@@ -3902,18 +4176,29 @@ impl App {
             self.select_chapter(project_slug, dom_slug, rel_path);
         }
         self.pdf_goto_page(target_page);
+        if let Some(sp) = saved_point.as_ref()
+            && let Some(viewer) = self.pdf_viewer.as_mut()
+        {
+            viewer.scroll_px = sp.scroll_px;
+            viewer.text_scroll = sp.text_scroll;
+            viewer.last_slice_key = None;
+        }
         self.last_opened_chapter = Some((
             project_slug.to_owned(),
             dom_slug.to_owned(),
             rel_path.to_owned(),
         ));
         if let Ok(ch_content) = self.repo.load_chapter(project_slug, dom_slug, rel_path) {
-            self.live_note = Some(ChapterEditor::new(
+            let mut note_ed = ChapterEditor::new(
                 project_slug.to_owned(),
                 dom_slug.to_owned(),
                 rel_path.to_owned(),
                 &ch_content,
-            ));
+            );
+            if let Some(sp) = saved_point.as_ref() {
+                note_ed.row = sp.note_row.min(note_ed.lines.len().saturating_sub(1));
+            }
+            self.live_note = Some(note_ed);
         }
         self.focus = Focus::RightPanel;
 
@@ -4349,6 +4634,18 @@ impl App {
                     self.count_buffer.clear();
                     return;
                 }
+                KeyCode::Char('f') if self.is_focus_mode() => {
+                    let is_inserting = self.is_editing_in_focus_mode()
+                        && matches!(
+                            self.active_editor.as_ref(),
+                            Some(RightEditor::Chapter(ch) | RightEditor::Note(ch))
+                                if ch.insert_mode
+                        );
+                    if !is_inserting {
+                        self.open_focus_content_search();
+                        return;
+                    }
+                }
                 KeyCode::Char('q') if self.focus == Focus::Browser => {
                     if !self.nodes.is_empty() {
                         self.pending_g = false;
@@ -4735,11 +5032,20 @@ impl App {
     fn handle_fuzzy_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc => {
+                let return_focus = if self.focus_content_search {
+                    Some(self.search_return_focus)
+                } else {
+                    None
+                };
                 self.fuzzy_input.clear();
                 self.fuzzy_cursor = 0;
                 self.fuzzy_selected = 0;
                 self.global_search_only = false;
+                self.focus_content_search = false;
                 self.mode = Mode::Normal;
+                if let Some(f) = return_focus {
+                    self.focus = f;
+                }
             }
             KeyCode::Tab | KeyCode::Down => {
                 let len = self.fuzzy_matches().len();
@@ -4754,10 +5060,73 @@ impl App {
                 }
             }
             KeyCode::Enter => {
+                let is_focus_search = self.focus_content_search;
+                let return_focus = self.search_return_focus;
                 let is_global_search = self.global_search_only;
                 let query = self.fuzzy_input.trim().to_owned();
                 let matches = self.fuzzy_matches();
                 if let Some(selected) = matches.get(self.fuzzy_selected).cloned() {
+                    if is_focus_search {
+                        self.record_current_chapter_save_point();
+                        if let Some(page_num) = selected.matched_page {
+                            self.pdf_goto_page(page_num);
+                            self.focus = Focus::RightPanel;
+                        } else if let EntityRef::Chapter {
+                            project_slug,
+                            dom_slug,
+                            rel_path,
+                            display_name,
+                        } = &selected.entity
+                        {
+                            if return_focus == Focus::LiveNote {
+                                if let Ok(content) =
+                                    self.repo.load_chapter(project_slug, dom_slug, rel_path)
+                                {
+                                    let mut note_ed = ChapterEditor::new(
+                                        project_slug.clone(),
+                                        dom_slug.clone(),
+                                        rel_path.clone(),
+                                        &content,
+                                    );
+                                    if let Some(line_idx) = selected.matched_line {
+                                        note_ed.row =
+                                            line_idx.min(note_ed.lines.len().saturating_sub(1));
+                                    }
+                                    note_ed.search_query = query.clone();
+                                    self.live_note = Some(note_ed);
+                                }
+                                self.last_opened_chapter = Some((
+                                    project_slug.clone(),
+                                    dom_slug.clone(),
+                                    rel_path.clone(),
+                                ));
+                                self.focus = Focus::LiveNote;
+                            } else {
+                                self.open_chapter_in_pdf(
+                                    project_slug,
+                                    dom_slug,
+                                    rel_path,
+                                    display_name,
+                                );
+                                if let Some(live) = self.live_note.as_mut()
+                                    && let Some(line_idx) = selected.matched_line
+                                {
+                                    live.row = line_idx.min(live.lines.len().saturating_sub(1));
+                                    live.search_query = query.clone();
+                                }
+                                self.focus = return_focus;
+                            }
+                        } else {
+                            self.focus = return_focus;
+                        }
+                        self.fuzzy_input.clear();
+                        self.fuzzy_cursor = 0;
+                        self.fuzzy_selected = 0;
+                        self.global_search_only = false;
+                        self.focus_content_search = false;
+                        self.mode = Mode::Normal;
+                        return;
+                    }
                     match &selected.entity {
                         EntityRef::Project { slug, .. } => {
                             let _ = self.reload_tree();
@@ -4838,6 +5207,7 @@ impl App {
                 self.fuzzy_cursor = 0;
                 self.fuzzy_selected = 0;
                 self.global_search_only = false;
+                self.focus_content_search = false;
                 self.mode = Mode::Normal;
             }
             KeyCode::Backspace => {
@@ -5160,15 +5530,23 @@ impl App {
                     if target == Focus::LiveNote {
                         // Opened from left column (`Live Note`): switch only the note,
                         // leaving the right-panel PDF page unchanged.
+                        self.record_current_chapter_save_point();
                         if let Ok(ch_content) =
                             self.repo.load_chapter(&project_slug, &dom_slug, &rel_path)
                         {
-                            self.live_note = Some(ChapterEditor::new(
+                            let mut note_ed = ChapterEditor::new(
                                 project_slug.clone(),
                                 dom_slug.clone(),
                                 rel_path.clone(),
                                 &ch_content,
-                            ));
+                            );
+                            if let Ok(dom) = self.repo.load_dom(&project_slug, &dom_slug)
+                                && let Some(sp) = dom.save_point(&rel_path)
+                            {
+                                note_ed.row =
+                                    sp.note_row.min(note_ed.lines.len().saturating_sub(1));
+                            }
+                            self.live_note = Some(note_ed);
                         }
                         self.last_opened_chapter =
                             Some((project_slug.clone(), dom_slug.clone(), rel_path.clone()));

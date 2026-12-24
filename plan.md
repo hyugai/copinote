@@ -115,12 +115,18 @@
             - ff triggers fuzzy finding
                 - if the focus column is left, only note is changed, otherwise chapter
         - contain notes of that pdf only
+    - content searching
+        - triggered by Ctrl-F
+        - fuzzy finding
 
 - /edit enter modes for that entity
     - Vim Normal
     - Vim Insert
 
 - use `copinote update` to update the app
+
+- save point
+    - save where user left for each chapter
 
 # expected techstack
 - TUI

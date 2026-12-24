@@ -38,7 +38,9 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
 
     let (mode_label, mode_color) = match app.mode {
         Mode::Command => (" COMMAND ", Color::Yellow),
-        Mode::FuzzySearch if app.global_search_only => (" SEARCH ", Color::Cyan),
+        Mode::FuzzySearch if app.focus_content_search || app.global_search_only => {
+            (" SEARCH ", Color::Cyan)
+        }
         Mode::FuzzySearch => (" FUZZY ", Color::Cyan),
         Mode::Visual => (" VIM VISUAL ", Color::LightMagenta),
         Mode::VisualBlock => (" VIM V-BLOCK ", Color::LightMagenta),
@@ -198,7 +200,9 @@ pub fn render_command_box(frame: &mut Frame, area: Rect, app: &App) {
         }
         Mode::FuzzySearch => (
             Style::default().fg(Color::Cyan),
-            if app.global_search_only {
+            if app.focus_content_search {
+                " PDF Content Search (Tab/S-Tab: move | Enter: jump | Esc: cancel) "
+            } else if app.global_search_only {
                 " Global Note Search (Tab/S-Tab: move | Enter: jump | Esc: cancel) "
             } else {
                 " Fuzzy Search (Tab/S-Tab: move | Enter: jump | Esc: cancel) "
@@ -394,7 +398,18 @@ pub fn render_fuzzy_popup(frame: &mut Frame, command_area: Rect, app: &App) {
                     Span::raw("  "),
                     Span::styled(m.breadcrumb.clone(), Style::default().fg(Color::DarkGray)),
                 ];
-                if let (Some(line_idx), Some(snippet)) = (m.matched_line, m.snippet.as_deref()) {
+                if let (Some(page_num), Some(snippet)) = (m.matched_page, m.snippet.as_deref()) {
+                    spans.push(Span::styled(
+                        format!(" p.{page_num}  "),
+                        Style::default().fg(Color::Yellow),
+                    ));
+                    spans.push(Span::styled(
+                        snippet.to_owned(),
+                        Style::default().fg(Color::Gray),
+                    ));
+                } else if let (Some(line_idx), Some(snippet)) =
+                    (m.matched_line, m.snippet.as_deref())
+                {
                     spans.push(Span::styled(
                         format!(":{}  ", line_idx + 1),
                         Style::default().fg(Color::Yellow),
