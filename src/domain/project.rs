@@ -10,6 +10,8 @@ pub struct Project {
     pub id: String,
     pub name: String,
     pub slug: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
     #[serde(default)]
     pub description: String,
     #[serde(default)]
@@ -20,6 +22,14 @@ pub struct Project {
 
 impl Project {
     pub fn new(name: impl Into<String>, description: impl Into<String>) -> Result<Self, DomainError> {
+        Self::new_with_parent(name, description, None)
+    }
+
+    pub fn new_with_parent(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        parent: Option<String>,
+    ) -> Result<Self, DomainError> {
         let name = name.into();
         let trimmed = name.trim().to_owned();
         let slug = slugify(&trimmed)?;
@@ -30,6 +40,7 @@ impl Project {
             id: new_prefixed_id("prj"),
             name: trimmed,
             slug,
+            parent,
             description: description.into(),
             tags: Vec::new(),
             created_at: now,

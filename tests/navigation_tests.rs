@@ -255,3 +255,48 @@ fn enter_on_chapter_locks_browser_tab_toggles_live_and_pdf_esc_returns_to_browse
     assert!(!app.show_floating_browser);
     assert_eq!(app.focus, Focus::Browser);
 }
+
+#[test]
+fn nested_projects_render_recursively_and_h_jumps_to_parent_project() {
+    let (_dir, mut app) = setup_app_with_projects(0);
+    app.repo().create_project("Research", "").unwrap();
+    app.repo()
+        .create_project_under("Quantum", "", Some("research"))
+        .unwrap();
+    app.repo()
+        .create_project_under("Circuits", "", Some("quantum"))
+        .unwrap();
+    app.reload_tree().unwrap();
+
+    // Initially only root project is visible at depth 0.
+    assert_eq!(app.nodes.len(), 1);
+    assert!(app.nodes[0].expandable);
+
+    // Expand Research -> Quantum visible at depth 1.
+    app.handle_key_event(key(KeyCode::Char('l')));
+    assert_eq!(app.nodes.len(), 2);
+    assert_eq!(app.nodes[1].depth, 1);
+
+    // Move to Quantum, expand -> Circuits visible at depth 2.
+    app.handle_key_event(key(KeyCode::Char('j')));
+    app.handle_key_event(key(KeyCode::Char('l')));
+    assert_eq!(app.nodes.len(), 3);
+    assert_eq!(app.nodes[2].depth, 2);
+
+    // Move to Circuits, press `h` -> jumps to parent Quantum.
+    app.handle_key_event(key(KeyCode::Char('j')));
+    app.handle_key_event(key(KeyCode::Char('h')));
+    assert!(matches!(
+        app.selected_entity(),
+        Some(EntityRef::Project { slug, .. }) if slug == "quantum"
+    ));
+
+    // Press `h` collapses Quantum, second `h` jumps to Research.
+    app.handle_key_event(key(KeyCode::Char('h')));
+    assert_eq!(app.nodes.len(), 2);
+    app.handle_key_event(key(KeyCode::Char('h')));
+    assert!(matches!(
+        app.selected_entity(),
+        Some(EntityRef::Project { slug, .. }) if slug == "research"
+    ));
+}

@@ -165,6 +165,18 @@ fn remote_sync_indicator(status: SyncStatus) -> (&'static str, Style) {
     (label, Style::default().fg(color).add_modifier(Modifier::BOLD))
 }
 
+fn case_insensitive_suffix<'a>(candidate: &'a str, typed: &str) -> Option<&'a str> {
+    let mut c_chars = candidate.char_indices();
+    for t in typed.chars() {
+        let (_, c) = c_chars.next()?;
+        if !c.to_lowercase().eq(t.to_lowercase()) {
+            return None;
+        }
+    }
+    let next_idx = c_chars.next().map(|(i, _)| i).unwrap_or(candidate.len());
+    Some(&candidate[next_idx..])
+}
+
 /// Renders the persistent 3-line bordered bottom Command input box
 /// (active in Command, FuzzySearch, or inline ConfirmDelete mode).
 pub fn render_command_box(frame: &mut Frame, area: Rect, app: &App) {
@@ -189,6 +201,41 @@ pub fn render_command_box(frame: &mut Frame, area: Rect, app: &App) {
                         suffix
                     };
                     spans.push(Span::styled(tail, Style::default().fg(Color::DarkGray)));
+                }
+            } else if let Some(arg) = app.command_input.trim_start().strip_prefix("/project ") {
+                let candidates = app.project_inline_hint_candidates();
+                if let Some(idx) = app.command_hint_idx
+                    && let Some(cand) = candidates.get(idx)
+                {
+                    let active_style = Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD);
+                    if let Some(rest) = case_insensitive_suffix(cand, arg) {
+                        spans.push(Span::styled(format!("{rest}<child>"), active_style));
+                    } else {
+                        spans.push(Span::styled(format!("  -> {cand}<child>"), active_style));
+                    }
+                } else if arg.is_empty() {
+                    let hint = if !candidates.is_empty() {
+                        "<name> or <parent>/<child> (Tab: cycle)"
+                    } else {
+                        "<name> or <parent>/<child>"
+                    };
+                    spans.push(Span::styled(hint, Style::default().fg(Color::Gray)));
+                } else if arg.ends_with('/') {
+                    spans.push(Span::styled("<child>", Style::default().fg(Color::Gray)));
+                } else if let Some(first) = candidates.first() {
+                    if let Some(rest) = case_insensitive_suffix(first, arg) {
+                        spans.push(Span::styled(
+                            format!("{rest}<child>"),
+                            Style::default().fg(Color::Gray),
+                        ));
+                    } else {
+                        spans.push(Span::styled(
+                            format!("  -> {first}<child>"),
+                            Style::default().fg(Color::Gray),
+                        ));
+                    }
                 }
             }
             let title = if app.command_input.trim_start().starts_with(':') {
@@ -283,6 +330,60 @@ pub fn dim_background(frame: &mut Frame, area: Rect) {
 /// Renders the autocomplete popup directly above the bottom Command box when typing `/...`.
 pub fn render_suggestions_popup(frame: &mut Frame, command_area: Rect, app: &App) {
     if !matches!(app.mode, Mode::Command) || app.command_input.trim_start().starts_with(':') {
+        return;
+    }
+
+    if app.command_input.trim_start().starts_with("/project ") {
+        let entries = app.project_inline_hint_entries();
+        if entries.is_empty() {
+            return;
+        }
+        let max_rows = entries.len().min(8);
+        let height = (max_rows as u16) + 2;
+        if command_area.y < height {
+            return;
+        }
+        let width = command_area.width.min(68);
+        let popup_area = Rect::new(command_area.x, command_area.y - height, width, height);
+        let active_idx = app.command_hint_idx;
+        let items: Vec<ListItem> = entries
+            .iter()
+            .take(max_rows)
+            .enumerate()
+            .map(|(idx, (path, name))| {
+                let is_active = active_idx == Some(idx);
+                let prefix = if is_active { "> " } else { "  " };
+                let item_style = if is_active {
+                    Style::default().bg(Color::DarkGray)
+                } else {
+                    Style::default()
+                };
+                ListItem::new(Line::from(vec![
+                    Span::styled(
+                        prefix,
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{path:<24}"),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(name.clone(), Style::default().fg(Color::Gray)),
+                ]))
+                .style(item_style)
+            })
+            .collect();
+        frame.render_widget(Clear, popup_area);
+        let list = List::new(items).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan))
+                .title(" Projects (Tab: cycle | Enter: pick) "),
+        );
+        frame.render_widget(list, popup_area);
         return;
     }
 

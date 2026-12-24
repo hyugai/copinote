@@ -3,7 +3,7 @@ pub mod handlers;
 use thiserror::Error;
 
 pub const COMMAND_SPECS: &[(&str, &str)] = &[
-    ("project <name>", "Create a new project"),
+    ("project <name|parent/name>", "Create root or nested project"),
     ("note <title>", "Create a note under project or selected note"),
     ("pdf [start-dir]", "Open external file explorer to pick a PDF"),
     ("open [pdf-path]", "Open PDF in read-only view (creates/reuses DOM)"),

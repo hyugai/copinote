@@ -81,22 +81,65 @@ pub fn execute_ex(app: &mut App, input: &str) {
 /// Dispatches a parsed command against the application state.
 pub fn execute(app: &mut App, cmd: Command) {
     match cmd {
-        Command::Project { name } => match app.repo().create_project(&name, "") {
-            Ok(project) => {
-                let slug = project.slug.clone();
-                if let Err(err) = app.reload_tree() {
-                    app.set_status(StatusLevel::Error, format!("Reload failed: {err}"));
-                    return;
-                }
-                app.select_project(&slug);
-                app.trigger_auto_sync();
+        Command::Project { name } => {
+            let segments: Vec<&str> = name.split('/').map(str::trim).collect();
+            if segments.is_empty() || segments.iter().any(|s| s.is_empty()) {
                 app.set_status(
-                    StatusLevel::Info,
-                    format!("Created project '{}' ({})", project.name, slug),
+                    StatusLevel::Error,
+                    format!("Invalid project path: '{name}' (expected <name> or <parent>/<child>)"),
                 );
+                return;
             }
-            Err(err) => app.set_status(StatusLevel::Error, err.to_string()),
-        },
+            let (ancestor_raw, leaf_name) = segments.split_at(segments.len() - 1);
+            let mut parent_slug: Option<String> = None;
+            for seg in ancestor_raw {
+                let seg_slug = match crate::domain::slugify(seg) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        app.set_status(StatusLevel::Error, err.to_string());
+                        return;
+                    }
+                };
+                match app.repo().load_project(&seg_slug) {
+                    Ok(proj) => {
+                        if proj.parent.as_deref() != parent_slug.as_deref() {
+                            app.set_status(
+                                StatusLevel::Error,
+                                format!("Parent project mismatch at '{seg_slug}' in '{name}'"),
+                            );
+                            return;
+                        }
+                        parent_slug = Some(proj.slug);
+                    }
+                    Err(err) => {
+                        app.set_status(StatusLevel::Error, err.to_string());
+                        return;
+                    }
+                }
+            }
+            match app
+                .repo()
+                .create_project_under(leaf_name[0], "", parent_slug.as_deref())
+            {
+                Ok(project) => {
+                    let slug = project.slug.clone();
+                    if let Some(ref p_slug) = parent_slug {
+                        app.expand_project_ancestors(p_slug);
+                    }
+                    if let Err(err) = app.reload_tree() {
+                        app.set_status(StatusLevel::Error, format!("Reload failed: {err}"));
+                        return;
+                    }
+                    app.select_project(&slug);
+                    app.trigger_auto_sync();
+                    app.set_status(
+                        StatusLevel::Info,
+                        format!("Created project '{}' ({})", project.name, slug),
+                    );
+                }
+                Err(err) => app.set_status(StatusLevel::Error, err.to_string()),
+            }
+        }
         Command::Note { title } => {
             app.create_note(&title);
         }

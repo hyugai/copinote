@@ -213,7 +213,21 @@ impl Repository {
     // --- Project CRUD ---
 
     pub fn create_project(&self, name: &str, description: &str) -> Result<Project> {
-        let project = Project::new(name, description)?;
+        self.create_project_under(name, description, None)
+    }
+
+    pub fn create_project_under(
+        &self,
+        name: &str,
+        description: &str,
+        parent_slug: Option<&str>,
+    ) -> Result<Project> {
+        if let Some(parent) = parent_slug
+            && !self.project_manifest_path(parent).exists()
+        {
+            return Err(StorageError::ProjectNotFound(parent.to_owned()));
+        }
+        let project = Project::new_with_parent(name, description, parent_slug.map(str::to_owned))?;
         let dir = self.project_dir(&project.slug);
         if dir.exists() {
             return Err(StorageError::ProjectAlreadyExists(project.slug));
@@ -223,6 +237,33 @@ impl Repository {
         fs::ensure_dir(&dir.join(DOMS_DIR_NAME))?;
         fs::write_toml(&self.project_manifest_path(&project.slug), &project)?;
         Ok(project)
+    }
+
+    /// Returns direct child projects of `parent_slug` (or root projects when `None`).
+    pub fn list_child_projects(&self, parent_slug: Option<&str>) -> Result<Vec<Project>> {
+        Ok(self
+            .list_projects()?
+            .into_iter()
+            .filter(|p| p.parent.as_deref() == parent_slug)
+            .collect())
+    }
+
+    /// Returns all descendant project slugs of `project_slug` (cycle-safe, depth-first).
+    pub fn descendant_project_slugs(&self, project_slug: &str) -> Result<Vec<String>> {
+        let all = self.list_projects()?;
+        let mut visited = std::collections::HashSet::new();
+        visited.insert(project_slug.to_owned());
+        let mut stack = vec![project_slug.to_owned()];
+        let mut out = Vec::new();
+        while let Some(cur) = stack.pop() {
+            for p in &all {
+                if p.parent.as_deref() == Some(cur.as_str()) && visited.insert(p.slug.clone()) {
+                    out.push(p.slug.clone());
+                    stack.push(p.slug.clone());
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub fn load_project(&self, project_slug: &str) -> Result<Project> {
@@ -272,6 +313,14 @@ impl Repository {
                 return Err(StorageError::ProjectAlreadyExists(project.slug));
             }
             fs::rename_path(&current_dir, &target_dir)?;
+            // Propagate renamed parent slug to direct child projects.
+            for mut child in self.list_projects()? {
+                if child.parent.as_deref() == Some(current_slug) {
+                    child.parent = Some(project.slug.clone());
+                    child.touch();
+                    fs::write_toml(&self.project_manifest_path(&child.slug), &child)?;
+                }
+            }
         }
 
         fs::write_toml(&self.project_manifest_path(&project.slug), &project)?;
@@ -282,6 +331,12 @@ impl Repository {
         let dir = self.project_dir(project_slug);
         if !dir.exists() {
             return Err(StorageError::ProjectNotFound(project_slug.to_owned()));
+        }
+        for desc_slug in self.descendant_project_slugs(project_slug)? {
+            let desc_dir = self.project_dir(&desc_slug);
+            if desc_dir.exists() {
+                fs::remove_dir_all(&desc_dir)?;
+            }
         }
         fs::remove_dir_all(&dir)
     }

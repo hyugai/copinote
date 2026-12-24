@@ -905,3 +905,68 @@ fn focus_mode_ctrl_f_fuzzy_searches_entire_pdf_and_restores_chapter_save_points(
     assert_eq!(restarted.pdf_viewer.as_ref().unwrap().current_page, 4);
     assert_eq!(restarted.live_note.as_ref().unwrap().row, 2);
 }
+
+#[test]
+fn project_command_inline_hint_tab_switches_and_enter_approves() {
+    let dir = TempDir::new().unwrap();
+    let repo = Repository::init(Config::for_repo_root(dir.path())).unwrap();
+    repo.create_project("Alpha", "").unwrap();
+    repo.create_project("Beta", "").unwrap();
+    let mut app = App::new(repo).unwrap();
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+    for c in "project ".chars() {
+        app.handle_key_event(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 16)).unwrap();
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    assert!(buffer_text(&terminal).contains("<name> or <parent>/<child>"));
+
+    // Tab cycles candidates (alpha/ -> beta/).
+    app.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(app.command_hint_idx, Some(0));
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    assert!(buffer_text(&terminal).contains("alpha/"));
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(app.command_hint_idx, Some(1));
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    assert!(buffer_text(&terminal).contains("beta/"));
+
+    // Enter approves the highlighted hint candidate (`beta/`) without running command yet.
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.mode, Mode::Command);
+    assert_eq!(app.command_input, "/project beta/");
+    assert_eq!(app.command_hint_idx, None);
+
+    // Finish typing child name and press Enter to create nested project under beta.
+    for c in "Child".chars() {
+        app.handle_key_event(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.mode, Mode::Normal);
+    let created = app.repo().load_project("child").unwrap();
+    assert_eq!(created.parent.as_deref(), Some("beta"));
+
+    // Mixed-case / display-name typing (with spaces) matches and renders Projects popup + inline hint.
+    app.repo().create_project("SR Quantum", "").unwrap();
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+    for c in "project SR Q".chars() {
+        app.handle_key_event(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    let popup_screen = buffer_text(&terminal);
+    assert!(popup_screen.contains("Projects (Tab: cycle | Enter: pick)"));
+    assert!(popup_screen.contains("sr-quantum/"));
+    assert!(popup_screen.contains("SR Quantum"));
+    assert!(popup_screen.contains("-> sr-quantum/<child>"));
+
+    // Tab highlights row 0 and Enter approves `/project sr-quantum/`.
+    app.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(app.command_hint_idx, Some(0));
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    assert!(buffer_text(&terminal).contains("> sr-quantum/"));
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.command_input, "/project sr-quantum/");
+}

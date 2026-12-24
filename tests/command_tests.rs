@@ -458,36 +458,29 @@ fn exiting_note_or_chapter_edit_restores_last_opened_chapter_or_attached_pdf() {
     execute_raw(&mut app, ":q");
     assert_eq!(app.right_panel, RightPanelView::Hidden);
 
-    // Case 2: No prior /open -> /edit chapter note directly -> :wq opens attached chapter PDF.
+    // Case 2: No prior /open -> edit chapter note from Browser -> :wq returns to Browser (not Focus Mode).
     app.select_chapter("study", &dom.slug, &ch2.rel_path);
     app.handle_key_event(key(KeyCode::Char('i')));
     app.handle_key_event(key(KeyCode::Char('o')));
     app.handle_key_event(key(KeyCode::Char('!')));
     app.handle_key_event(key(KeyCode::Esc));
     execute_raw(&mut app, ":wq");
-    assert!(matches!(
-        &app.right_panel,
-        RightPanelView::OpenDom {
-            project_slug,
-            dom_slug,
-        } if project_slug == "study" && dom_slug == &dom.slug
-    ));
-    assert_eq!(
-        app.live_note.as_ref().map(|n| n.rel_path.as_str()),
-        Some(ch2.rel_path.as_str())
-    );
-    assert_eq!(app.focus, Focus::LiveNote);
-    assert!(app.live_note.as_ref().unwrap().to_markdown().contains('!'));
+    assert_eq!(app.right_panel, RightPanelView::Hidden);
+    assert_eq!(app.focus, Focus::Browser);
+    assert!(app
+        .repo()
+        .load_chapter("study", &dom.slug, &ch2.rel_path)
+        .unwrap()
+        .contains('!'));
 
-    // Case 3: Most recently opened chapter is ch1 -> select standalone note in Browser -> /edit
-    // -> :q restores ch1 and focuses Live Note (not hidden Browser).
+    // Case 3: Editing a note *inside* Focus Mode -> :q stays in Focus Mode and returns to Live Note.
     app.repo()
         .save_chapter("study", &dom.slug, &ch1.rel_path, "# One\n\nLine 2\n")
         .unwrap();
     app.open_chapter_in_pdf("study", &dom.slug, &ch1.rel_path, "One");
-    app.focus = Focus::Browser;
-    app.select_note("study", "notes/scratch.md");
+    app.focus = Focus::LiveNote;
     app.handle_key_event(key(KeyCode::Char('i')));
+    assert!(app.is_editing_in_focus_mode());
     execute_raw(&mut app, ":q");
     assert!(matches!(
         &app.right_panel,
@@ -501,6 +494,7 @@ fn exiting_note_or_chapter_edit_restores_last_opened_chapter_or_attached_pdf() {
         Some(ch1.rel_path.as_str())
     );
     assert_eq!(app.focus, Focus::LiveNote);
+    assert!(!app.is_editing_in_focus_mode());
     let browser_cursor_before = app.cursor;
     app.handle_key_event(key(KeyCode::Char('j')));
     assert_eq!(app.cursor, browser_cursor_before);
@@ -599,4 +593,35 @@ fn update_helpers_resolve_paths_install_atomically_and_reject_dirty_repo() {
         .flatten()
         .collect();
     assert_eq!(entries.len(), 1);
+}
+
+#[test]
+fn project_command_supports_root_and_nested_paths_and_rejects_invalid_paths() {
+    let (_dir, mut app) = setup_app();
+
+    execute_raw(&mut app, "/project Research");
+    execute_raw(&mut app, "/project research/Quantum");
+    execute_raw(&mut app, "/project research/quantum/Gates");
+    execute_raw(&mut app, "/project TopLevel");
+
+    let research = app.repo().load_project("research").unwrap();
+    let quantum = app.repo().load_project("quantum").unwrap();
+    let gates = app.repo().load_project("gates").unwrap();
+    let top = app.repo().load_project("toplevel").unwrap();
+
+    assert!(research.parent.is_none());
+    assert_eq!(quantum.parent.as_deref(), Some("research"));
+    assert_eq!(gates.parent.as_deref(), Some("quantum"));
+    assert!(top.parent.is_none());
+
+    // Invalid paths report error without creating projects.
+    for bad in ["/project a/", "/project /a", "/project missing/child", "/project quantum/bad"] {
+        execute_raw(&mut app, bad);
+        assert_eq!(
+            app.status.as_ref().map(|s| s.level),
+            Some(copinote::app::StatusLevel::Error),
+            "expected error for {bad}"
+        );
+    }
+    assert_eq!(app.repo().list_projects().unwrap().len(), 4);
 }

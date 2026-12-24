@@ -5,6 +5,10 @@
 
 # expected features
 - hierarchical structure with below entities
+    - project can be nested under another project
+        - inline suggestion
+            - Tab/Shift-Tab: moving backward/forward
+
     - project
         - note
             - markdown file

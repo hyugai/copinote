@@ -203,3 +203,29 @@ src/
 - Kept `KeyCode::Char('i')` wired as an alias in `handle_normal_key()` (`Focus::Browser`), `handle_live_note_key()`, and read-only PDF viewer (`src/app.rs`) to call `edit_selected_entity()` (effective for notes, chapters, and PDFs; rejects projects/DOMs).
 - Updated UI hints and help text in `src/ui/command_bar.rs` and `src/ui/confirm.rs` to show both `/edit` and `i`.
 - Updated `tests/command_tests.rs` to verify `parse_command("/edit") == Ok(Command::Edit)` while keeping `i` coverage across `tests/annotation_tests.rs`, `tests/command_tests.rs`, and `tests/ui_tests.rs`.
+
+### Prevent Exiting Browser Note Edit From Entering Focus Mode
+
+- Gated the Focus Mode / `Live Note` restore branch in `App::force_close_right_panel()` (`src/app.rs`) on `was_focus_mode` (`self.is_focus_mode()`).
+- Exiting a note or chapter edited from the **left Browser** (`RightPanelView::Edit`) now closes cleanly back to `RightPanelView::Hidden` and `Focus::Browser` instead of jumping into Focus Mode; exiting an editor launched *inside* Focus Mode continues returning to read-only `Live Note`.
+- Updated `exiting_note_or_chapter_edit_restores_last_opened_chapter_or_attached_pdf` in `tests/command_tests.rs`.
+
+### Nested Projects (`/project <parent>/<child>`) & Inline Hint Suggestion
+
+- **Domain & storage (`src/domain/project.rs`, `src/storage/repo.rs`):**
+  - Added backwards-compatible `#[serde(default, skip_serializing_if = "Option::is_none")] pub parent: Option<String>` and `Project::new_with_parent()` (flat on disk for short Google Drive paths).
+  - Added `create_project_under()`, `list_child_projects()`, and cycle-safe `descendant_project_slugs()`.
+  - Updated `update_project()` to propagate renamed parent slugs to direct children, and `delete_project()` to cascade-delete descendant projects.
+- **Commands & inline hint (`src/command/mod.rs`, `src/command/handlers.rs`, `src/app.rs`, `src/ui/command_bar.rs`):**
+  - Updated `/project` to accept `<name>` (root) or `<parent>/<child>` (arbitrary depth, validating ancestor chain and rejecting empty segments).
+  - Added `App::{command_hint_idx, project_inline_hint_candidates()}` and inline ghost-text hints in `render_command_box()`: `Tab` cycles parent candidates (`alpha/`, `beta/`, …) and `Enter` approves the highlighted candidate (inserting `/project <candidate>`) before executing on the final `Enter`.
+- **Browser tree & navigation (`src/app.rs`):**
+  - Updated `reload_tree()` (`push_project_nodes()`), `collapse_current()` (`h` jumps from collapsed child project to its parent), and `expand_project_ancestors()`.
+- **Tests:** Added `nested_projects_crud_rename_propagation_and_cascade_delete` (`tests/storage_tests.rs`), `project_command_supports_root_and_nested_paths_and_rejects_invalid_paths` (`tests/command_tests.rs`), `nested_projects_render_recursively_and_h_jumps_to_parent_project` (`tests/navigation_tests.rs`), and `project_command_inline_hint_tab_switches_and_enter_approves` (`tests/ui_tests.rs`).
+
+### `/project` Parent Popup & Case-/Space-Insensitive Inline Hints
+
+- Added `App::project_inline_hint_entries()` (`src/app.rs`) matching slug prefix, slugified input, and case-insensitive display name (handling leading whitespace with `trim_start()`).
+- Updated `render_suggestions_popup()` (`src/ui/command_bar.rs`) to display a `Projects (Tab: cycle | Enter: pick)` popup listing matching parent projects (`> <slug>/  <Name>`) while typing `/project <arg>`.
+- Added `case_insensitive_suffix()` in `src/ui/command_bar.rs` with higher-contrast `Color::Gray` passive hints and bold `Color::Cyan` active hints (showing `-> <slug>/<child>` when typing by display name with spaces).
+- Extended `project_command_inline_hint_tab_switches_and_enter_approves` in `tests/ui_tests.rs`.

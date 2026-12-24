@@ -332,3 +332,52 @@ fn chapter_save_points_round_trip_and_cleanup_on_delete() {
     assert!(after.save_point(&ch1.rel_path).is_none());
     assert_eq!(after.save_point(&ch2.rel_path).map(|s| s.page), Some(9));
 }
+
+#[test]
+fn nested_projects_crud_rename_propagation_and_cascade_delete() {
+    let dir = TempDir::new().unwrap();
+    let repo = Repository::init(Config::for_repo_root(dir.path())).unwrap();
+
+    let root = repo.create_project("Research", "").unwrap();
+    assert!(root.parent.is_none());
+
+    let child = repo
+        .create_project_under("Quantum", "", Some(&root.slug))
+        .unwrap();
+    assert_eq!(child.parent.as_deref(), Some("research"));
+
+    let grand = repo
+        .create_project_under("Algorithms", "", Some(&child.slug))
+        .unwrap();
+    assert_eq!(grand.parent.as_deref(), Some("quantum"));
+
+    let other = repo.create_project("Other", "").unwrap();
+    assert_eq!(repo.list_child_projects(None).unwrap().len(), 2);
+    assert_eq!(
+        repo.list_child_projects(Some("research"))
+            .unwrap()
+            .into_iter()
+            .map(|p| p.slug)
+            .collect::<Vec<_>>(),
+        vec!["quantum"]
+    );
+    assert_eq!(
+        repo.descendant_project_slugs("research").unwrap(),
+        vec!["quantum", "algorithms"]
+    );
+
+    // Renaming root propagates parent slug to child.
+    let mut renamed_root = repo.load_project(&root.slug).unwrap();
+    renamed_root.rename("Science").unwrap();
+    let renamed_root = repo.update_project(&root.slug, renamed_root).unwrap();
+    assert_eq!(
+        repo.load_project(&child.slug).unwrap().parent.as_deref(),
+        Some(renamed_root.slug.as_str())
+    );
+
+    // Deleting renamed root cascades to child and grandchild, leaving Other untouched.
+    repo.delete_project(&renamed_root.slug).unwrap();
+    assert!(repo.load_project(&child.slug).is_err());
+    assert!(repo.load_project(&grand.slug).is_err());
+    assert!(repo.load_project(&other.slug).is_ok());
+}

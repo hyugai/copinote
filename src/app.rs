@@ -745,7 +745,7 @@ impl PendingDelete {
     pub fn from_entity(entity: EntityRef) -> Self {
         let prompt = match &entity {
             EntityRef::Project { name, slug } => {
-                format!("Delete project '{name}' ({slug}) and all its DOMs? [y/N]")
+                format!("Delete project '{name}' ({slug}), nested projects, and all DOMs? [y/N]")
             }
             EntityRef::Note { rel_path, .. } => {
                 format!("Delete note '{rel_path}' and any nested child notes? [y/N]")
@@ -842,6 +842,7 @@ pub struct App {
     pub visual_anchor: Option<usize>,
     pub command_input: String,
     pub command_cursor: usize,
+    pub command_hint_idx: Option<usize>,
     pub fuzzy_input: String,
     pub fuzzy_cursor: usize,
     pub fuzzy_selected: usize,
@@ -904,6 +905,7 @@ impl App {
             visual_anchor: None,
             command_input: String::new(),
             command_cursor: 0,
+            command_hint_idx: None,
             fuzzy_input: String::new(),
             fuzzy_cursor: 0,
             fuzzy_selected: 0,
@@ -3115,6 +3117,7 @@ impl App {
     }
 
     pub fn force_close_right_panel(&mut self) {
+        let was_focus_mode = self.is_focus_mode();
         let exited = self.active_editor.take();
         let exited_note_or_chapter = matches!(
             exited,
@@ -3125,7 +3128,9 @@ impl App {
             _ => None,
         };
 
-        if exited_note_or_chapter {
+        // Only return to read-only Live Note / Focus Mode when exiting an editor that was
+        // launched *inside* Focus Mode. Editing from the Browser always returns to Browser.
+        if was_focus_mode && exited_note_or_chapter {
             if let Some((p, d, rel)) = self.last_opened_chapter.clone() {
                 let same_pdf_loaded = self
                     .pdf_viewer
@@ -3714,26 +3719,69 @@ impl App {
     }
 
     pub fn expand_project(&mut self, project_slug: &str) {
-        self.expanded_projects.insert(project_slug.to_owned());
+        self.expand_project_ancestors(project_slug);
+    }
+
+    /// Expands `project_slug` and all of its ancestor projects in the Browser tree.
+    pub fn expand_project_ancestors(&mut self, project_slug: &str) {
+        let mut cur = Some(project_slug.to_owned());
+        let mut visited = HashSet::new();
+        while let Some(slug) = cur {
+            if !visited.insert(slug.clone()) {
+                break;
+            }
+            self.expanded_projects.insert(slug.clone());
+            cur = self
+                .repo
+                .load_project(&slug)
+                .ok()
+                .and_then(|p| p.parent);
+        }
     }
 
     pub fn expand_dom(&mut self, project_slug: &str, dom_slug: &str) {
-        self.expanded_projects.insert(project_slug.to_owned());
+        self.expand_project_ancestors(project_slug);
         self.expanded_doms
             .insert((project_slug.to_owned(), dom_slug.to_owned()));
     }
 
     pub fn reload_tree(&mut self) -> Result<()> {
         let prev_entity = self.selected_entity();
+        let all_projects = self.repo.list_projects()?;
         let mut nodes = Vec::new();
+        self.push_project_nodes(&mut nodes, &all_projects, None, 0)?;
 
-        for project in self.repo.list_projects()? {
+        self.nodes = nodes;
+        if let Some(prev) = prev_entity
+            && let Some(idx) = self.nodes.iter().position(|n| n.entity == prev)
+        {
+            self.cursor = idx;
+        }
+        self.clamp_cursor();
+        self.refresh_preview();
+        Ok(())
+    }
+
+    fn push_project_nodes(
+        &self,
+        nodes: &mut Vec<BrowserNode>,
+        all_projects: &[crate::domain::Project],
+        parent_slug: Option<&str>,
+        depth: usize,
+    ) -> Result<()> {
+        for project in all_projects
+            .iter()
+            .filter(|p| p.parent.as_deref() == parent_slug)
+        {
             let p_expanded = self.expanded_projects.contains(&project.slug);
+            let has_children = all_projects
+                .iter()
+                .any(|c| c.parent.as_deref() == Some(project.slug.as_str()));
             let notes = self.repo.list_notes(&project.slug)?;
             let doms = self.repo.list_doms(&project.slug)?;
             nodes.push(BrowserNode {
-                depth: 0,
-                expandable: !notes.is_empty() || !doms.is_empty(),
+                depth,
+                expandable: has_children || !notes.is_empty() || !doms.is_empty(),
                 expanded: p_expanded,
                 entity: EntityRef::Project {
                     slug: project.slug.clone(),
@@ -3742,12 +3790,13 @@ impl App {
             });
 
             if p_expanded {
-                self.push_note_nodes(&mut nodes, &project.slug, &notes, 1);
+                self.push_project_nodes(nodes, all_projects, Some(&project.slug), depth + 1)?;
+                self.push_note_nodes(nodes, &project.slug, &notes, depth + 1);
                 for dom in doms {
                     let key = (project.slug.clone(), dom.slug.clone());
                     let d_expanded = self.expanded_doms.contains(&key);
                     nodes.push(BrowserNode {
-                        depth: 1,
+                        depth: depth + 1,
                         expandable: !dom.chapters.is_empty(),
                         expanded: d_expanded,
                         entity: EntityRef::Pdf {
@@ -3765,7 +3814,7 @@ impl App {
                                 .unwrap_or(&rel_path)
                                 .to_owned();
                             nodes.push(BrowserNode {
-                                depth: 2,
+                                depth: depth + 2,
                                 expandable: false,
                                 expanded: false,
                                 entity: EntityRef::Chapter {
@@ -3780,15 +3829,6 @@ impl App {
                 }
             }
         }
-
-        self.nodes = nodes;
-        if let Some(prev) = prev_entity
-            && let Some(idx) = self.nodes.iter().position(|n| n.entity == prev)
-        {
-            self.cursor = idx;
-        }
-        self.clamp_cursor();
-        self.refresh_preview();
         Ok(())
     }
 
@@ -4223,8 +4263,15 @@ impl App {
         };
         match entity {
             EntityRef::Project { slug, .. } => {
-                self.expanded_projects.remove(&slug);
-                let _ = self.reload_tree();
+                if !self.expanded_projects.remove(&slug) {
+                    if let Ok(proj) = self.repo.load_project(&slug)
+                        && let Some(parent_slug) = proj.parent
+                    {
+                        self.select_project(&parent_slug);
+                    }
+                } else {
+                    let _ = self.reload_tree();
+                }
             }
             EntityRef::Dom {
                 project_slug, slug, ..
@@ -5255,15 +5302,93 @@ impl App {
         }
     }
 
+    /// Returns `(completion_path_with_slash, display_name)` inline parent candidates for
+    /// `/project <arg>`, matching slug prefix, slugified input, or case-insensitive display name.
+    pub fn project_inline_hint_entries(&self) -> Vec<(String, String)> {
+        let Some(arg) = self.command_input.trim_start().strip_prefix("/project ") else {
+            return Vec::new();
+        };
+        let (prefix_with_slash, token) = match arg.rfind('/') {
+            Some(pos) => (&arg[..=pos], &arg[pos + 1..]),
+            None => ("", arg),
+        };
+        let token_trimmed = token.trim_start();
+        let token_lower = token_trimmed.to_ascii_lowercase();
+        let slugified_token = slugify(token_trimmed).ok();
+        let mut parent_slug: Option<String> = None;
+        if !prefix_with_slash.is_empty() {
+            for seg in prefix_with_slash.trim_end_matches('/').split('/') {
+                let seg_slug = match slugify(seg) {
+                    Ok(s) => s,
+                    Err(_) => return Vec::new(),
+                };
+                let Ok(proj) = self.repo.load_project(&seg_slug) else {
+                    return Vec::new();
+                };
+                if proj.parent.as_deref() != parent_slug.as_deref() {
+                    return Vec::new();
+                }
+                parent_slug = Some(proj.slug);
+            }
+        }
+        let Ok(children) = self.repo.list_child_projects(parent_slug.as_deref()) else {
+            return Vec::new();
+        };
+        let selected_slug = match self.selected_entity() {
+            Some(EntityRef::Project { slug, .. }) => Some(slug),
+            _ => None,
+        };
+        let mut out: Vec<(String, String)> = children
+            .into_iter()
+            .filter(|p| {
+                token_lower.is_empty()
+                    || p.slug.starts_with(&token_lower)
+                    || slugified_token
+                        .as_deref()
+                        .is_some_and(|s| p.slug.starts_with(s))
+                    || p.name.to_lowercase().starts_with(&token_lower)
+            })
+            .map(|p| (format!("{prefix_with_slash}{}/", p.slug), p.name))
+            .collect();
+        if let Some(ref sel) = selected_slug {
+            let preferred = format!("{prefix_with_slash}{sel}/");
+            if let Some(pos) = out.iter().position(|(c, _)| c == &preferred) {
+                let item = out.remove(pos);
+                out.insert(0, item);
+            }
+        }
+        out
+    }
+
+    /// Returns inline parent-path completion candidates for `/project <arg>` (formatted with
+    /// trailing `/`), prioritizing the currently selected project when applicable.
+    pub fn project_inline_hint_candidates(&self) -> Vec<String> {
+        self.project_inline_hint_entries()
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect()
+    }
+
     fn handle_command_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc => {
                 self.command_input.clear();
                 self.command_cursor = 0;
+                self.command_hint_idx = None;
                 self.history_index = None;
                 self.mode = Mode::Normal;
             }
             KeyCode::Enter => {
+                if let Some(idx) = self.command_hint_idx {
+                    let candidates = self.project_inline_hint_candidates();
+                    if let Some(cand) = candidates.get(idx) {
+                        self.command_input = format!("/project {cand}");
+                        self.command_cursor = self.command_input.chars().count();
+                        self.command_hint_idx = None;
+                        return;
+                    }
+                    self.command_hint_idx = None;
+                }
                 if let Some(cmd_name) = autocomplete_candidate(&self.command_input) {
                     self.command_input = if command_takes_args(cmd_name) {
                         format!("/{cmd_name} ")
@@ -5271,11 +5396,13 @@ impl App {
                         format!("/{cmd_name}")
                     };
                     self.command_cursor = self.command_input.chars().count();
+                    self.command_hint_idx = None;
                     return;
                 }
                 let raw = self.command_input.clone();
                 self.command_input.clear();
                 self.command_cursor = 0;
+                self.command_hint_idx = None;
                 self.history_index = None;
                 self.mode = Mode::Normal;
                 if !raw.trim().is_empty() {
@@ -5288,6 +5415,7 @@ impl App {
                     let idx = byte_index_at_char(&self.command_input, self.command_cursor - 1);
                     self.command_input.remove(idx);
                     self.command_cursor -= 1;
+                    self.command_hint_idx = None;
                 }
             }
             KeyCode::Delete => {
@@ -5295,6 +5423,7 @@ impl App {
                 if self.command_cursor < len {
                     let idx = byte_index_at_char(&self.command_input, self.command_cursor);
                     self.command_input.remove(idx);
+                    self.command_hint_idx = None;
                 }
             }
             KeyCode::Left => {
@@ -5311,6 +5440,16 @@ impl App {
                 self.command_cursor = self.command_input.chars().count();
             }
             KeyCode::Tab => {
+                if self.command_input.trim_start().starts_with("/project ") {
+                    let candidates = self.project_inline_hint_candidates();
+                    if !candidates.is_empty() {
+                        self.command_hint_idx = Some(match self.command_hint_idx {
+                            None => 0,
+                            Some(i) => (i + 1) % candidates.len(),
+                        });
+                    }
+                    return;
+                }
                 let suggestions = suggest_commands(&self.command_input);
                 if let Some((usage, _)) = suggestions.first() {
                     let cmd_word = usage.split_whitespace().next().unwrap_or("");
@@ -5321,6 +5460,7 @@ impl App {
                             format!("/{cmd_word}")
                         };
                         self.command_cursor = self.command_input.chars().count();
+                        self.command_hint_idx = None;
                     }
                 }
             }
@@ -5335,6 +5475,7 @@ impl App {
                 self.history_index = Some(next_idx);
                 self.command_input = self.command_history[next_idx].clone();
                 self.command_cursor = self.command_input.chars().count();
+                self.command_hint_idx = None;
             }
             KeyCode::Down => {
                 let Some(idx) = self.history_index else {
@@ -5348,11 +5489,13 @@ impl App {
                     self.command_input.clear();
                 }
                 self.command_cursor = self.command_input.chars().count();
+                self.command_hint_idx = None;
             }
             KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 let idx = byte_index_at_char(&self.command_input, self.command_cursor);
                 self.command_input.insert(idx, c);
                 self.command_cursor += 1;
+                self.command_hint_idx = None;
             }
             _ => {}
         }
