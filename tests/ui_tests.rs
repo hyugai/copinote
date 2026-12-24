@@ -922,25 +922,26 @@ fn project_command_inline_hint_tab_switches_and_enter_approves() {
     let mut terminal = Terminal::new(TestBackend::new(100, 16)).unwrap();
     terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
     let initial_screen = buffer_text(&terminal);
-    // Minimal popup and zero placeholders in inline suggestion.
+    // Minimal popup highlights item 1 (`alpha/`) immediately, with zero placeholders.
     assert!(initial_screen.contains("Projects"));
+    assert!(initial_screen.contains("> alpha/"));
     assert!(!initial_screen.contains("<name>"));
     assert!(!initial_screen.contains("<parent>/<child>"));
     assert!(!initial_screen.contains("<child>"));
 
-    // Tab cycles forward (alpha/ -> beta/), Shift-Tab cycles backward (beta/ -> alpha/ -> beta/).
-    app.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-    assert_eq!(app.command_hint_idx, Some(0));
-    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
-    assert!(buffer_text(&terminal).contains("> alpha/"));
-
+    // First Tab advances straight from item 1 (`alpha/`) to item 2 (`beta/`).
     app.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
     assert_eq!(app.command_hint_idx, Some(1));
     terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
     assert!(buffer_text(&terminal).contains("> beta/"));
 
-    app.handle_key_event(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+    // Next Tab wraps back to item 1 (`alpha/`).
+    app.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
     assert_eq!(app.command_hint_idx, Some(0));
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    assert!(buffer_text(&terminal).contains("> alpha/"));
+
+    // Shift-Tab wraps back to item 2 (`beta/`).
     app.handle_key_event(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
     assert_eq!(app.command_hint_idx, Some(1));
 

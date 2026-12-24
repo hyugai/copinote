@@ -5443,10 +5443,8 @@ impl App {
                 if self.command_input.trim_start().starts_with("/project ") {
                     let candidates = self.project_inline_hint_candidates();
                     if !candidates.is_empty() {
-                        self.command_hint_idx = Some(match self.command_hint_idx {
-                            None => 0,
-                            Some(i) => (i + 1) % candidates.len(),
-                        });
+                        let cur = self.command_hint_idx.unwrap_or(0);
+                        self.command_hint_idx = Some((cur + 1) % candidates.len());
                     }
                     return;
                 }
@@ -5468,10 +5466,9 @@ impl App {
                 if self.command_input.trim_start().starts_with("/project ") {
                     let candidates = self.project_inline_hint_candidates();
                     if !candidates.is_empty() {
-                        self.command_hint_idx = Some(match self.command_hint_idx {
-                            None => candidates.len() - 1,
-                            Some(i) => (i + candidates.len() - 1) % candidates.len(),
-                        });
+                        let cur = self.command_hint_idx.unwrap_or(0);
+                        self.command_hint_idx =
+                            Some((cur + candidates.len() - 1) % candidates.len());
                     }
                 }
             }

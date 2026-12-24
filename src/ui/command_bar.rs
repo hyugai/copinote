@@ -345,7 +345,7 @@ pub fn render_suggestions_popup(frame: &mut Frame, command_area: Rect, app: &App
             .unwrap_or(8);
         let width = ((max_len + 6) as u16).max(14).min(command_area.width);
         let popup_area = Rect::new(command_area.x, command_area.y - height, width, height);
-        let active_idx = app.command_hint_idx;
+        let active_idx = Some(app.command_hint_idx.unwrap_or(0));
         let items: Vec<ListItem> = entries
             .iter()
             .take(max_rows)

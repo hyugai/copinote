@@ -241,3 +241,9 @@ src/
 
 - Stripped `<...>` / `[...]` placeholders from `COMMAND_SPECS` (`src/command/mod.rs`) so the `Commands` popup lists bare command names (`/project`, `/note`, `/pdf`, `/open`, `/chapter`, etc.) with compact column width (`/{usage:<10}` in `src/ui/command_bar.rs`).
 - Updated `command_takes_args()` (`src/command/mod.rs`) and `Tab` command completion (`src/app.rs`) to match argument-taking commands explicitly instead of checking `usage.contains(' ')`.
+
+### `/project` `Tab`/`Shift-Tab` Cycle From Item 1
+
+- Highlighted item 1 (`idx = 0`) by default in the `Projects` popup (`src/ui/command_bar.rs`).
+- Updated `Tab` and `Shift-Tab` (`BackTab`) in `handle_command_key()` (`src/app.rs`) to cycle from `command_hint_idx.unwrap_or(0)` instead of `None` so the first `Tab` moves straight from item 1 to item 2.
+- Updated `project_command_inline_hint_tab_switches_and_enter_approves` in `tests/ui_tests.rs`.
