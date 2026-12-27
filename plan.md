@@ -1,137 +1,121 @@
 # AGENTS
 - do NOT modify this file
-- export implementation updates to `implementation.md`
-- always propose plan/fixes and wait for explicit approval
+- export updates to `implementation.md`
+- always propose plan and wait for explicit approval
 
 # expected features
-- hierarchical structure with below entities
+- hierarchical entities
     - project can be nested under another project
         - pop-up window
             - minimalism
-        - inline suggestion
-            - show only the matching name (no placeholders)
-            - Tab/Shift-Tab: moving backward/forward
 
     - project
         - note
             - markdown file
-            - independent or nested under another note
+            - `note`
         - pdf 
-            - chapters as notes
-                - name format: <lowercase-dashed-name>
-                - content: texts underlined by user
+            - chapter = `note`
+                - name: <lowercase-dashed-name>
+                - content: user's underlined texts
                 - logical link to chapter
+            - `note`
+        - `project`
 
 - CRUD operations via `/<command>` (press / to enter `Command mode` + input component at the bottom + `copitask` as for UI/UX)
-    - create
+    - Create
         - /project
         - /pdf 
-            - choose a pdf file via file browser
-            - parse pdf
+            - open external file browser
+            - auto-parse `pdf`
         - /note
-            - effective for projects, notes
-    - read
+    - Read
         - /open
-            - effective
-                - pdf
-            - split into 2 panels
-                - left:
-                    - live note
-                        - support Normal, Insert mode
-                    - file browser
-                - right: pdf viewer with Vim-style
-                    - rendered images
-                    - scrolling
-                    - underline
-    - delete
-        - /del
-            - effective for any currently selected entity
-    - update
+    - Update
         - /refresh
-            - effective
+            - effective for:
                 - pdf 
                 - note linked to a pdf
-            - extract annotated texts that are existing or created by external softwares
+            - extract underlined texts that are existing or created by external softwares
         - /edit
             - alias `i`
             - effective:
                 - note
                 - pdf
+    - Delete
+        - /del
+            - effective for:
+                - project
+                - pdf
+                - note
 
 - append `copinote` to PATH
 
 - storage
     - local
         - $XDG_HOME/copinote
-        - fallback for remote
+        - remote's fallback 
 
     - remote
-        - add indicator
+        - Google Drive sign-in via:
+            - web browser
+            - Google Clound Console client's credentials
+        - indicator
             - `[Syncing]`
             - `[GDrive]`
             - `[Local]`
-        - Google Drive sign-in
-            - prompt user to fill credentials
         - implicit auto-sync
+            - CRUD operations
+            - backrground when exitting from app
 
 # expected UI/UX
-- Vim style
-    - mode
-        - Normal
-            - browsing with j/k movement
-            - relative line number with <number>j/k movement
-                - the current line number should be highlighted, left-indented (not in the same line number column of the other lines)
+- layout
+    - left panel
+        - browser
+    - right panel
+        - `pdf`:
+            - viewer/editor
+        - `note`:
+            - spawn external editor ($EDITOR=vim)
+    - bottom component
+        - user's input
+- modes: 
+    - Normal: Vim-like
 
-            - :w to save
-                - effective for pdf, note
+    - Command
+        - only triggered by the `/`
+        - bottom component
+        - inline suggestion
+            - Tab/Shift-Tab: moving backward/forward
+            - Enter to approve
 
-            - w/b movement
-                - effective for pdf (right panel), note
+    - Visual: Vim-like
+        - `pdf`
+            - key binding: `x`
+            - remote annotation
 
-            - `pdf`
-                - restricted to j/k, up/down movements
-
-            - deletion
-            - inline and global search
-                - effective for note
-
-        - Command
-            - triggered by only the `/`
-            - bottom input box
-
-        - Visual
-            - select
-            - block
-            - delete
-            - undo
-                - effective for pdf
-                - delete any annotations if they exist under selection
-
-        - Insert
-            - effective for
-                - note
-                    - Vim-like Insert mode
-                - pdf
-                    - underline
-
+    - Insert: Vim-like
+        - `pdf`
+            - underline
+    
 - focus mode
-    - triggered when a pdf is open
-    - left column is live note
-    - right column is opened pdf
-    - the browser is now a floating window
-        - triggered by ff, closed by Esc
-            - ff triggers fuzzy finding
-                - if the focus column is left, only note is changed, otherwise chapter
-        - contain notes of that pdf only
-    - content searching
-        - triggered by Ctrl-F
+    - triggered when a pdf is opened
+    - left column
+        - rendered `note`
+    - right column 
+        - `pdf`
+            - global search 
+                - key binding: Ctrl-F
+                - iterate by `n`
+    - browser 
+        - floating window
+        - triggered by `ff`, closed by `Esc`
         - fuzzy finding
+            - if the focus column is left, only note is changed, otherwise chapter
+        - contain notes of that pdf only
 
-- /edit enter modes for that entity
-    - Vim Normal
-    - Vim Insert
-
-- use `copinote update` to update the app
+- update
+    - `copinote update` (manually)
+    - popup notification
 
 - save point
     - save where user left for each chapter
