@@ -718,7 +718,8 @@ fn auto_parse_chapters_with_sections_subsections_and_paragraphs() {
         .repo()
         .load_chapter("inbox", &dom_slug, &dom2.chapters[0])
         .unwrap();
-    assert_eq!(fallback_md, "---\npage: 1\n---\n\n# notes\n");
+    assert_eq!(dom2.chapters[0], "chapters/main.md");
+    assert_eq!(fallback_md, "---\npage: 1\n---\n\n# main\n");
     assert!(!fallback_md.contains("Overview paragraph"));
     assert!(!fallback_md.contains("Closing deep dive remarks."));
 }

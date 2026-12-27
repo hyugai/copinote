@@ -145,13 +145,15 @@ fn command_mode_project_chapter_edit_del_and_quit() {
     assert!(app.active_editor.is_none());
     assert_eq!(app.focus, Focus::Browser);
 
-    // Create a note and verify /edit opens it in RightPanel; Tab returns focus to Browser.
+    // Create a note and verify /edit queues external editor (`$EDITOR`).
     execute_raw(&mut app, "/note Scratch");
     app.handle_key_event(key(KeyCode::Char('i')));
-    assert_eq!(app.focus, Focus::RightPanel);
-    assert_eq!(app.right_panel, RightPanelView::Edit);
-    assert!(matches!(app.active_editor, Some(RightEditor::Note(_))));
-    app.handle_key_event(key(KeyCode::Tab));
+    let req = app
+        .pending_external_edit
+        .take()
+        .expect("expected external edit request for note");
+    assert!(req.path.ends_with("notes/scratch.md"));
+    assert!(app.active_editor.is_none());
     assert_eq!(app.focus, Focus::Browser);
 
     // Create DOM and add chapter via /chapter.
@@ -295,10 +297,16 @@ fn dirty_editor_prompts_before_quit() {
     let (_dir, mut app) = setup_app();
     execute_raw(&mut app, "/project Notes");
     execute_raw(&mut app, "/note Scratch");
-    app.handle_key_event(key(KeyCode::Char('i')));
-    app.handle_key_event(key(KeyCode::Char('o')));
-    app.handle_key_event(key(KeyCode::Char('!'))); // Make note dirty.
-    app.handle_key_event(key(KeyCode::Esc));
+    let content = app.repo().load_note("notes", "notes/scratch.md").unwrap();
+    let mut ed = copinote::editor::ChapterEditor::new(
+        "notes".to_owned(),
+        String::new(),
+        "notes/scratch.md".to_owned(),
+        &content,
+    );
+    ed.insert_char('!');
+    app.active_editor = Some(RightEditor::Note(ed));
+    app.right_panel = RightPanelView::Edit;
     assert!(app.is_dirty());
 
     // Return focus to Browser, then Normal-mode q prompts before quit.
@@ -328,10 +336,16 @@ fn ex_commands_w_q_qbang_and_wq() {
     let (_dir, mut app) = setup_app();
     execute_raw(&mut app, "/project Alpha");
     execute_raw(&mut app, "/note Draft");
-    app.handle_key_event(key(KeyCode::Char('i')));
-    app.handle_key_event(key(KeyCode::Char('o')));
-    app.handle_key_event(key(KeyCode::Char('!')));
-    app.handle_key_event(key(KeyCode::Esc));
+    let content = app.repo().load_note("alpha", "notes/draft.md").unwrap();
+    let mut ed = copinote::editor::ChapterEditor::new(
+        "alpha".to_owned(),
+        String::new(),
+        "notes/draft.md".to_owned(),
+        &content,
+    );
+    ed.insert_char('!');
+    app.active_editor = Some(RightEditor::Note(ed));
+    app.right_panel = RightPanelView::Edit;
     assert!(app.is_dirty());
 
     // :q refuses while dirty.
@@ -349,10 +363,16 @@ fn ex_commands_w_q_qbang_and_wq() {
         .contains('!'));
 
     // :wq saves and closes editor.
-    app.handle_key_event(key(KeyCode::Char('i')));
-    app.handle_key_event(key(KeyCode::Char('o')));
-    app.handle_key_event(key(KeyCode::Char('?')));
-    app.handle_key_event(key(KeyCode::Esc));
+    let mut ed2 = copinote::editor::ChapterEditor::new(
+        "alpha".to_owned(),
+        String::new(),
+        "notes/draft.md".to_owned(),
+        &content,
+    );
+    ed2.insert_char('?');
+    app.active_editor = Some(RightEditor::Note(ed2));
+    app.right_panel = RightPanelView::Edit;
+    app.focus = Focus::RightPanel;
     execute_raw(&mut app, ":wq");
     assert!(!app.has_right_panel());
     assert!(app
@@ -452,19 +472,22 @@ fn exiting_note_or_chapter_edit_restores_last_opened_chapter_or_attached_pdf() {
     app.expand_dom("study", &dom.slug);
     app.reload_tree().unwrap();
 
-    // Case 1: No prior /open -> /edit standalone note -> :q closes to Hidden.
+    // Case 1: Editing a standalone note from Browser queues external editor and stays in Browser.
     app.select_note("study", "notes/scratch.md");
     app.handle_key_event(key(KeyCode::Char('i')));
-    execute_raw(&mut app, ":q");
+    let req = app.pending_external_edit.take().expect("external edit for note");
+    assert!(req.path.ends_with("notes/scratch.md"));
+    app.finish_external_edit(&req);
     assert_eq!(app.right_panel, RightPanelView::Hidden);
+    assert_eq!(app.focus, Focus::Browser);
 
-    // Case 2: No prior /open -> edit chapter note from Browser -> :wq returns to Browser (not Focus Mode).
+    // Case 2: Editing a chapter note from Browser queues external editor and returns to Browser.
     app.select_chapter("study", &dom.slug, &ch2.rel_path);
     app.handle_key_event(key(KeyCode::Char('i')));
-    app.handle_key_event(key(KeyCode::Char('o')));
-    app.handle_key_event(key(KeyCode::Char('!')));
-    app.handle_key_event(key(KeyCode::Esc));
-    execute_raw(&mut app, ":wq");
+    let req = app.pending_external_edit.take().expect("external edit for chapter");
+    assert!(req.path.ends_with(&ch2.rel_path));
+    std::fs::write(&req.path, "# Two\n!\n").unwrap();
+    app.finish_external_edit(&req);
     assert_eq!(app.right_panel, RightPanelView::Hidden);
     assert_eq!(app.focus, Focus::Browser);
     assert!(app
@@ -473,15 +496,18 @@ fn exiting_note_or_chapter_edit_restores_last_opened_chapter_or_attached_pdf() {
         .unwrap()
         .contains('!'));
 
-    // Case 3: Editing a note *inside* Focus Mode -> :q stays in Focus Mode and returns to Live Note.
+    // Case 3: Editing a note *inside* Focus Mode queues external editor with line hint and reloads Live Note.
     app.repo()
         .save_chapter("study", &dom.slug, &ch1.rel_path, "# One\n\nLine 2\n")
         .unwrap();
     app.open_chapter_in_pdf("study", &dom.slug, &ch1.rel_path, "One");
     app.focus = Focus::LiveNote;
+    app.handle_key_event(key(KeyCode::Char('j')));
     app.handle_key_event(key(KeyCode::Char('i')));
-    assert!(app.is_editing_in_focus_mode());
-    execute_raw(&mut app, ":q");
+    let req = app.pending_external_edit.take().expect("external edit from Live Note");
+    assert_eq!(req.line, Some(2));
+    std::fs::write(&req.path, "# One\n\nUpdated Line 2\n").unwrap();
+    app.finish_external_edit(&req);
     assert!(matches!(
         &app.right_panel,
         RightPanelView::OpenDom {
@@ -493,12 +519,18 @@ fn exiting_note_or_chapter_edit_restores_last_opened_chapter_or_attached_pdf() {
         app.live_note.as_ref().map(|n| n.rel_path.as_str()),
         Some(ch1.rel_path.as_str())
     );
+    assert!(app
+        .live_note
+        .as_ref()
+        .unwrap()
+        .to_markdown()
+        .contains("Updated Line 2"));
     assert_eq!(app.focus, Focus::LiveNote);
     assert!(!app.is_editing_in_focus_mode());
     let browser_cursor_before = app.cursor;
     app.handle_key_event(key(KeyCode::Char('j')));
     assert_eq!(app.cursor, browser_cursor_before);
-    assert_eq!(app.live_note.as_ref().unwrap().row, 1);
+    assert_eq!(app.live_note.as_ref().unwrap().row, 2);
 }
 
 #[test]
@@ -624,4 +656,82 @@ fn project_command_supports_root_and_nested_paths_and_rejects_invalid_paths() {
         );
     }
     assert_eq!(app.repo().list_projects().unwrap().len(), 4);
+}
+
+#[test]
+fn note_command_creates_notes_for_selected_pdf_chapter_and_pdf_path() {
+    let (dir, mut app) = setup_app();
+    execute_raw(&mut app, "/project Study");
+    let pdf_path = dir.path().join("optics.pdf");
+    fs::write(&pdf_path, b"%PDF-1.4 stub").unwrap();
+    let dom = app
+        .repo()
+        .create_dom_from_pdf("study", "Optics", &pdf_path, 4)
+        .unwrap();
+    app.expand_project("study");
+    app.reload_tree().unwrap();
+    app.select_pdf("study", &dom.slug);
+
+    // Title-only `/note` with PDF selected creates `chapters/summary.md` under that PDF.
+    execute_raw(&mut app, "/note Summary");
+    assert!(app
+        .repo()
+        .chapter_path("study", &dom.slug, "chapters/summary.md")
+        .exists());
+    let loaded = app.repo().load_dom("study", &dom.slug).unwrap();
+    assert_eq!(loaded.chapters, vec!["chapters/summary.md"]);
+
+    // Duplicate note title under the same PDF returns an error instead of overwriting.
+    execute_raw(&mut app, "/note Summary");
+    assert_eq!(
+        app.status.as_ref().map(|s| s.level),
+        Some(copinote::app::StatusLevel::Error)
+    );
+
+    // With a chapter selected, title-only `/note` creates a sibling note under the same PDF.
+    app.select_chapter("study", &dom.slug, "chapters/summary.md");
+    execute_raw(&mut app, "/note Formulas");
+    assert!(app
+        .repo()
+        .chapter_path("study", &dom.slug, "chapters/formulas.md")
+        .exists());
+
+    // Slash path `/note <project>/<pdf>/<title>` works even when another project is selected.
+    execute_raw(&mut app, "/project Other");
+    execute_raw(&mut app, "/note study/optics/Exercises");
+    assert!(app
+        .repo()
+        .chapter_path("study", &dom.slug, "chapters/exercises.md")
+        .exists());
+    assert_eq!(
+        app.repo().load_dom("study", &dom.slug).unwrap().chapters.len(),
+        3
+    );
+
+    // Cannot nest further beneath a PDF segment.
+    execute_raw(&mut app, "/note study/optics/extra/Nested");
+    assert_eq!(
+        app.status.as_ref().map(|s| s.level),
+        Some(copinote::app::StatusLevel::Error)
+    );
+}
+
+#[test]
+fn pdf_command_accepts_target_project_path() {
+    let dir = TempDir::new().unwrap();
+    let pdf_path = dir.path().join("quantum.pdf");
+    fs::write(&pdf_path, b"%PDF-1.4 stub").unwrap();
+    let repo = Repository::init(Config::for_repo_root(dir.path().join("repo"))).unwrap();
+    let mut app = App::with_pdf_backend(repo, Arc::new(StubPdfBackend)).unwrap();
+    app.set_file_picker(Arc::new(MockPicker(PickOutcome::Selected(pdf_path))));
+
+    execute_raw(&mut app, "/project Research");
+    execute_raw(&mut app, "/project research/Physics");
+    execute_raw(&mut app, "/project Other");
+    assert_eq!(app.active_project_slug().as_deref(), Some("other"));
+
+    // `/pdf research/physics/` imports into `physics` despite `other` being selected.
+    execute_raw(&mut app, "/pdf research/physics/");
+    assert_eq!(app.repo().list_doms("physics").unwrap().len(), 1);
+    assert!(app.repo().list_doms("other").unwrap().is_empty());
 }

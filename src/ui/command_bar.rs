@@ -139,7 +139,7 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
                 "  |  i/a/o: insert  v/Ctrl+Q: visual  f/F: search  :w/:q/:wq  Esc: browser"
             }
             Mode::Normal if is_annotating => {
-                "  |  h/j/k/l gg/G/$ v: vis u: ul d: undo c: cite :w/:q/:q!/:wq"
+                "  |  h/j/k/l gg/G/$ v: vis u: ul x: rm c: cite :w/:q/:q!/:wq"
             }
             Mode::Normal if app.is_focus_mode() => {
                 "  |  j/k: scroll  Up/Dn: page  +/-: zoom  t: text  i: annotate  ff: chapters  Tab: panel  q: exit"
@@ -202,8 +202,8 @@ pub fn render_command_box(frame: &mut Frame, area: Rect, app: &App) {
                     };
                     spans.push(Span::styled(tail, Style::default().fg(Color::DarkGray)));
                 }
-            } else if let Some(arg) = app.command_input.trim_start().strip_prefix("/project ") {
-                let candidates = app.project_inline_hint_candidates();
+            } else if let Some(arg) = app.create_command_arg() {
+                let candidates = app.create_inline_hint_candidates();
                 if let Some(idx) = app.command_hint_idx
                     && let Some(cand) = candidates.get(idx)
                 {
@@ -327,11 +327,16 @@ pub fn render_suggestions_popup(frame: &mut Frame, command_area: Rect, app: &App
         return;
     }
 
-    if app.command_input.trim_start().starts_with("/project ") {
-        let entries = app.project_inline_hint_entries();
+    if app.create_command_arg().is_some() {
+        let entries = app.create_inline_hint_entries();
         if entries.is_empty() {
             return;
         }
+        let popup_title = if app.command_input.trim_start().starts_with("/note ") {
+            " Target "
+        } else {
+            " Projects "
+        };
         let max_rows = entries.len().min(8);
         let height = (max_rows as u16) + 2;
         if command_area.y < height {
@@ -380,7 +385,7 @@ pub fn render_suggestions_popup(frame: &mut Frame, command_area: Rect, app: &App
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Cyan))
-                .title(" Projects "),
+                .title(popup_title),
         );
         frame.render_widget(list, popup_area);
         return;

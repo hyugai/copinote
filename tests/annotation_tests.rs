@@ -135,7 +135,7 @@ fn universal_edit_project_dom_and_chapter_editors() {
         .text
         .contains("effective for notes and PDFs"));
 
-    // Create standalone & nested notes via /note, then edit with Vim :w.
+    // Create standalone & nested notes via /note, then queue external editor with `i`.
     execute_raw(&mut app, "/note Overview");
     execute_raw(&mut app, "/note Details");
     assert!(app.repo().note_path("systems", "notes/overview.md").exists());
@@ -144,35 +144,45 @@ fn universal_edit_project_dom_and_chapter_editors() {
         .note_path("systems", "notes/overview/details.md")
         .exists());
     app.handle_key_event(key(KeyCode::Char('i')));
-    assert!(matches!(app.active_editor, Some(RightEditor::Note(_))));
-    app.handle_key_event(key(KeyCode::Char('o')));
-    for ch in "Nested note body".chars() {
-        app.handle_key_event(key(KeyCode::Char(ch)));
-    }
-    app.handle_key_event(key(KeyCode::Esc));
-    assert!(app.is_dirty());
-    app.handle_key_event(key(KeyCode::Char(':')));
-    app.handle_key_event(key(KeyCode::Char('w')));
-    app.handle_key_event(key(KeyCode::Enter));
-    assert!(!app.is_dirty());
+    let req = app.pending_external_edit.take().expect("external edit for note");
+    assert!(req.path.ends_with("notes/overview/details.md"));
+    fs::write(&req.path, "# Details\nNested note body\n").unwrap();
+    app.finish_external_edit(&req);
     assert!(app
         .repo()
         .load_note("systems", "notes/overview/details.md")
         .unwrap()
         .contains("Nested note body"));
 
-    // Import PDF (auto-creates fallback `c1.raft.md`) and add two chapters.
+    // Import PDF (auto-creates fallback `chapters/main.md`) and add two chapters.
     let pdf_path = dir.path().join("raft.pdf");
     fs::write(&pdf_path, b"%PDF-1.4 mock").unwrap();
     execute_raw(&mut app, &format!("/open {}", pdf_path.display()));
     execute_raw(&mut app, "/chapter Intro");
     execute_raw(&mut app, "/chapter Methods");
 
-    // 2) Edit Chapter note: inline Vim editor (o + insert + Esc + :w; Ctrl-s no longer saves).
+    // 2) Edit Chapter note: queues external editor (`$EDITOR`).
     app.focus = Focus::Browser;
     app.select_chapter("systems", "raft", "chapters/intro.md");
     app.handle_key_event(key(KeyCode::Char('i')));
-    assert!(matches!(app.active_editor, Some(RightEditor::Chapter(_))));
+    let req = app
+        .pending_external_edit
+        .take()
+        .expect("external edit for chapter");
+    assert!(req.path.ends_with("chapters/intro.md"));
+    // Also verify built-in ChapterEditor Vim save semantics directly.
+    let ch_content = app
+        .repo()
+        .load_chapter("systems", "raft", "chapters/intro.md")
+        .unwrap();
+    app.active_editor = Some(RightEditor::Chapter(copinote::editor::ChapterEditor::new(
+        "systems".to_owned(),
+        "raft".to_owned(),
+        "chapters/intro.md".to_owned(),
+        &ch_content,
+    )));
+    app.right_panel = RightPanelView::Edit;
+    app.focus = Focus::RightPanel;
     app.handle_key_event(key(KeyCode::Char('o')));
     for ch in "Hello note".chars() {
         app.handle_key_event(key(KeyCode::Char(ch)));
@@ -265,14 +275,14 @@ fn pdf_annotate_underline_cite_two_way_jump_and_delete_strips_link() {
     let ul = &anns.underlines[0];
     assert_eq!(ul.page, 2);
     assert_eq!(ul.quote, "Consensus requires");
-    assert_eq!(ul.chapter.as_deref(), Some("chapters/paper.md"));
+    assert_eq!(ul.chapter.as_deref(), Some("chapters/main.md"));
 
     // Pressing `c` again does not duplicate the link.
     app.handle_key_event(key(KeyCode::Char('c')));
 
     let ch_md = app
         .repo()
-        .load_chapter("reading", "paper", "chapters/paper.md")
+        .load_chapter("reading", "paper", "chapters/main.md")
         .unwrap();
     assert!(ch_md.contains("> Consensus requires"));
     assert!(!ch_md.contains("copinote://ul/"));
@@ -283,9 +293,14 @@ fn pdf_annotate_underline_cite_two_way_jump_and_delete_strips_link() {
     // Reset to page 1, open chapter editor, jump back to underline via Enter!
     app.pdf_goto_page(1);
     assert_eq!(app.pdf_viewer.as_ref().unwrap().current_page, 1);
-    app.focus = Focus::Browser;
-    app.select_chapter("reading", "paper", "chapters/paper.md");
-    app.handle_key_event(key(KeyCode::Char('i')));
+    app.active_editor = Some(RightEditor::Chapter(copinote::editor::ChapterEditor::new(
+        "reading".to_owned(),
+        "paper".to_owned(),
+        "chapters/main.md".to_owned(),
+        &ch_md,
+    )));
+    app.right_panel = RightPanelView::Edit;
+    app.focus = Focus::RightPanel;
     app.handle_key_event(key(KeyCode::Char('G'))); // Last line has the quote.
     app.handle_key_event(key(KeyCode::Enter));
     assert!(matches!(app.right_panel, RightPanelView::OpenDom { .. }));
@@ -321,7 +336,7 @@ fn pdf_annotate_underline_cite_two_way_jump_and_delete_strips_link() {
         .is_empty());
     let updated_md = app
         .repo()
-        .load_chapter("reading", "paper", "chapters/paper.md")
+        .load_chapter("reading", "paper", "chapters/main.md")
         .unwrap();
     assert!(!updated_md.contains("> Consensus requires"));
     assert!(extract_underline_links(&updated_md).is_empty());
@@ -372,11 +387,15 @@ fn edit_on_closed_pdf_or_focused_pdf_viewer_enters_annotate_mode() {
     assert!(app.active_editor.is_none());
     assert!(app.pdf_viewer.as_ref().unwrap().annotate.active);
 
-    // 3) Focus Browser on Chapter `.md` row and run `/edit` -> opens Chapter Markdown editor.
+    // 3) Focus Browser on Chapter `.md` row and run `/edit` -> queues external editor.
     app.focus = Focus::Browser;
     app.select_chapter("docs", &dom.slug, "chapters/intro.md");
     app.handle_key_event(key(KeyCode::Char('i')));
-    assert!(matches!(app.active_editor, Some(RightEditor::Chapter(_))));
+    let req = app
+        .pending_external_edit
+        .take()
+        .expect("external edit for chapter");
+    assert!(req.path.ends_with("chapters/intro.md"));
 }
 
 #[test]
@@ -392,9 +411,14 @@ fn chapter_editor_w_and_b_word_motions_wrap_and_support_counts() {
     app.repo()
         .save_chapter("docs", "guide", "chapters/notes.md", sample)
         .unwrap();
-    app.focus = Focus::Browser;
-    app.select_chapter("docs", "guide", "chapters/notes.md");
-    app.handle_key_event(key(KeyCode::Char('i')));
+    app.active_editor = Some(RightEditor::Chapter(copinote::editor::ChapterEditor::new(
+        "docs".to_owned(),
+        "guide".to_owned(),
+        "chapters/notes.md".to_owned(),
+        sample,
+    )));
+    app.right_panel = RightPanelView::Edit;
+    app.focus = Focus::RightPanel;
 
     let pos = |app: &App| match app.active_editor.as_ref().unwrap() {
         RightEditor::Chapter(ch) => (ch.row, ch.col),
@@ -507,8 +531,17 @@ fn refresh_targets_focused_chapter_editor_and_reloads_clean_buffer() {
     app.expand_dom("alpha", "paper");
     app.reload_tree().unwrap();
     app.focus = Focus::Browser;
-    app.select_chapter("alpha", "paper", "chapters/paper.md");
-    app.handle_key_event(key(KeyCode::Char('i')));
+    let ch_content = app
+        .repo()
+        .load_chapter("alpha", "paper", "chapters/main.md")
+        .unwrap();
+    app.active_editor = Some(RightEditor::Chapter(copinote::editor::ChapterEditor::new(
+        "alpha".to_owned(),
+        "paper".to_owned(),
+        "chapters/main.md".to_owned(),
+        &ch_content,
+    )));
+    app.right_panel = RightPanelView::Edit;
     app.select_project("other");
     app.focus = Focus::RightPanel; // Focused inside ChapterEditor, not Browser!
 
@@ -557,7 +590,7 @@ fn open_pdf_shows_live_note_with_normal_insert_and_i_enters_pdf_insert_mode() {
         .collect();
     assert!(pdf_insert_screen.contains("[INSERT]"));
     assert!(pdf_insert_screen.contains(" INSERT "));
-    assert!(pdf_insert_screen.contains("chapters/book.md"));
+    assert!(pdf_insert_screen.contains("chapters/main.md"));
 
     // Esc and Tab do NOT exit PDF INSERT; :q exits back to read-only NORMAL in Focus Mode.
     app.handle_key_event(key(KeyCode::Esc));
@@ -607,52 +640,34 @@ fn open_pdf_shows_live_note_with_normal_insert_and_i_enters_pdf_insert_mode() {
     app.handle_key_event(key(KeyCode::Char('d')));
     assert!(!app.live_note.as_ref().unwrap().dirty);
 
-    // Pressing `i` in Live Note enters left-column VIM NORMAL; second `i` enters VIM INSERT.
+    // Pressing `i` in Live Note queues the external editor with the current 1-based line number.
+    app.handle_key_event(key(KeyCode::Char('j')));
     app.handle_key_event(key(KeyCode::Char('i')));
-    assert!(app.is_editing_in_focus_mode());
-    terminal
-        .draw(|frame| copinote::ui::render(frame, &mut app))
-        .unwrap();
-    let edit_normal_screen: String = terminal
-        .backend()
-        .buffer()
-        .content
-        .iter()
-        .map(|c| c.symbol())
-        .collect();
-    assert!(edit_normal_screen.contains(" VIM NORMAL "));
-    assert!(edit_normal_screen.contains("[VIM NORMAL]"));
-
-    app.handle_key_event(key(KeyCode::Char('i')));
-    terminal
-        .draw(|frame| copinote::ui::render(frame, &mut app))
-        .unwrap();
-    let edit_insert_screen: String = terminal
-        .backend()
-        .buffer()
-        .content
-        .iter()
-        .map(|c| c.symbol())
-        .collect();
-    assert!(edit_insert_screen.contains(" VIM INSERT "));
-    assert!(edit_insert_screen.contains("[VIM INSERT]"));
-    for ch in "Quick note".chars() {
-        app.handle_key_event(key(KeyCode::Char(ch)));
-    }
-    app.handle_key_event(key(KeyCode::Esc));
-    assert!(app.is_dirty());
-    execute_raw(&mut app, ":w");
+    let req = app
+        .pending_external_edit
+        .take()
+        .expect("expected external edit from Live Note");
+    assert_eq!(req.line, Some(2));
+    assert!(req.path.ends_with("chapters/main.md"));
+    fs::write(&req.path, "---\npage: 1\n---\n\n# main\nQuick note\n").unwrap();
+    app.finish_external_edit(&req);
+    assert!(app
+        .live_note
+        .as_ref()
+        .unwrap()
+        .to_markdown()
+        .contains("Quick note"));
     assert!(!app.is_dirty());
 
     let saved = app
         .repo()
-        .load_chapter("study", "book", "chapters/book.md")
+        .load_chapter("study", "book", "chapters/main.md")
         .unwrap();
     assert!(saved.contains("Quick note"));
 }
 
 #[test]
-fn pdf_visual_d_undoes_overlapping_annotations_staged_and_persisted() {
+fn pdf_visual_x_removes_overlapping_annotations_staged_and_persisted() {
     let (dir, mut app) = setup_mock_app();
     execute_raw(&mut app, "/project Reading");
     let pdf_path = dir.path().join("paper.pdf");
@@ -679,15 +694,18 @@ fn pdf_visual_d_undoes_overlapping_annotations_staged_and_persisted() {
     let kept_quote = anns_before.underlines[1].quote.clone();
     let ch_before = app
         .repo()
-        .load_chapter("reading", "paper", "chapters/paper.md")
+        .load_chapter("reading", "paper", "chapters/main.md")
         .unwrap();
     assert!(ch_before.contains("> Consensus requires"));
 
-    // Move back up to row 0, select visually across "Consensus", and press `d` to undo.
+    // Move back up to row 0, select visually across "Consensus", and press `x` to remove.
     app.handle_key_event(key(KeyCode::Char('k')));
     app.handle_key_event(key(KeyCode::Char('v')));
     app.handle_key_event(key(KeyCode::Char('l')));
+    // `d` no longer removes annotations in PDF Visual mode.
     app.handle_key_event(key(KeyCode::Char('d')));
+    assert!(!app.pdf_viewer.as_ref().unwrap().dirty);
+    app.handle_key_event(key(KeyCode::Char('x')));
 
     // Removal is staged in memory; disk still has both underlines until :w.
     assert!(app.pdf_viewer.as_ref().unwrap().dirty);
@@ -715,14 +733,14 @@ fn pdf_visual_d_undoes_overlapping_annotations_staged_and_persisted() {
         2
     );
 
-    // Re-open, select row 0 again, press `d`, and :w persists removal + strips chapter quote.
+    // Re-open, select row 0 again, press `x`, and :w persists removal + strips chapter quote.
     app.open_dom_pdf("reading", "paper");
     app.pdf_goto_page(2);
     app.focus = Focus::RightPanel;
     app.handle_key_event(key(KeyCode::Char('i')));
     app.handle_key_event(key(KeyCode::Char('v')));
     app.handle_key_event(key(KeyCode::Char('l')));
-    app.handle_key_event(key(KeyCode::Char('d')));
+    app.handle_key_event(key(KeyCode::Char('x')));
     execute_raw(&mut app, ":w");
 
     let anns_after = app.repo().load_annotations("reading", "paper").unwrap();
@@ -730,7 +748,7 @@ fn pdf_visual_d_undoes_overlapping_annotations_staged_and_persisted() {
     assert_eq!(anns_after.underlines[0].quote, kept_quote);
     let ch_after = app
         .repo()
-        .load_chapter("reading", "paper", "chapters/paper.md")
+        .load_chapter("reading", "paper", "chapters/main.md")
         .unwrap();
     assert!(!ch_after.contains("> Consensus requires"));
     assert!(ch_after.contains(&format!("> {kept_quote}")));
@@ -827,8 +845,17 @@ fn gg_count_g_bottom_g_and_dollar_in_note_and_pdf_edit_modes() {
 
     // 1) Note editing (Normal & Visual): gg, <number>G, G, $.
     app.open_chapter_in_pdf("read", &dom.slug, &ch.rel_path, "notes");
+    let ch_content = app
+        .repo()
+        .load_chapter("read", &dom.slug, &ch.rel_path)
+        .unwrap();
+    app.active_editor = Some(RightEditor::Chapter(copinote::editor::ChapterEditor::new(
+        "read".to_owned(),
+        dom.slug.clone(),
+        ch.rel_path.clone(),
+        &ch_content,
+    )));
     app.focus = Focus::LiveNote;
-    app.handle_key_event(key(KeyCode::Char('i')));
     assert!(app.is_editing_in_focus_mode());
 
     let pos = |app: &App| match app.active_editor.as_ref().unwrap() {

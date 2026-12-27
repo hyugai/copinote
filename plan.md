@@ -5,10 +5,6 @@
 
 # expected features
 - hierarchical entities
-    - project can be nested under another project
-        - pop-up window
-            - minimalism
-
     - project
         - note
             - markdown file
@@ -27,7 +23,14 @@
         - /pdf 
             - open external file browser
             - auto-parse `pdf`
+                - if there's no parsed chatpers, use only note named `main`
         - /note
+        - inline suggestion + popup right above the `bottom component`
+            - effective for: 
+                - /project, /pdf, /note
+            - cycle options with Tab/Shift-Tab 
+            - Enter to confirm the selection
+            - suggest 1 level at a time
     - Read
         - /open
     - Update

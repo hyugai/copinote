@@ -97,4 +97,11 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         | Mode::VisualBlock
         | Mode::ConfirmDelete => {}
     }
+
+    if let Some(notice) = app.update_notice.as_ref()
+        && !app.update_notice_dismissed
+        && !matches!(app.mode, Mode::ConfirmQuit | Mode::Help | Mode::FuzzySearch)
+    {
+        confirm::render_update_notice(frame, notice);
+    }
 }

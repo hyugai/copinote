@@ -820,6 +820,18 @@ pub fn format_gutter_cell(row_idx: usize, cursor_idx: usize, total_rows: usize) 
     }
 }
 
+/// Request to edit a note or chapter Markdown file in an external editor (`$EDITOR`, fallback `vim`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalEditRequest {
+    pub path: PathBuf,
+    pub project_slug: String,
+    /// Empty string for standalone project notes.
+    pub dom_slug: String,
+    pub rel_path: String,
+    /// Optional 1-indexed line number hint (e.g. from search results or Live Note cursor).
+    pub line: Option<usize>,
+}
+
 pub struct App {
     repo: Repository,
     pdf_backend: Arc<dyn PdfBackend>,
@@ -849,6 +861,10 @@ pub struct App {
     pub global_search_only: bool,
     pub focus_content_search: bool,
     pub search_return_focus: Focus,
+    pub last_focus_search_matches: Vec<FuzzyMatch>,
+    pub last_focus_search_idx: usize,
+    pub last_focus_search_query: String,
+    pub pending_external_edit: Option<ExternalEditRequest>,
     pub command_history: Vec<String>,
     history_index: Option<usize>,
     pub status: Option<StatusMessage>,
@@ -866,6 +882,9 @@ pub struct App {
     pub expanded_doms: HashSet<(String, String)>,
     sync_worker: Option<AutoSyncWorker>,
     pub sync_status: SyncStatus,
+    update_rx: Option<std::sync::mpsc::Receiver<crate::update::UpdateNotice>>,
+    pub update_notice: Option<crate::update::UpdateNotice>,
+    pub update_notice_dismissed: bool,
 }
 
 impl App {
@@ -912,6 +931,10 @@ impl App {
             global_search_only: false,
             focus_content_search: false,
             search_return_focus: Focus::RightPanel,
+            last_focus_search_matches: Vec::new(),
+            last_focus_search_idx: 0,
+            last_focus_search_query: String::new(),
+            pending_external_edit: None,
             command_history: Vec::new(),
             history_index: None,
             status: None,
@@ -929,6 +952,9 @@ impl App {
             expanded_doms: HashSet::new(),
             sync_worker: None,
             sync_status: SyncStatus::Unauthenticated,
+            update_rx: None,
+            update_notice: None,
+            update_notice_dismissed: false,
         };
         app.reload_tree()?;
         Ok(app)
@@ -936,6 +962,30 @@ impl App {
 
     pub fn repo(&self) -> &Repository {
         &self.repo
+    }
+
+    pub fn set_update_rx(&mut self, rx: std::sync::mpsc::Receiver<crate::update::UpdateNotice>) {
+        self.update_rx = Some(rx);
+    }
+
+    /// Polls the background update check channel. Returns `true` if a new notice arrived.
+    pub fn poll_update_notice(&mut self) -> bool {
+        let Some(rx) = self.update_rx.as_ref() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(notice) => {
+                self.update_notice = Some(notice);
+                self.update_notice_dismissed = false;
+                self.update_rx = None;
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.update_rx = None;
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+        }
     }
 
     /// Attaches a remote storage backend and starts the non-blocking implicit auto-sync worker,
@@ -1094,15 +1144,54 @@ impl App {
         }
     }
 
+    /// Resolves an existing project slug from a slash-separated project path (`<parent>/<child>`),
+    /// ignoring any trailing `/`. Returns `None` if any segment does not match an existing project.
+    fn resolve_project_path(&self, raw: &str) -> Option<String> {
+        let trimmed = raw.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            return None;
+        }
+        let mut parent_slug: Option<String> = None;
+        for seg in trimmed.split('/') {
+            let seg = seg.trim();
+            if seg.is_empty() {
+                return None;
+            }
+            let seg_slug = slugify(seg).ok()?;
+            let children = self.repo.list_child_projects(parent_slug.as_deref()).ok()?;
+            let found = children
+                .into_iter()
+                .find(|p| p.slug == seg_slug || p.name.eq_ignore_ascii_case(seg))?;
+            parent_slug = Some(found.slug);
+        }
+        parent_slug
+    }
+
     /// Launches the external system file explorer/picker to select a PDF file, then imports/opens it.
-    pub fn pick_and_open_pdf(&mut self, start_dir_arg: Option<&str>) {
-        if self.active_project_slug().is_none() {
+    /// When `arg` matches an existing project path (`<project>/` or `<parent>/<child>/`), imports
+    /// into that target project; otherwise treats `arg` as a filesystem start directory.
+    pub fn pick_and_open_pdf(&mut self, arg: Option<&str>) {
+        let (target_project, start_dir_arg) = match arg.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let as_path = PathBuf::from(raw);
+                if as_path.is_dir() {
+                    (self.active_project_slug(), Some(raw))
+                } else if let Some(proj_slug) = self.resolve_project_path(raw) {
+                    (Some(proj_slug), None)
+                } else {
+                    (self.active_project_slug(), Some(raw))
+                }
+            }
+            None => (self.active_project_slug(), None),
+        };
+
+        let Some(project_slug) = target_project else {
             self.set_status(
                 StatusLevel::Error,
                 "Create or select a project first with /project <name>",
             );
             return;
-        }
+        };
 
         let start_dir = start_dir_arg
             .map(PathBuf::from)
@@ -1120,7 +1209,7 @@ impl App {
         match self.file_picker.pick_pdf(&start_dir) {
             Ok(PickOutcome::Selected(path)) => {
                 let path_str = path.display().to_string();
-                self.import_pdf_to_dom(&path_str);
+                self.import_pdf_to_project(&project_slug, &path_str);
             }
             Ok(PickOutcome::Cancelled) => {
                 self.set_status(StatusLevel::Info, "PDF selection cancelled");
@@ -1268,29 +1357,195 @@ impl App {
         }
     }
 
-    /// Creates a standalone note under the active project, or nests a child note under the selected note.
-    pub fn create_note(&mut self, title: &str) {
-        let (project_slug, parent_rel) = match self.selected_entity() {
-            Some(EntityRef::Project { slug, .. }) => (slug, None),
-            Some(EntityRef::Note {
-                project_slug,
-                rel_path,
-                ..
-            }) => (project_slug, Some(rel_path)),
-            _ => {
+    /// Creates a chapter/note file under a PDF (DOM) without overwriting an existing file.
+    fn create_chapter_for_note(&mut self, project_slug: &str, dom_slug: &str, title: &str) {
+        let slug = match slugify(title) {
+            Ok(s) => s,
+            Err(err) => {
+                self.set_status(StatusLevel::Error, err.to_string());
+                return;
+            }
+        };
+        let desired_rel = crate::domain::chapter::format_chapter_rel_path(&slug);
+        if self
+            .repo
+            .chapter_path(project_slug, dom_slug, &desired_rel)
+            .exists()
+        {
+            self.set_status(
+                StatusLevel::Error,
+                format!("Note '{desired_rel}' already exists under PDF '{dom_slug}'"),
+            );
+            return;
+        }
+        match self.repo.create_chapter(project_slug, dom_slug, title) {
+            Ok(chapter) => {
+                self.expand_project_ancestors(project_slug);
+                self.expand_project(project_slug);
+                self.expand_dom(project_slug, dom_slug);
+                if let Err(err) = self.reload_tree() {
+                    self.set_status(StatusLevel::Error, format!("Reload failed: {err}"));
+                    return;
+                }
+                self.select_chapter(project_slug, dom_slug, &chapter.rel_path);
+                self.trigger_auto_sync();
+                self.set_status(
+                    StatusLevel::Info,
+                    format!("Created note {}", chapter.rel_path),
+                );
+            }
+            Err(err) => self.set_status(StatusLevel::Error, err.to_string()),
+        }
+    }
+
+    /// Creates a standalone note under the active project, nests a child note under the selected
+    /// note, attaches a note/chapter under the selected PDF (DOM), or resolves an explicit
+    /// slash-separated path (`<project>/[.../<parent-note|pdf>/]<title>`).
+    pub fn create_note(&mut self, raw: &str) {
+        let (project_slug, parent_rel, title) = if raw.contains('/') {
+            let segments: Vec<&str> = raw.split('/').map(str::trim).collect();
+            if segments.len() < 2 || segments.iter().any(|s| s.is_empty()) {
                 self.set_status(
                     StatusLevel::Error,
-                    "Select a project or note before running /note",
+                    format!("Invalid note path: '{raw}' (expected <project>/<title> or <title>)"),
                 );
                 return;
+            }
+            let (ancestors, leaf) = segments.split_at(segments.len() - 1);
+            let mut cur_project: Option<String> = None;
+            let mut cur_note_rel: Option<String> = None;
+            let mut cur_dom_slug: Option<String> = None;
+            for seg in ancestors {
+                let seg_slug = match slugify(seg) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        self.set_status(StatusLevel::Error, err.to_string());
+                        return;
+                    }
+                };
+                if cur_dom_slug.is_some() {
+                    self.set_status(
+                        StatusLevel::Error,
+                        format!("Cannot nest under PDF segment '{seg}' in '{raw}'"),
+                    );
+                    return;
+                }
+                if cur_note_rel.is_none() {
+                    let children = self
+                        .repo
+                        .list_child_projects(cur_project.as_deref())
+                        .unwrap_or_default();
+                    if let Some(proj) = children
+                        .into_iter()
+                        .find(|p| p.slug == seg_slug || p.name.eq_ignore_ascii_case(seg))
+                    {
+                        cur_project = Some(proj.slug);
+                        continue;
+                    }
+                }
+                let Some(ref proj_slug) = cur_project else {
+                    self.set_status(
+                        StatusLevel::Error,
+                        format!("Project '{seg}' not found in '{raw}'"),
+                    );
+                    return;
+                };
+                let candidate_rel = match cur_note_rel.as_deref() {
+                    None => format!("{}/{}.md", crate::config::NOTES_DIR_NAME, seg_slug),
+                    Some(parent) => format!(
+                        "{}/{}.md",
+                        crate::domain::note::note_child_dir_rel(parent),
+                        seg_slug
+                    ),
+                };
+                if self.repo.note_path(proj_slug, &candidate_rel).exists() {
+                    cur_note_rel = Some(candidate_rel);
+                    continue;
+                }
+                if cur_note_rel.is_none()
+                    && let Ok(doms) = self.repo.list_doms(proj_slug)
+                    && let Some(dom) = doms
+                        .into_iter()
+                        .find(|d| d.slug == seg_slug || d.title.eq_ignore_ascii_case(seg))
+                {
+                    cur_dom_slug = Some(dom.slug);
+                    continue;
+                }
+                self.set_status(
+                    StatusLevel::Error,
+                    format!("Parent '{seg}' not found under '{proj_slug}' in '{raw}'"),
+                );
+                return;
+            }
+            let Some(proj_slug) = cur_project else {
+                self.set_status(
+                    StatusLevel::Error,
+                    format!("Specify a project before the note title in '{raw}'"),
+                );
+                return;
+            };
+            if let Some(dom_slug) = cur_dom_slug {
+                self.create_chapter_for_note(&proj_slug, &dom_slug, leaf[0]);
+                return;
+            }
+            (proj_slug, cur_note_rel, leaf[0].to_owned())
+        } else {
+            match self.selected_entity() {
+                Some(EntityRef::Project { slug, .. }) => (slug, None, raw.to_owned()),
+                Some(EntityRef::Note {
+                    project_slug,
+                    rel_path,
+                    ..
+                }) => (project_slug, Some(rel_path), raw.to_owned()),
+                Some(EntityRef::Pdf {
+                    project_slug,
+                    dom_slug,
+                    ..
+                })
+                | Some(EntityRef::Dom {
+                    project_slug,
+                    slug: dom_slug,
+                    ..
+                })
+                | Some(EntityRef::Chapter {
+                    project_slug,
+                    dom_slug,
+                    ..
+                }) => {
+                    self.create_chapter_for_note(&project_slug, &dom_slug, raw);
+                    return;
+                }
+                _ if self.is_focus_mode() => {
+                    if let Some((project_slug, dom_slug)) = self
+                        .pdf_viewer
+                        .as_ref()
+                        .map(|v| (v.project_slug.clone(), v.dom_slug.clone()))
+                    {
+                        self.create_chapter_for_note(&project_slug, &dom_slug, raw);
+                        return;
+                    }
+                    self.set_status(
+                        StatusLevel::Error,
+                        "Select a project, PDF, or note before running /note",
+                    );
+                    return;
+                }
+                _ => {
+                    self.set_status(
+                        StatusLevel::Error,
+                        "Select a project, PDF, or note before running /note",
+                    );
+                    return;
+                }
             }
         };
 
         match self
             .repo
-            .create_note(&project_slug, parent_rel.as_deref(), title)
+            .create_note(&project_slug, parent_rel.as_deref(), &title)
         {
             Ok(note) => {
+                self.expand_project_ancestors(&project_slug);
                 self.expand_project(&project_slug);
                 if let Some(parent) = parent_rel {
                     self.expanded_notes.insert((project_slug.clone(), parent));
@@ -1326,9 +1581,8 @@ impl App {
         }
     }
 
-    /// Universal `/edit` command: activates the right-panel editor for the selected entity.
-    /// When focused on the open PDF viewer, always enters PDF annotate mode regardless of
-    /// which Browser row (e.g., a Chapter `.md` file) is currently selected.
+    /// Universal `/edit` command: enters PDF annotate mode for the open PDF viewer, or queues
+    /// launching the external editor (`$EDITOR`, fallback `vim`) for the selected note/chapter.
     pub fn edit_selected_entity(&mut self) {
         if self.focus == Focus::RightPanel
             && let RightPanelView::OpenDom {
@@ -1346,38 +1600,26 @@ impl App {
         {
             if let Some(live) = self.live_note.clone() {
                 let is_note = live.dom_slug.is_empty();
-                let loaded = if is_note {
-                    self.repo.load_note(&live.project_slug, &live.rel_path)
+                let path = if is_note {
+                    self.repo.note_path(&live.project_slug, &live.rel_path)
                 } else {
                     self.repo
-                        .load_chapter(&live.project_slug, &live.dom_slug, &live.rel_path)
+                        .chapter_path(&live.project_slug, &live.dom_slug, &live.rel_path)
                 };
-                match loaded {
-                    Ok(content) => {
-                        let mut ed = ChapterEditor::new(
-                            live.project_slug,
-                            live.dom_slug,
-                            live.rel_path.clone(),
-                            &content,
-                        );
-                        ed.row = live.row.min(ed.lines.len().saturating_sub(1));
-                        let label = if is_note { "Note" } else { "Chapter" };
-                        self.active_editor = Some(if is_note {
-                            RightEditor::Note(ed)
-                        } else {
-                            RightEditor::Chapter(ed)
-                        });
-                        self.focus = Focus::LiveNote;
-                        self.set_status(
-                            StatusLevel::Info,
-                            format!(
-                                "EDIT [{label}]: {} (i: insert, :w to save, :wq to save & close)",
-                                live.rel_path
-                            ),
-                        );
-                    }
-                    Err(err) => self.set_status(StatusLevel::Error, err.to_string()),
+                if !path.exists() {
+                    self.set_status(
+                        StatusLevel::Error,
+                        format!("File not found: {}", path.display()),
+                    );
+                    return;
                 }
+                self.pending_external_edit = Some(ExternalEditRequest {
+                    path,
+                    project_slug: live.project_slug,
+                    dom_slug: live.dom_slug,
+                    rel_path: live.rel_path,
+                    line: Some(live.row + 1),
+                });
                 return;
             }
         }
@@ -1387,7 +1629,6 @@ impl App {
             return;
         };
 
-        let in_focus_mode = self.is_focus_mode();
         match entity {
             EntityRef::Project { .. } | EntityRef::Dom { .. } => {
                 self.set_status(
@@ -1399,53 +1640,45 @@ impl App {
                 project_slug,
                 rel_path,
                 ..
-            } => match self.repo.load_note(&project_slug, &rel_path) {
-                Ok(content) => {
-                    self.active_editor = Some(RightEditor::Note(ChapterEditor::new(
-                        project_slug,
-                        String::new(),
-                        rel_path.clone(),
-                        &content,
-                    )));
-                    if in_focus_mode {
-                        self.focus = Focus::LiveNote;
-                    } else {
-                        self.right_panel = RightPanelView::Edit;
-                        self.focus_right_panel();
-                    }
+            } => {
+                let path = self.repo.note_path(&project_slug, &rel_path);
+                if !path.exists() {
                     self.set_status(
-                        StatusLevel::Info,
-                        format!("EDIT [Note]: {rel_path} (i: insert, w/b: word, :w to save, :wq to save & close)"),
+                        StatusLevel::Error,
+                        format!("Note not found: {}", path.display()),
                     );
+                    return;
                 }
-                Err(err) => self.set_status(StatusLevel::Error, err.to_string()),
-            },
+                self.pending_external_edit = Some(ExternalEditRequest {
+                    path,
+                    project_slug,
+                    dom_slug: String::new(),
+                    rel_path,
+                    line: None,
+                });
+            }
             EntityRef::Chapter {
                 project_slug,
                 dom_slug,
                 rel_path,
                 ..
-            } => match self.repo.load_chapter(&project_slug, &dom_slug, &rel_path) {
-                Ok(content) => {
-                    self.active_editor = Some(RightEditor::Chapter(ChapterEditor::new(
-                        project_slug,
-                        dom_slug,
-                        rel_path.clone(),
-                        &content,
-                    )));
-                    if in_focus_mode {
-                        self.focus = Focus::LiveNote;
-                    } else {
-                        self.right_panel = RightPanelView::Edit;
-                        self.focus_right_panel();
-                    }
+            } => {
+                let path = self.repo.chapter_path(&project_slug, &dom_slug, &rel_path);
+                if !path.exists() {
                     self.set_status(
-                        StatusLevel::Info,
-                        format!("EDIT [Chapter]: {rel_path} (i: insert, :w to save, :wq to save & close)"),
+                        StatusLevel::Error,
+                        format!("Chapter not found: {}", path.display()),
                     );
+                    return;
                 }
-                Err(err) => self.set_status(StatusLevel::Error, err.to_string()),
-            },
+                self.pending_external_edit = Some(ExternalEditRequest {
+                    path,
+                    project_slug,
+                    dom_slug,
+                    rel_path,
+                    line: None,
+                });
+            }
             EntityRef::Pdf {
                 project_slug,
                 dom_slug,
@@ -1454,6 +1687,41 @@ impl App {
                 self.enter_pdf_annotate_mode(project_slug, dom_slug);
             }
         }
+    }
+
+    /// Reloads state and triggers auto-sync after an external editor process exits.
+    pub fn finish_external_edit(&mut self, req: &ExternalEditRequest) {
+        let is_note = req.dom_slug.is_empty();
+        let loaded = if is_note {
+            self.repo.load_note(&req.project_slug, &req.rel_path)
+        } else {
+            self.repo
+                .load_chapter(&req.project_slug, &req.dom_slug, &req.rel_path)
+        };
+        if let Ok(content) = loaded {
+            let matches_live = self.live_note.as_ref().is_some_and(|l| {
+                l.project_slug == req.project_slug
+                    && l.dom_slug == req.dom_slug
+                    && l.rel_path == req.rel_path
+            });
+            if matches_live {
+                let prev_row = self.live_note.as_ref().map(|l| l.row).unwrap_or(0);
+                let mut refreshed = ChapterEditor::new(
+                    req.project_slug.clone(),
+                    req.dom_slug.clone(),
+                    req.rel_path.clone(),
+                    &content,
+                );
+                refreshed.row = prev_row.min(refreshed.lines.len().saturating_sub(1));
+                self.live_note = Some(refreshed);
+            }
+        }
+        let _ = self.reload_tree();
+        if self.is_focus_mode() {
+            self.record_current_chapter_save_point();
+        }
+        self.refresh_preview();
+        self.trigger_auto_sync();
     }
 
     fn enter_pdf_annotate_mode(&mut self, project_slug: String, dom_slug: String) {
@@ -2141,7 +2409,17 @@ impl App {
             );
             return None;
         };
+        self.import_pdf_to_project(&project_slug, raw_path)
+    }
 
+    /// Imports a PDF into the specified target project (extracting outline chapters when present)
+    /// without opening the right-panel PDF viewer.
+    pub fn import_pdf_to_project(
+        &mut self,
+        project_slug: &str,
+        raw_path: &str,
+    ) -> Option<(String, String, usize)> {
+        let project_slug = project_slug.to_owned();
         let source_path = PathBuf::from(raw_path);
         if !source_path.exists() {
             self.set_status(
@@ -2205,6 +2483,8 @@ impl App {
         // Auto-parse PDF into structured chapter `.md` files (idempotent: keeps existing chapters).
         let created_count = self.auto_parse_pdf_chapters(&project_slug, &dom.slug);
 
+        self.expand_project_ancestors(&project_slug);
+        self.expand_project(&project_slug);
         self.expand_dom(&project_slug, &dom.slug);
         let _ = self.reload_tree();
         self.select_pdf(&project_slug, &dom.slug);
@@ -2250,7 +2530,7 @@ impl App {
             extract_chapter_entries(&outline)
         } else if dom.chapters.is_empty() {
             vec![ChapterSection {
-                title: dom.title.clone(),
+                title: "main".to_owned(),
                 page: 1,
                 children: Vec::new(),
             }]
@@ -3187,6 +3467,9 @@ impl App {
         self.right_panel = RightPanelView::Hidden;
         self.live_note = None;
         self.last_opened_chapter = None;
+        self.last_focus_search_matches.clear();
+        self.last_focus_search_idx = 0;
+        self.last_focus_search_query.clear();
         self.show_floating_browser = false;
         self.floating_cursor = 0;
         self.floating_query.clear();
@@ -5056,6 +5339,18 @@ impl App {
                     self.focus = Focus::Browser;
                 }
             }
+            KeyCode::Char('n') if self.is_focus_mode() && readonly_pdf => {
+                self.pending_g = false;
+                self.pending_f = false;
+                self.count_buffer.clear();
+                self.step_focus_search_match(true);
+            }
+            KeyCode::Char('N') if self.is_focus_mode() && readonly_pdf => {
+                self.pending_g = false;
+                self.pending_f = false;
+                self.count_buffer.clear();
+                self.step_focus_search_match(false);
+            }
             KeyCode::Esc => {
                 let had_pending = self.pending_g
                     || self.pending_f
@@ -5069,6 +5364,8 @@ impl App {
                     if self.show_floating_browser {
                         self.show_floating_browser = false;
                         self.focus = Focus::RightPanel;
+                    } else if self.update_notice.is_some() && !self.update_notice_dismissed {
+                        self.update_notice_dismissed = true;
                     } else if self.has_right_panel() && !self.is_focus_mode() {
                         self.close_right_panel();
                     }
@@ -5120,58 +5417,11 @@ impl App {
                 let matches = self.fuzzy_matches();
                 if let Some(selected) = matches.get(self.fuzzy_selected).cloned() {
                     if is_focus_search {
-                        self.record_current_chapter_save_point();
-                        if let Some(page_num) = selected.matched_page {
-                            self.pdf_goto_page(page_num);
-                            self.focus = Focus::RightPanel;
-                        } else if let EntityRef::Chapter {
-                            project_slug,
-                            dom_slug,
-                            rel_path,
-                            display_name,
-                        } = &selected.entity
-                        {
-                            if return_focus == Focus::LiveNote {
-                                if let Ok(content) =
-                                    self.repo.load_chapter(project_slug, dom_slug, rel_path)
-                                {
-                                    let mut note_ed = ChapterEditor::new(
-                                        project_slug.clone(),
-                                        dom_slug.clone(),
-                                        rel_path.clone(),
-                                        &content,
-                                    );
-                                    if let Some(line_idx) = selected.matched_line {
-                                        note_ed.row =
-                                            line_idx.min(note_ed.lines.len().saturating_sub(1));
-                                    }
-                                    note_ed.search_query = query.clone();
-                                    self.live_note = Some(note_ed);
-                                }
-                                self.last_opened_chapter = Some((
-                                    project_slug.clone(),
-                                    dom_slug.clone(),
-                                    rel_path.clone(),
-                                ));
-                                self.focus = Focus::LiveNote;
-                            } else {
-                                self.open_chapter_in_pdf(
-                                    project_slug,
-                                    dom_slug,
-                                    rel_path,
-                                    display_name,
-                                );
-                                if let Some(live) = self.live_note.as_mut()
-                                    && let Some(line_idx) = selected.matched_line
-                                {
-                                    live.row = line_idx.min(live.lines.len().saturating_sub(1));
-                                    live.search_query = query.clone();
-                                }
-                                self.focus = return_focus;
-                            }
-                        } else {
-                            self.focus = return_focus;
-                        }
+                        let chosen_idx = self.fuzzy_selected.min(matches.len().saturating_sub(1));
+                        self.last_focus_search_matches = matches;
+                        self.last_focus_search_idx = chosen_idx;
+                        self.last_focus_search_query = query.clone();
+                        self.jump_to_focus_search_match(&selected, &query, return_focus);
                         self.fuzzy_input.clear();
                         self.fuzzy_cursor = 0;
                         self.fuzzy_selected = 0;
@@ -5237,20 +5487,8 @@ impl App {
                         && let Some(line_idx) = selected.matched_line
                     {
                         self.edit_selected_entity();
-                        if let Some(RightEditor::Chapter(ch) | RightEditor::Note(ch)) =
-                            self.active_editor.as_mut()
-                        {
-                            ch.row = line_idx.min(ch.lines.len().saturating_sub(1));
-                            if let Some(col) = ch.lines[ch.row]
-                                .to_lowercase()
-                                .find(&query.to_lowercase())
-                            {
-                                ch.col = ch.lines[ch.row][..col].chars().count();
-                            } else {
-                                ch.col = 0;
-                            }
-                            ch.search_query = query;
-                            ch.search_forward = true;
+                        if let Some(req) = self.pending_external_edit.as_mut() {
+                            req.line = Some(line_idx + 1);
                         }
                     } else {
                         self.focus = Focus::Browser;
@@ -5302,12 +5540,110 @@ impl App {
         }
     }
 
-    /// Returns `(completion_path_with_slash, display_name)` inline parent candidates for
-    /// `/project <arg>`, matching slug prefix, slugified input, or case-insensitive display name.
-    pub fn project_inline_hint_entries(&self) -> Vec<(String, String)> {
-        let Some(arg) = self.command_input.trim_start().strip_prefix("/project ") else {
+    fn jump_to_focus_search_match(
+        &mut self,
+        selected: &FuzzyMatch,
+        query: &str,
+        return_focus: Focus,
+    ) {
+        self.record_current_chapter_save_point();
+        if let Some(page_num) = selected.matched_page {
+            self.pdf_goto_page(page_num);
+            self.focus = Focus::RightPanel;
+        } else if let EntityRef::Chapter {
+            project_slug,
+            dom_slug,
+            rel_path,
+            display_name,
+        } = &selected.entity
+        {
+            if return_focus == Focus::LiveNote {
+                if let Ok(content) = self.repo.load_chapter(project_slug, dom_slug, rel_path) {
+                    let mut note_ed = ChapterEditor::new(
+                        project_slug.clone(),
+                        dom_slug.clone(),
+                        rel_path.clone(),
+                        &content,
+                    );
+                    if let Some(line_idx) = selected.matched_line {
+                        note_ed.row = line_idx.min(note_ed.lines.len().saturating_sub(1));
+                    }
+                    note_ed.search_query = query.to_owned();
+                    self.live_note = Some(note_ed);
+                }
+                self.last_opened_chapter = Some((
+                    project_slug.clone(),
+                    dom_slug.clone(),
+                    rel_path.clone(),
+                ));
+                self.focus = Focus::LiveNote;
+            } else {
+                self.open_chapter_in_pdf(project_slug, dom_slug, rel_path, display_name);
+                if let Some(live) = self.live_note.as_mut()
+                    && let Some(line_idx) = selected.matched_line
+                {
+                    live.row = line_idx.min(live.lines.len().saturating_sub(1));
+                    live.search_query = query.to_owned();
+                }
+                self.focus = return_focus;
+            }
+        } else {
+            self.focus = return_focus;
+        }
+    }
+
+    /// Steps to the next (`forward == true`) or previous Focus Mode `Ctrl-F` match, wrapping around.
+    pub fn step_focus_search_match(&mut self, forward: bool) {
+        let len = self.last_focus_search_matches.len();
+        if len == 0 {
+            return;
+        }
+        let next_idx = if forward {
+            (self.last_focus_search_idx + 1) % len
+        } else {
+            (self.last_focus_search_idx + len - 1) % len
+        };
+        self.last_focus_search_idx = next_idx;
+        let selected = self.last_focus_search_matches[next_idx].clone();
+        let query = self.last_focus_search_query.clone();
+        let return_focus = if self.focus == Focus::LiveNote {
+            Focus::LiveNote
+        } else {
+            Focus::RightPanel
+        };
+        self.jump_to_focus_search_match(&selected, &query, return_focus);
+    }
+
+    /// Returns `(command_prefix_with_space, arg_slice)` when typing a Create command that
+    /// supports 1-level-at-a-time inline suggestions (`/project `, `/pdf `, or `/note `).
+    pub fn create_command_prefix_and_arg(&self) -> Option<(&'static str, &str)> {
+        let trimmed = self.command_input.trim_start();
+        if let Some(a) = trimmed.strip_prefix("/project ") {
+            Some(("/project ", a))
+        } else if let Some(a) = trimmed.strip_prefix("/pdf ") {
+            Some(("/pdf ", a))
+        } else if let Some(a) = trimmed.strip_prefix("/note ") {
+            Some(("/note ", a))
+        } else {
+            None
+        }
+    }
+
+    /// Returns the argument slice when typing a Create command that supports 1-level-at-a-time
+    /// inline suggestions (`/project <arg>`, `/pdf <arg>`, or `/note <arg>`).
+    pub fn create_command_arg(&self) -> Option<&str> {
+        self.create_command_prefix_and_arg().map(|(_, arg)| arg)
+    }
+
+    /// Returns `(completion_path_with_slash, display_name)` 1-level-at-a-time inline candidates
+    /// for `/project <arg>` / `/pdf <arg>` (projects only) or `/note <arg>` (projects, PDFs,
+    /// and nested notes).
+    pub fn create_inline_hint_entries(&self) -> Vec<(String, String)> {
+        let Some((prefix, arg)) = self.create_command_prefix_and_arg() else {
             return Vec::new();
         };
+        let is_note = prefix == "/note ";
+
         let (prefix_with_slash, token) = match arg.rfind('/') {
             Some(pos) => (&arg[..=pos], &arg[pos + 1..]),
             None => ("", arg),
@@ -5315,58 +5651,193 @@ impl App {
         let token_trimmed = token.trim_start();
         let token_lower = token_trimmed.to_ascii_lowercase();
         let slugified_token = slugify(token_trimmed).ok();
-        let mut parent_slug: Option<String> = None;
+
+        let mut parent_project: Option<String> = None;
+        let mut parent_note_rel: Option<String> = None;
+        let mut parent_dom_slug: Option<String> = None;
+
         if !prefix_with_slash.is_empty() {
             for seg in prefix_with_slash.trim_end_matches('/').split('/') {
                 let seg_slug = match slugify(seg) {
                     Ok(s) => s,
                     Err(_) => return Vec::new(),
                 };
-                let Ok(proj) = self.repo.load_project(&seg_slug) else {
-                    return Vec::new();
-                };
-                if proj.parent.as_deref() != parent_slug.as_deref() {
+                if parent_dom_slug.is_some() {
                     return Vec::new();
                 }
-                parent_slug = Some(proj.slug);
+                if parent_note_rel.is_none() {
+                    let children = self
+                        .repo
+                        .list_child_projects(parent_project.as_deref())
+                        .unwrap_or_default();
+                    if let Some(proj) = children
+                        .into_iter()
+                        .find(|p| p.slug == seg_slug || p.name.eq_ignore_ascii_case(seg))
+                    {
+                        parent_project = Some(proj.slug);
+                        continue;
+                    }
+                }
+                if !is_note {
+                    return Vec::new();
+                }
+                let Some(ref proj_slug) = parent_project else {
+                    return Vec::new();
+                };
+                let candidate_rel = match parent_note_rel.as_deref() {
+                    None => format!("{}/{}.md", crate::config::NOTES_DIR_NAME, seg_slug),
+                    Some(parent) => format!(
+                        "{}/{}.md",
+                        crate::domain::note::note_child_dir_rel(parent),
+                        seg_slug
+                    ),
+                };
+                if self.repo.note_path(proj_slug, &candidate_rel).exists() {
+                    parent_note_rel = Some(candidate_rel);
+                    continue;
+                }
+                if parent_note_rel.is_none()
+                    && let Ok(doms) = self.repo.list_doms(proj_slug)
+                    && let Some(dom) = doms
+                        .into_iter()
+                        .find(|d| d.slug == seg_slug || d.title.eq_ignore_ascii_case(seg))
+                {
+                    parent_dom_slug = Some(dom.slug);
+                    continue;
+                }
+                return Vec::new();
             }
         }
-        let Ok(children) = self.repo.list_child_projects(parent_slug.as_deref()) else {
+
+        // Once inside a PDF (`<project>/<pdf>/`), stop suggesting deeper levels so the user
+        // types the note title and presses Enter.
+        if parent_dom_slug.is_some() {
             return Vec::new();
-        };
-        let selected_slug = match self.selected_entity() {
-            Some(EntityRef::Project { slug, .. }) => Some(slug),
-            _ => None,
-        };
-        let mut out: Vec<(String, String)> = children
-            .into_iter()
-            .filter(|p| {
-                token_lower.is_empty()
+        }
+
+        let mut out: Vec<(String, String)> = Vec::new();
+
+        // 1. Child projects (only before descending into a note or PDF).
+        if parent_note_rel.is_none()
+            && let Ok(children) = self.repo.list_child_projects(parent_project.as_deref())
+        {
+            for p in children {
+                let matches = token_lower.is_empty()
                     || p.slug.starts_with(&token_lower)
                     || slugified_token
                         .as_deref()
                         .is_some_and(|s| p.slug.starts_with(s))
-                    || p.name.to_lowercase().starts_with(&token_lower)
-            })
-            .map(|p| (format!("{prefix_with_slash}{}/", p.slug), p.name))
-            .collect();
-        if let Some(ref sel) = selected_slug {
-            let preferred = format!("{prefix_with_slash}{sel}/");
-            if let Some(pos) = out.iter().position(|(c, _)| c == &preferred) {
-                let item = out.remove(pos);
-                out.insert(0, item);
+                    || p.name.to_lowercase().starts_with(&token_lower);
+                if matches {
+                    out.push((format!("{prefix_with_slash}{}/", p.slug), p.name));
+                }
             }
+        }
+
+        // 2. For `/note`, also list 1-level child notes and PDFs once inside a project.
+        if is_note && let Some(ref proj_slug) = parent_project {
+            if parent_note_rel.is_none()
+                && let Ok(doms) = self.repo.list_doms(proj_slug)
+            {
+                for d in doms {
+                    let matches = token_lower.is_empty()
+                        || d.slug.starts_with(&token_lower)
+                        || slugified_token
+                            .as_deref()
+                            .is_some_and(|s| d.slug.starts_with(s))
+                        || d.title.to_lowercase().starts_with(&token_lower);
+                    if matches {
+                        out.push((format!("{prefix_with_slash}{}/", d.slug), d.title));
+                    }
+                }
+            }
+
+            let notes_level: Vec<crate::domain::Note> = if let Ok(all) = self.repo.list_notes(proj_slug)
+            {
+                match parent_note_rel.as_deref() {
+                    None => all,
+                    Some(target_rel) => {
+                        fn find_children(
+                            notes: Vec<crate::domain::Note>,
+                            target: &str,
+                        ) -> Option<Vec<crate::domain::Note>> {
+                            for n in notes {
+                                if n.rel_path == target {
+                                    return Some(n.children);
+                                }
+                                if let Some(found) = find_children(n.children, target) {
+                                    return Some(found);
+                                }
+                            }
+                            None
+                        }
+                        find_children(all, target_rel).unwrap_or_default()
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+
+            for n in notes_level {
+                let stem = n
+                    .rel_path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&n.rel_path)
+                    .strip_suffix(".md")
+                    .unwrap_or(&n.rel_path);
+                let matches = token_lower.is_empty()
+                    || stem.starts_with(&token_lower)
+                    || slugified_token
+                        .as_deref()
+                        .is_some_and(|s| stem.starts_with(s))
+                    || n.title.to_lowercase().starts_with(&token_lower);
+                if matches {
+                    out.push((format!("{prefix_with_slash}{stem}/"), n.title));
+                }
+            }
+        }
+
+        // Prioritize the currently selected project (or PDF when running `/note`).
+        match self.selected_entity() {
+            Some(EntityRef::Project { slug, .. }) => {
+                let preferred = format!("{prefix_with_slash}{slug}/");
+                if let Some(pos) = out.iter().position(|(c, _)| c == &preferred) {
+                    let item = out.remove(pos);
+                    out.insert(0, item);
+                }
+            }
+            Some(EntityRef::Pdf { dom_slug, .. })
+            | Some(EntityRef::Dom { slug: dom_slug, .. })
+            | Some(EntityRef::Chapter { dom_slug, .. })
+                if is_note =>
+            {
+                let preferred = format!("{prefix_with_slash}{dom_slug}/");
+                if let Some(pos) = out.iter().position(|(c, _)| c == &preferred) {
+                    let item = out.remove(pos);
+                    out.insert(0, item);
+                }
+            }
+            _ => {}
         }
         out
     }
 
-    /// Returns inline parent-path completion candidates for `/project <arg>` (formatted with
-    /// trailing `/`), prioritizing the currently selected project when applicable.
-    pub fn project_inline_hint_candidates(&self) -> Vec<String> {
-        self.project_inline_hint_entries()
+    pub fn create_inline_hint_candidates(&self) -> Vec<String> {
+        self.create_inline_hint_entries()
             .into_iter()
             .map(|(path, _)| path)
             .collect()
+    }
+
+    /// Backwards-compatible wrapper for `/project` inline suggestions.
+    pub fn project_inline_hint_entries(&self) -> Vec<(String, String)> {
+        self.create_inline_hint_entries()
+    }
+
+    /// Backwards-compatible wrapper for `/project` inline completion paths.
+    pub fn project_inline_hint_candidates(&self) -> Vec<String> {
+        self.create_inline_hint_candidates()
     }
 
     fn handle_command_key(&mut self, key: KeyEvent) {
@@ -5379,11 +5850,11 @@ impl App {
                 self.mode = Mode::Normal;
             }
             KeyCode::Enter => {
-                if self.command_input.trim_start().starts_with("/project ") {
-                    let candidates = self.project_inline_hint_candidates();
+                if let Some((prefix, _)) = self.create_command_prefix_and_arg() {
+                    let candidates = self.create_inline_hint_candidates();
                     if !candidates.is_empty() {
                         let idx = self.command_hint_idx.unwrap_or(0).min(candidates.len() - 1);
-                        self.command_input = format!("/project {}", candidates[idx]);
+                        self.command_input = format!("{prefix}{}", candidates[idx]);
                         self.command_cursor = self.command_input.chars().count();
                         self.command_hint_idx = None;
                         return;
@@ -5441,8 +5912,8 @@ impl App {
                 self.command_cursor = self.command_input.chars().count();
             }
             KeyCode::Tab => {
-                if self.command_input.trim_start().starts_with("/project ") {
-                    let candidates = self.project_inline_hint_candidates();
+                if self.create_command_arg().is_some() {
+                    let candidates = self.create_inline_hint_candidates();
                     if !candidates.is_empty() {
                         let cur = self.command_hint_idx.unwrap_or(0);
                         self.command_hint_idx = Some((cur + 1) % candidates.len());
@@ -5464,8 +5935,8 @@ impl App {
                 }
             }
             KeyCode::BackTab => {
-                if self.command_input.trim_start().starts_with("/project ") {
-                    let candidates = self.project_inline_hint_candidates();
+                if self.create_command_arg().is_some() {
+                    let candidates = self.create_inline_hint_candidates();
                     if !candidates.is_empty() {
                         let cur = self.command_hint_idx.unwrap_or(0);
                         self.command_hint_idx =
@@ -5806,6 +6277,24 @@ impl App {
                 let n = ch.take_count();
                 ch.move_up(n);
             }
+            KeyCode::Char('n') => {
+                ch.pending_g = false;
+                ch.pending_d = false;
+                ch.count_buffer.clear();
+                self.pending_f = false;
+                self.live_note = Some(ch);
+                self.step_focus_search_match(true);
+                return;
+            }
+            KeyCode::Char('N') => {
+                ch.pending_g = false;
+                ch.pending_d = false;
+                ch.count_buffer.clear();
+                self.pending_f = false;
+                self.live_note = Some(ch);
+                self.step_focus_search_match(false);
+                return;
+            }
             KeyCode::Char('q') => {
                 ch.pending_g = false;
                 ch.pending_d = false;
@@ -5820,6 +6309,9 @@ impl App {
                 ch.pending_d = false;
                 ch.count_buffer.clear();
                 self.pending_f = false;
+                if self.update_notice.is_some() && !self.update_notice_dismissed {
+                    self.update_notice_dismissed = true;
+                }
             }
             _ => {
                 ch.pending_g = false;
@@ -6382,7 +6874,7 @@ impl App {
                 self.reload_pdf_page_image();
                 true
             }
-            KeyCode::Char('d')
+            KeyCode::Char('x')
                 if self
                     .pdf_viewer
                     .as_ref()

@@ -207,8 +207,20 @@ fn renders_chapter_editor_vim_badge_and_quit_confirm() {
     let mut app = App::new(repo).unwrap();
     app.expand_dom("notes", &dom.slug);
     app.reload_tree().unwrap();
-    app.select_chapter("notes", &dom.slug, "chapters/intro.md");
-    app.edit_selected_entity();
+    let ch_content = app
+        .repo()
+        .load_chapter("notes", &dom.slug, "chapters/intro.md")
+        .unwrap();
+    app.active_editor = Some(copinote::editor::RightEditor::Chapter(
+        copinote::editor::ChapterEditor::new(
+            "notes".to_owned(),
+            dom.slug.clone(),
+            "chapters/intro.md".to_owned(),
+            &ch_content,
+        ),
+    ));
+    app.right_panel = copinote::app::RightPanelView::Edit;
+    app.focus = copinote::app::Focus::RightPanel;
     app.handle_key_event(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
     app.handle_key_event(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
     app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
@@ -428,8 +440,20 @@ fn normal_mode_deletion_dd_dw_d_end_and_browser_dd() {
     app.expand_project("alpha");
     app.expand_dom("alpha", &dom.slug);
     app.reload_tree().unwrap();
-    app.select_chapter("alpha", &dom.slug, "chapters/intro.md");
-    app.edit_selected_entity();
+    let ch_content = app
+        .repo()
+        .load_chapter("alpha", &dom.slug, "chapters/intro.md")
+        .unwrap();
+    app.active_editor = Some(copinote::editor::RightEditor::Chapter(
+        copinote::editor::ChapterEditor::new(
+            "alpha".to_owned(),
+            dom.slug.clone(),
+            "chapters/intro.md".to_owned(),
+            &ch_content,
+        ),
+    ));
+    app.right_panel = copinote::app::RightPanelView::Edit;
+    app.focus = copinote::app::Focus::RightPanel;
 
     // dw deletes "one "
     app.handle_key_event(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
@@ -482,8 +506,17 @@ fn chapter_editor_inline_search_f_forward_f_backward_and_highlights() {
     let mut app = App::new(repo).unwrap();
     app.expand_project("notes");
     app.reload_tree().unwrap();
-    app.select_note("notes", "notes/search.md");
-    app.edit_selected_entity();
+    let note_content = app.repo().load_note("notes", "notes/search.md").unwrap();
+    app.active_editor = Some(copinote::editor::RightEditor::Note(
+        copinote::editor::ChapterEditor::new(
+            "notes".to_owned(),
+            String::new(),
+            "notes/search.md".to_owned(),
+            &note_content,
+        ),
+    ));
+    app.right_panel = copinote::app::RightPanelView::Edit;
+    app.focus = copinote::app::Focus::RightPanel;
 
     // Forward search with `f` + "alpha" + Enter -> jumps to row 1 col 5 ("Alpha").
     app.handle_key_event(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
@@ -556,8 +589,17 @@ fn slash_during_edit_opens_global_note_search_and_jumps_to_line() {
     let mut app = App::new(repo).unwrap();
     app.expand_project("alpha");
     app.reload_tree().unwrap();
-    app.select_note("alpha", "notes/source.md");
-    app.edit_selected_entity();
+    let src_content = app.repo().load_note("alpha", "notes/source.md").unwrap();
+    app.active_editor = Some(copinote::editor::RightEditor::Note(
+        copinote::editor::ChapterEditor::new(
+            "alpha".to_owned(),
+            String::new(),
+            "notes/source.md".to_owned(),
+            &src_content,
+        ),
+    ));
+    app.right_panel = copinote::app::RightPanelView::Edit;
+    app.focus = copinote::app::Focus::RightPanel;
 
     // Press `/` inside `/edit` -> enters global note-content search (NOT Command mode).
     app.handle_key_event(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
@@ -580,18 +622,16 @@ fn slash_during_edit_opens_global_note_search_and_jumps_to_line() {
     assert!(screen.contains(":3"));
     assert!(screen.contains("Needle quantum concept here"));
 
-    // Enter jumps directly to target.md line 2 (0-indexed) inside /edit with query highlighted.
+    // Enter queues external editor on target.md with 1-indexed line 3 hint.
     app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(app.mode, Mode::Normal);
     assert!(!app.global_search_only);
-    assert_eq!(app.focus, copinote::app::Focus::RightPanel);
-    let Some(copinote::editor::RightEditor::Note(ch)) = app.active_editor.as_ref() else {
-        panic!("expected note editor for target.md");
-    };
-    assert_eq!(ch.rel_path, "notes/target.md");
-    assert_eq!(ch.row, 2);
-    assert_eq!(ch.col, 2);
-    assert_eq!(ch.search_query, "needle");
+    let req = app
+        .pending_external_edit
+        .take()
+        .expect("expected external edit for target.md");
+    assert_eq!(req.rel_path, "notes/target.md");
+    assert_eq!(req.line, Some(3));
 }
 
 #[test]
@@ -747,8 +787,6 @@ fn live_note_shows_full_wrapped_last_line_when_scrolled_to_bottom() {
 
 #[test]
 fn editing_note_in_focus_mode_stays_in_left_column_and_keeps_pdf_open() {
-    use copinote::command::handlers::execute_raw;
-
     let dir = TempDir::new().unwrap();
     let repo = Repository::init(Config::for_repo_root(dir.path())).unwrap();
     repo.create_project("Books", "").unwrap();
@@ -767,10 +805,15 @@ fn editing_note_in_focus_mode_stays_in_left_column_and_keeps_pdf_open() {
     assert!(app.is_focus_mode());
     assert!(!app.is_editing_in_focus_mode());
 
-    // Press `i` from Live Note -> stays in Focus Mode (PDF stays on right), Vim editor on left.
+    // Press `i` from Live Note -> stays in Focus Mode (PDF stays on right) and queues external editor.
     app.handle_key_event(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
     assert!(app.is_focus_mode());
-    assert!(app.is_editing_in_focus_mode());
+    let req = app
+        .pending_external_edit
+        .take()
+        .expect("expected external edit request from Live Note");
+    assert_eq!(req.rel_path, ch.rel_path);
+    assert_eq!(req.line, Some(1));
     assert!(matches!(
         app.right_panel,
         copinote::app::RightPanelView::OpenDom { .. }
@@ -781,30 +824,25 @@ fn editing_note_in_focus_mode_stays_in_left_column_and_keeps_pdf_open() {
     let mut terminal = Terminal::new(backend).unwrap();
     terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
     let screen = buffer_text(&terminal);
-    assert!(screen.contains("[VIM NORMAL]"), "expected left-column Vim editor:\n{screen}");
+    assert!(screen.contains("[NORMAL]"), "expected rendered Live Note:\n{screen}");
     assert!(screen.contains("Alpha"), "expected PDF viewer to remain open on right:\n{screen}");
     assert!(
         screen.contains("Page 1/3"),
         "expected PDF page indicator on right:\n{screen}"
     );
 
-    // Tab and Esc in VIM NORMAL are blocked from leaving edit mode in Focus Mode.
-    app.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-    assert_eq!(app.focus, copinote::app::Focus::LiveNote);
-    assert!(app.is_editing_in_focus_mode());
-    app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    assert!(app.is_editing_in_focus_mode());
-    assert_eq!(app.focus, copinote::app::Focus::LiveNote);
-
-    // Edit content, save & close with :wq -> returns to read-only Live Note on left with PDF open.
-    app.handle_key_event(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
-    app.handle_key_event(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE));
-    app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    execute_raw(&mut app, ":wq");
+    // Simulate external edit saving to disk -> finish_external_edit refreshes Live Note.
+    std::fs::write(&req.path, "# notes\nUpdated via $EDITOR!\n").unwrap();
+    app.finish_external_edit(&req);
     assert!(app.is_focus_mode());
     assert!(!app.is_editing_in_focus_mode());
     assert_eq!(app.focus, copinote::app::Focus::LiveNote);
-    assert!(app.live_note.as_ref().unwrap().to_markdown().contains('!'));
+    assert!(app
+        .live_note
+        .as_ref()
+        .unwrap()
+        .to_markdown()
+        .contains("Updated via $EDITOR!"));
 }
 
 #[test]
@@ -992,4 +1030,206 @@ fn project_command_inline_hint_tab_switches_and_enter_approves() {
     assert!(buffer_text(&terminal).contains("> sr-quantum/"));
     app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(app.command_input, "/project sr-quantum/");
+}
+
+#[test]
+fn note_command_suggests_one_level_at_a_time_and_creates_nested_note() {
+    let dir = TempDir::new().unwrap();
+    let repo = Repository::init(Config::for_repo_root(dir.path())).unwrap();
+    repo.create_project("Alpha", "").unwrap();
+    repo.create_project_under("Sub", "", Some("alpha")).unwrap();
+    repo.create_note("alpha", None, "Overview").unwrap();
+    repo.create_note("alpha", Some("notes/overview.md"), "Deep").unwrap();
+
+    let mut app = App::new(repo).unwrap();
+    app.reload_tree().unwrap();
+
+    // Level 0: `/note ` lists root project `alpha/` only (not `sub/` or `overview/`).
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+    for c in "note ".chars() {
+        app.handle_key_event(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    assert_eq!(app.create_inline_hint_candidates(), vec!["alpha/"]);
+    let mut terminal = Terminal::new(TestBackend::new(90, 16)).unwrap();
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    let s0 = buffer_text(&terminal);
+    assert!(s0.contains(" Target "));
+    assert!(s0.contains("> alpha/"));
+    assert!(!s0.contains("sub/"));
+
+    // Enter confirms level 0 -> `/note alpha/`.
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.command_input, "/note alpha/");
+
+    // Level 1: `/note alpha/` lists 1 level: child project `sub/` and top-level note `overview/`.
+    let level1 = app.create_inline_hint_candidates();
+    assert_eq!(level1, vec!["alpha/sub/", "alpha/overview/"]);
+
+    // Tab selects `alpha/overview/`, Enter confirms.
+    app.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.command_input, "/note alpha/overview/");
+
+    // Level 2: `/note alpha/overview/` lists child note `deep/`.
+    assert_eq!(
+        app.create_inline_hint_candidates(),
+        vec!["alpha/overview/deep/"]
+    );
+
+    // Type new leaf title and press Enter to create nested note under `notes/overview.md`.
+    for c in "Summary".chars() {
+        app.handle_key_event(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app
+        .repo()
+        .note_path("alpha", "notes/overview/summary.md")
+        .exists());
+}
+
+#[test]
+fn focus_mode_ctrl_f_n_and_shift_n_iterate_matches() {
+    let dir = TempDir::new().unwrap();
+    let repo = Repository::init(Config::for_repo_root(dir.path())).unwrap();
+    repo.create_project("Books", "").unwrap();
+    let pdf_path = dir.path().join("waves.pdf");
+    std::fs::write(&pdf_path, b"%PDF-1.4 stub").unwrap();
+    let dom = repo
+        .create_dom_from_pdf("books", "Waves", &pdf_path, 5)
+        .unwrap();
+    let ch = repo.create_chapter("books", &dom.slug, "Main").unwrap();
+
+    let mut app = App::new(repo).unwrap();
+    app.open_chapter_in_pdf("books", &dom.slug, &ch.rel_path, "main");
+    if let Some(viewer) = app.pdf_viewer.as_mut() {
+        viewer.search_index = Some(vec![
+            (2, vec!["photon energy formula".to_owned()]),
+            (4, vec!["photon momentum vector".to_owned()]),
+        ]);
+    }
+    app.focus = copinote::app::Focus::RightPanel;
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+    for c in "photon".chars() {
+        app.handle_key_event(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.pdf_viewer.as_ref().unwrap().current_page, 2);
+
+    // `n` jumps to next match (page 4), next `n` wraps to page 2, `N` steps back to page 4.
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+    assert_eq!(app.pdf_viewer.as_ref().unwrap().current_page, 4);
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+    assert_eq!(app.pdf_viewer.as_ref().unwrap().current_page, 2);
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT));
+    assert_eq!(app.pdf_viewer.as_ref().unwrap().current_page, 4);
+}
+
+#[test]
+fn live_note_renders_styled_markdown_and_update_notice_popup_dismisses() {
+    let dir = TempDir::new().unwrap();
+    let repo = Repository::init(Config::for_repo_root(dir.path())).unwrap();
+    repo.create_project("Books", "").unwrap();
+    let pdf_path = dir.path().join("md.pdf");
+    std::fs::write(&pdf_path, b"%PDF-1.4 stub").unwrap();
+    let dom = repo.create_dom_from_pdf("books", "Md", &pdf_path, 2).unwrap();
+    let ch = repo.create_chapter("books", &dom.slug, "Main").unwrap();
+    repo.save_chapter(
+        "books",
+        &dom.slug,
+        &ch.rel_path,
+        "# Heading\n> quoted text\n- bullet **bold** `code`\n",
+    )
+    .unwrap();
+
+    let mut app = App::new(repo).unwrap();
+    app.open_chapter_in_pdf("books", &dom.slug, &ch.rel_path, "main");
+    app.update_notice = Some(copinote::update::UpdateNotice {
+        behind_count: 2,
+        latest_commit: "abc1234 polish ui".to_owned(),
+    });
+
+    let mut terminal = Terminal::new(TestBackend::new(110, 20)).unwrap();
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    let screen = buffer_text(&terminal);
+
+    // Rendered Markdown strips raw delimiters and renders clean markers.
+    assert!(screen.contains("Heading"));
+    assert!(!screen.contains("# Heading"));
+    assert!(screen.contains("│ quoted text"));
+    assert!(screen.contains("• bullet bold code"));
+    assert!(!screen.contains("**bold**"));
+    assert!(!screen.contains("`code`"));
+
+    // Update notification popup is visible until dismissed by Esc.
+    assert!(screen.contains("Update Available"));
+    assert!(screen.contains("2 new commits"));
+    assert!(screen.contains("copinote update"));
+
+    app.focus = copinote::app::Focus::LiveNote;
+    app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.update_notice_dismissed);
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    assert!(!buffer_text(&terminal).contains("Update Available"));
+}
+
+#[test]
+fn pdf_and_note_commands_suggest_one_level_projects_and_pdfs() {
+    let dir = TempDir::new().unwrap();
+    let repo = Repository::init(Config::for_repo_root(dir.path())).unwrap();
+    repo.create_project("Alpha", "").unwrap();
+    repo.create_project_under("Sub", "", Some("alpha")).unwrap();
+    repo.create_project("Beta", "").unwrap();
+    let pdf_path = dir.path().join("guide.pdf");
+    std::fs::write(&pdf_path, b"%PDF-1.4 stub").unwrap();
+    repo.create_dom_from_pdf("alpha", "Guide", &pdf_path, 3)
+        .unwrap();
+
+    let mut app = App::new(repo).unwrap();
+    app.reload_tree().unwrap();
+
+    // `/pdf ` suggests root projects 1 level at a time (`alpha/`, `beta/`), Tab cycles, Enter confirms.
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+    for c in "pdf ".chars() {
+        app.handle_key_event(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    assert_eq!(app.create_inline_hint_candidates(), vec!["alpha/", "beta/"]);
+    let mut terminal = Terminal::new(TestBackend::new(90, 16)).unwrap();
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    let pdf_popup = buffer_text(&terminal);
+    assert!(pdf_popup.contains(" Projects "));
+    assert!(pdf_popup.contains("> alpha/"));
+    assert!(!pdf_popup.contains("sub/"));
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.command_input, "/pdf alpha/");
+    assert_eq!(app.create_inline_hint_candidates(), vec!["alpha/sub/"]);
+
+    // Escape and test `/note alpha/` includes PDF `guide/` alongside child project `sub/`.
+    app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+    for c in "note alpha/".chars() {
+        app.handle_key_event(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    assert_eq!(
+        app.create_inline_hint_candidates(),
+        vec!["alpha/sub/", "alpha/guide/"]
+    );
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    assert!(buffer_text(&terminal).contains("guide/"));
+
+    // Select `alpha/guide/` via Tab + Enter -> inside PDF, no deeper suggestions.
+    app.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.command_input, "/note alpha/guide/");
+    assert!(app.create_inline_hint_candidates().is_empty());
+
+    // Type note title and press Enter to attach note under PDF `guide`.
+    for c in "KeyTakeaways".chars() {
+        app.handle_key_event(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app
+        .repo()
+        .chapter_path("alpha", "guide", "chapters/keytakeaways.md")
+        .exists());
 }

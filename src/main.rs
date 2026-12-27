@@ -1,6 +1,7 @@
 use std::env;
 use std::io;
 use std::panic;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use crossterm::cursor::SetCursorStyle;
@@ -13,7 +14,10 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui_image::picker::{Picker, ProtocolType};
 
-use copinote::app::{App, Focus, Mode, RightPanelView, parse_font_size, parse_image_protocol};
+use copinote::app::{
+    App, ExternalEditRequest, Focus, Mode, RightPanelView, StatusLevel, parse_font_size,
+    parse_image_protocol,
+};
 use copinote::config::Config;
 use copinote::editor::RightEditor;
 use copinote::storage::Repository;
@@ -78,6 +82,49 @@ fn restore_terminal() {
         SetCursorStyle::DefaultUserShape,
         LeaveAlternateScreen
     );
+}
+
+fn spawn_external_editor(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    req: &ExternalEditRequest,
+) -> Result<(), String> {
+    let editor_raw = env::var("EDITOR")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "vim".to_owned());
+    let mut parts = editor_raw.split_whitespace();
+    let bin = parts
+        .next()
+        .ok_or_else(|| "EDITOR is empty".to_owned())?;
+    let extra_args: Vec<&str> = parts.collect();
+
+    let base_name = std::path::Path::new(bin)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(bin);
+    let supports_plus_line = matches!(base_name, "vim" | "nvim" | "vi" | "view" | "nano");
+
+    restore_terminal();
+    let _ = terminal.show_cursor();
+
+    let mut cmd = Command::new(bin);
+    cmd.args(extra_args);
+    if supports_plus_line && let Some(line) = req.line {
+        cmd.arg(format!("+{line}"));
+    }
+    cmd.arg(&req.path);
+    let status = cmd.status();
+
+    let _ = enable_raw_mode();
+    let _ = execute!(terminal.backend_mut(), EnterAlternateScreen);
+    let _ = terminal.clear();
+
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(format!("Editor '{bin}' exited with status {s}")),
+        Err(e) => Err(format!("Failed to launch editor '{bin}': {e}")),
+    }
 }
 
 fn main() -> anyhow::Result<()> {
@@ -151,11 +198,15 @@ fn main() -> anyhow::Result<()> {
     }
 
     let mut app = App::new(repo)?;
-    if let Some(client) =
+    let has_remote_sync = if let Some(client) =
         copinote::remote::gdrive::GoogleDriveClient::from_storage_root(&config.storage_root)
     {
         app.enable_remote_sync(std::sync::Arc::new(client));
-    }
+        true
+    } else {
+        false
+    };
+    app.set_update_rx(copinote::update::spawn_update_check());
 
     let prev_hook = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
@@ -213,13 +264,26 @@ fn main() -> anyhow::Result<()> {
             if app.poll_sync_status() {
                 needs_redraw = true;
             }
+            if app.poll_update_notice() {
+                needs_redraw = true;
+            }
+            if let Some(req) = app.pending_external_edit.take() {
+                if let Err(err) = spawn_external_editor(&mut terminal, &req) {
+                    app.set_status(StatusLevel::Error, err);
+                }
+                app.finish_external_edit(&req);
+                current_shape = CursorShape::Default;
+                last_activity = Instant::now();
+                needs_redraw = true;
+            }
             if last_activity.elapsed() >= IDLE_IMAGE_RELEASE {
                 app.release_idle_composited_image();
             }
 
             if needs_redraw {
                 let has_overlay = app.show_floating_browser
-                    || matches!(app.mode, Mode::Help | Mode::ConfirmQuit | Mode::FuzzySearch);
+                    || matches!(app.mode, Mode::Help | Mode::ConfirmQuit | Mode::FuzzySearch)
+                    || (app.update_notice.is_some() && !app.update_notice_dismissed);
                 if prev_overlay && !has_overlay {
                     // Force Ratatui to re-emit Sixel/Kitty sequences after any popup closes.
                     terminal.clear()?;
@@ -267,5 +331,17 @@ fn main() -> anyhow::Result<()> {
 
     restore_terminal();
     terminal.show_cursor()?;
+
+    if has_remote_sync
+        && let Ok(exe) = env::current_exe()
+    {
+        let _ = Command::new(exe)
+            .arg("sync")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+
     run_result
 }

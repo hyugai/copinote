@@ -157,18 +157,29 @@ fn expand_collapse_and_tab_focus_cycling() {
     app.handle_key_event(key(KeyCode::Tab));
     assert_eq!(app.focus, Focus::Browser);
 
-    // Once right panel is open (/edit on Note), Tab toggles Browser <-> RightPanel.
+    // Editing a note queues the external editor (`$EDITOR`, fallback `vim`) without leaving Browser.
     app.repo().create_note("project-01", None, "Scratch").unwrap();
     app.reload_tree().unwrap();
     app.select_note("project-01", "notes/scratch.md");
     app.edit_selected_entity();
-    assert_eq!(app.focus, Focus::RightPanel);
-    app.focus = Focus::Browser; // Return focus to Browser keeping clean panel open.
+    let req = app
+        .pending_external_edit
+        .take()
+        .expect("expected external edit request for note");
+    assert!(req.path.ends_with("notes/scratch.md"));
+    assert_eq!(app.focus, Focus::Browser);
+    assert!(!app.has_right_panel());
+
+    // Once right panel is open (PDF viewer), Tab toggles RightPanel <-> LiveNote.
+    app.select_pdf("project-01", &dom.slug);
+    app.open_dom_pdf("project-01", &dom.slug);
     assert!(app.has_right_panel());
+    assert_eq!(app.focus, Focus::RightPanel);
+    app.handle_key_event(key(KeyCode::Tab));
+    assert_eq!(app.focus, Focus::LiveNote);
     app.handle_key_event(key(KeyCode::Tab));
     assert_eq!(app.focus, Focus::RightPanel);
-    app.focus = Focus::Browser;
-    app.handle_key_event(key(KeyCode::Esc)); // Closes clean right panel
+    app.handle_key_event(key(KeyCode::Char('q')));
     assert!(!app.has_right_panel());
 
     // Pressing / enters Command mode.

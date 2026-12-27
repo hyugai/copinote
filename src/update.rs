@@ -2,8 +2,91 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Notification payload when upstream has newer commits than local `HEAD`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateNotice {
+    pub behind_count: usize,
+    pub latest_commit: String,
+}
+
+/// Checks upstream (`@{u}`) without blocking stdin or prompting for credentials.
+/// Silently returns `None` when offline, detached, or missing a repo/remote.
+pub fn check_for_updates() -> Option<UpdateNotice> {
+    let env_override = std::env::var("COPINOTE_REPO_DIR").ok();
+    let repo_dir = resolve_repo_dir(env_override.as_deref()).ok()?;
+
+    let fetch = Command::new("git")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "-c",
+            "http.lowSpeedLimit=1000",
+            "-c",
+            "http.lowSpeedTime=5",
+            "-C",
+        ])
+        .arg(&repo_dir)
+        .args(["fetch", "--quiet"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()?;
+    if !fetch.success() {
+        return None;
+    }
+
+    let count_out = Command::new("git")
+        .arg("-C")
+        .arg(&repo_dir)
+        .args(["rev-list", "--count", "HEAD..@{u}"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !count_out.status.success() {
+        return None;
+    }
+    let behind_count: usize = String::from_utf8_lossy(&count_out.stdout)
+        .trim()
+        .parse()
+        .ok()?;
+    if behind_count == 0 {
+        return None;
+    }
+
+    let latest_commit = Command::new("git")
+        .arg("-C")
+        .arg(&repo_dir)
+        .args(["log", "-1", "--format=%h %s", "@{u}"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_default();
+
+    Some(UpdateNotice {
+        behind_count,
+        latest_commit,
+    })
+}
+
+/// Spawns a detached background thread that checks for upstream updates and delivers a notice
+/// if newer commits exist.
+pub fn spawn_update_check() -> mpsc::Receiver<UpdateNotice> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        if let Some(notice) = check_for_updates() {
+            let _ = tx.send(notice);
+        }
+    });
+    rx
+}
 
 /// Resolves the Copinote source repository root:
 /// 1. `COPINOTE_REPO_DIR` env override when non-empty.

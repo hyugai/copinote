@@ -80,3 +80,45 @@ Press Esc, q, or Enter to close.";
     let paragraph = Paragraph::new(text).block(block).wrap(Wrap { trim: false });
     frame.render_widget(paragraph, area);
 }
+
+/// Renders a compact, non-blocking top-right notification popup when a newer commit is available.
+pub fn render_update_notice(frame: &mut Frame, notice: &crate::update::UpdateNotice) {
+    let screen = frame.area();
+    let width = 48u16.min(screen.width.saturating_sub(2));
+    let height = 5u16.min(screen.height);
+    if width < 20 || height < 4 {
+        return;
+    }
+    let area = Rect::new(
+        screen.right().saturating_sub(width + 1),
+        screen.y.saturating_add(1),
+        width,
+        height,
+    );
+    frame.render_widget(Clear, area);
+
+    let plural = if notice.behind_count == 1 {
+        "commit"
+    } else {
+        "commits"
+    };
+    let summary = if notice.latest_commit.is_empty() {
+        format!("{} new {plural} available.", notice.behind_count)
+    } else {
+        format!(
+            "{} new {plural}: {}",
+            notice.behind_count, notice.latest_commit
+        )
+    };
+    let text = format!("{summary}\nRun: copinote update  (Esc: dismiss)");
+    let block = Block::default()
+        .title(" Update Available ")
+        .borders(Borders::ALL)
+        .border_style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        );
+    let paragraph = Paragraph::new(text).block(block).wrap(Wrap { trim: true });
+    frame.render_widget(paragraph, area);
+}

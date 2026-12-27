@@ -197,6 +197,200 @@ fn wrap_line_ranges(text: &str, max_width: usize) -> Vec<(usize, usize)> {
     ranges
 }
 
+fn parse_inline_markdown(input: &str, base: Style) -> Vec<(String, Style)> {
+    let chars: Vec<char> = input.chars().collect();
+    let len = chars.len();
+    let mut i = 0usize;
+    let mut buf = String::new();
+    let mut out = Vec::new();
+
+    let flush = |buf: &mut String, out: &mut Vec<(String, Style)>, style: Style| {
+        if !buf.is_empty() {
+            out.push((std::mem::take(buf), style));
+        }
+    };
+
+    while i < len {
+        // Inline code: `code`
+        if chars[i] == '`'
+            && let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '`')
+            && rel_end > 0
+        {
+            flush(&mut buf, &mut out, base);
+            let code: String = chars[i + 1..i + 1 + rel_end].iter().collect();
+            out.push((code, base.fg(Color::Yellow)));
+            i += rel_end + 2;
+            continue;
+        }
+        // Bold: **text**
+        if chars[i] == '*'
+            && i + 1 < len
+            && chars[i + 1] == '*'
+            && let Some(rel_end) = chars[i + 2..]
+                .windows(2)
+                .position(|w| w[0] == '*' && w[1] == '*')
+            && rel_end > 0
+        {
+            flush(&mut buf, &mut out, base);
+            let bold_text: String = chars[i + 2..i + 2 + rel_end].iter().collect();
+            out.push((bold_text, base.add_modifier(Modifier::BOLD)));
+            i += rel_end + 4;
+            continue;
+        }
+        // Italic: *text*
+        if chars[i] == '*'
+            && i + 1 < len
+            && !chars[i + 1].is_whitespace()
+            && let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '*')
+            && rel_end > 0
+        {
+            flush(&mut buf, &mut out, base);
+            let italic_text: String = chars[i + 1..i + 1 + rel_end].iter().collect();
+            out.push((italic_text, base.add_modifier(Modifier::ITALIC)));
+            i += rel_end + 2;
+            continue;
+        }
+        // Link: [label](url)
+        if chars[i] == '['
+            && let Some(close_bracket) = chars[i + 1..].iter().position(|&c| c == ']')
+        {
+            let after_bracket = i + 1 + close_bracket + 1;
+            if after_bracket < len
+                && chars[after_bracket] == '('
+                && let Some(close_paren) = chars[after_bracket + 1..].iter().position(|&c| c == ')')
+            {
+                flush(&mut buf, &mut out, base);
+                let label: String = chars[i + 1..i + 1 + close_bracket].iter().collect();
+                out.push((
+                    label,
+                    base.fg(Color::Cyan).add_modifier(Modifier::UNDERLINED),
+                ));
+                i = after_bracket + 1 + close_paren + 1;
+                continue;
+            }
+        }
+        buf.push(chars[i]);
+        i += 1;
+    }
+    flush(&mut buf, &mut out, base);
+    if out.is_empty() {
+        out.push((String::new(), base));
+    }
+    out
+}
+
+fn render_markdown_line_runs(text: &str, max_width: usize) -> Vec<(String, Style)> {
+    let trimmed = text.trim();
+    if trimmed.len() >= 3
+        && (trimmed.chars().all(|c| c == '-')
+            || trimmed.chars().all(|c| c == '*')
+            || trimmed.chars().all(|c| c == '_'))
+    {
+        return vec![("─".repeat(max_width.max(1)), Style::default().fg(Color::DarkGray))];
+    }
+
+    // Headings (# .. ######)
+    let hashes = text.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes) && text.as_bytes().get(hashes) == Some(&b' ') {
+        let content = &text[hashes + 1..];
+        let color = match hashes {
+            1 => Color::Cyan,
+            2 => Color::Yellow,
+            3 => Color::Green,
+            _ => Color::Magenta,
+        };
+        let style = Style::default().fg(color).add_modifier(Modifier::BOLD);
+        return parse_inline_markdown(content, style);
+    }
+
+    // Blockquotes (> ...)
+    if let Some(rest) = text.strip_prefix("> ") {
+        let mut runs = vec![("│ ".to_owned(), Style::default().fg(Color::Cyan))];
+        runs.extend(parse_inline_markdown(
+            rest,
+            Style::default()
+                .fg(Color::Gray)
+                .add_modifier(Modifier::ITALIC),
+        ));
+        return runs;
+    }
+    if text == ">" {
+        return vec![("│".to_owned(), Style::default().fg(Color::Cyan))];
+    }
+
+    // Bullet lists (- item / * item)
+    let indent_len = text.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+    let indent = &text[..indent_len];
+    let after_indent = &text[indent_len..];
+    if let Some(rest) = after_indent
+        .strip_prefix("- ")
+        .or_else(|| after_indent.strip_prefix("* "))
+    {
+        let mut runs = vec![(
+            format!("{indent}• "),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )];
+        runs.extend(parse_inline_markdown(rest, Style::default().fg(Color::White)));
+        return runs;
+    }
+
+    parse_inline_markdown(text, Style::default().fg(Color::White))
+}
+
+fn wrap_styled_runs(runs: Vec<(String, Style)>, max_width: usize) -> Vec<Vec<(String, Style)>> {
+    let width = max_width.max(1);
+    let mut flat: Vec<(char, Style)> = Vec::new();
+    for (seg, style) in runs {
+        for ch in seg.chars() {
+            flat.push((ch, style));
+        }
+    }
+    let total = flat.len();
+    if total == 0 {
+        return vec![Vec::new()];
+    }
+
+    let mut lines: Vec<Vec<(String, Style)>> = Vec::new();
+    let mut start = 0usize;
+    while start < total {
+        let mut col_w = 0usize;
+        let mut end = start;
+        let mut last_ws_after = None;
+        while end < total {
+            let cw = char_display_width(flat[end].0);
+            if end > start && col_w + cw > width {
+                break;
+            }
+            col_w += cw;
+            if flat[end].0.is_whitespace() {
+                last_ws_after = Some(end + 1);
+            }
+            end += 1;
+        }
+        if end < total
+            && let Some(ws) = last_ws_after
+            && ws > start
+        {
+            end = ws;
+        }
+        let mut line_runs: Vec<(String, Style)> = Vec::new();
+        for &(ch, style) in &flat[start..end] {
+            if let Some((last_s, last_st)) = line_runs.last_mut()
+                && *last_st == style
+            {
+                last_s.push(ch);
+            } else {
+                line_runs.push((ch.to_string(), style));
+            }
+        }
+        lines.push(line_runs);
+        start = end;
+    }
+    lines
+}
+
 pub fn render_chapter_editor(
     frame: &mut Frame,
     area: Rect,
@@ -273,6 +467,43 @@ pub fn render_chapter_editor(
         } else {
             editor.visual_span_for_row(idx)
         };
+        if is_live_note {
+            let md_runs = render_markdown_line_runs(text, content_width);
+            let wrapped = wrap_styled_runs(md_runs, content_width);
+            for (c_idx, chunk_runs) in wrapped.into_iter().enumerate() {
+                if idx == editor.row {
+                    if c_idx == 0 {
+                        cursor_vrow = visual_lines.len();
+                    }
+                    current_line_end_vrow = visual_lines.len();
+                }
+                let mut spans = if c_idx == 0 {
+                    vec![Span::styled(gutter.text.clone(), g_style)]
+                } else {
+                    vec![Span::styled(blank_gutter.clone(), g_style)]
+                };
+                let mut line_w = 0usize;
+                for (s, mut st) in chunk_runs {
+                    if highlight_live_line {
+                        st = st.bg(Color::DarkGray);
+                    }
+                    line_w += Span::raw(s.as_str()).width();
+                    spans.push(Span::styled(s, st));
+                }
+                if highlight_live_line {
+                    let pad = content_width.saturating_sub(line_w);
+                    if pad > 0 {
+                        spans.push(Span::styled(
+                            " ".repeat(pad),
+                            Style::default().bg(Color::DarkGray),
+                        ));
+                    }
+                }
+                visual_lines.push(Line::from(spans));
+            }
+            continue;
+        }
+
         let chunks = wrap_line_ranges(text, content_width);
         let chunk_count = chunks.len();
 
