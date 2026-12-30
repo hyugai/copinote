@@ -10,7 +10,7 @@
 |---|---|
 | **Tech Stack** | Rust (edition 2024) + `ratatui` `0.29` + `crossterm` `0.28` |
 | **PDF Rendering** | Poppler CLI (`pdfinfo`, `pdftoppm -aa yes -aaVector yes`, `pdftotext -bbox-layout`, `pdftohtml -xml`) behind `PdfBackend` trait |
-| **Embedded Annotations** | Pure-Rust `lopdf` `0.48` (`/Underline`, `/Highlight`, `/Squiggly`, heuristic horizontal `/Line` & `/Ink`, `/StrikeOut`, `/Text`, `/FreeText`, inherited `/Rotate`, empty-password decrypt) |
+| **Embedded Annotations** | Pure-Rust `lopdf` `0.48` (`default-features = false`, no `rayon` thread pool) — `/Underline`, `/Highlight`, `/Squiggly`, heuristic horizontal `/Line` & `/Ink`, `/StrikeOut`, `/Text`, `/FreeText`, inherited `/Rotate`, empty-password decrypt |
 | **Terminal Images** | `icy_sixel` `0.1.3` (dither-free adaptive 256-color Sixel, `Quality::LOW`, mild `unsharpen(0.6, 8)`) + `ratatui-image` `4` fallback (Kitty / iTerm2 / Halfblocks); defaults to `sixel` |
 | **Cell Sizing & `tmux`** | `Picker::from_query_stdio()` with `crossterm::terminal::window_size()` fallback; raw Sixel default in `tmux` (6-px band clamped, `P2=0` opaque); optional `COPINOTE_TMUX_PASSTHROUGH=1` |
 | **Storage Root** | `$XDG_HOME/copinote` → `$XDG_DATA_HOME/copinote` → `~/.local/share/copinote` (fallback: repo-local `.copinote/` in dev/tests) |
@@ -30,7 +30,7 @@
 
 ## 2. Dependencies (`Cargo.toml`)
 
-`anyhow`, `base64`, `chrono`, `crossterm`, `hex`, `icy_sixel`, `image` (`png` only), `lopdf`, `quick-xml`, `ratatui`, `ratatui-image` (`crossterm` only), `serde`, `serde_json`, `sha2`, `tempfile`, `thiserror`, `toml`, `ureq` (`json`), `uuid` (`v4`).
+`anyhow`, `base64`, `chrono`, `crossterm`, `hex`, `icy_sixel`, `image` (`png` only), `lopdf` (`default-features = false`), `quick-xml`, `ratatui`, `ratatui-image` (`crossterm` only), `serde`, `serde_json`, `sha2`, `tempfile`, `thiserror`, `toml`, `ureq` (`json`), `uuid` (`v4`).
 
 Build profiles: `[profile.dev] debug = "line-tables-only"`, `[profile.release] opt-level = 3, lto = "thin", codegen-units = 1, strip = "symbols"`.
 
@@ -117,7 +117,8 @@ src/
 
 - **Fit-Width only** (`50%..=250%` zoom in `25%` steps) with cached slice cropping (`last_slice_key`).
 - **Bounded caches:** `PDF_PROTOCOL_CACHE_CAP = 4` LRU encoded frames in RAM; `DEFAULT_MAX_DOM_PNG_CACHE_BYTES = 50 MB` automatic oldest-first eviction for `.cache/page-*.png` on disk (skipping the active page, preserving `outline.json` and `bboxes/`).
-- **Idle RAM release:** Drops `composited_image` after `30s` of inactivity in read-only mode (keeps encoded viewport on screen; reloads automatically on next scroll/zoom).
+- **Idle & post-scan RAM release:** Drops `composited_image` after `30s` of inactivity in read-only mode (and on closing Focus Mode), calling glibc `malloc_trim(0)` (`pdf::trim_heap()`) on Linux after `lopdf` annotation scans, idle image release, and closing Focus Mode.
+- **No `rayon` thread pool:** `lopdf` uses `default-features = false`, avoiding 12 idle worker threads and extra glibc malloc arenas.
 - **Background worker:** Single `PdfPrefetchWorker` thread with `Condvar` queue and in-flight deduplication pre-renders and pre-encodes adjacent pages.
 - **Atomic PNG writes & self-heal:** `pdftoppm` renders to a unique sibling temp stem and atomically renames onto `out_png`; corrupt cached PNGs are deleted and re-rendered once.
 - **Lazy bboxes:** Image mode skips `bboxes` entirely (`current_bboxes: None`); loads a single page only in `Text` mode, `Annotate` mode, or `Halfblocks` fallback check, and drops it on page change/exit.

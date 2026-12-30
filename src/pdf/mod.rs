@@ -100,3 +100,14 @@ pub trait PdfBackend: Send + Sync {
         })
     }
 }
+
+/// Hints glibc to release freed heap pages back to the OS (no-op on non-glibc targets).
+pub fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        let _ = malloc_trim(0);
+    }
+}

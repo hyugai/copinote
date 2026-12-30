@@ -1063,6 +1063,7 @@ impl App {
             return false;
         }
         viewer.composited_image = None;
+        crate::pdf::trim_heap();
         true
     }
 
@@ -3478,6 +3479,7 @@ impl App {
             viewer.pending_annotations = None;
             viewer.dirty = false;
             viewer.invalidate_protocol_cache();
+            viewer.composited_image = None;
             if viewer.display_mode == PdfDisplayMode::Image {
                 viewer.current_bboxes = None;
             }
@@ -3485,6 +3487,7 @@ impl App {
         if matches!(self.focus, Focus::RightPanel | Focus::LiveNote) {
             self.focus = Focus::Browser;
         }
+        crate::pdf::trim_heap();
     }
 
     pub fn target_breadcrumb(&self) -> String {

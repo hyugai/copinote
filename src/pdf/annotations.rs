@@ -13,6 +13,12 @@ pub fn extract_pdf_annotations(pdf_path: &Path) -> PdfResult<Vec<ExtractedPdfAnn
 
 /// Extracts embedded annotations along with unhandled-subtype counts and non-fatal warnings.
 pub fn extract_pdf_annotations_report(pdf_path: &Path) -> PdfResult<AnnotationScanReport> {
+    let result = extract_pdf_annotations_report_inner(pdf_path);
+    crate::pdf::trim_heap();
+    result
+}
+
+fn extract_pdf_annotations_report_inner(pdf_path: &Path) -> PdfResult<AnnotationScanReport> {
     let mut report = AnnotationScanReport::default();
 
     let mut doc = match Document::load(pdf_path) {
