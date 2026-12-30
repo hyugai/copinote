@@ -288,6 +288,42 @@ pub fn extract_text_for_rects(
     words.join(" ")
 }
 
+/// Orders chapter relative paths in recursive parent->child pre-order, returning
+/// `(rel_path, depth, has_children)`. Preserves sibling order from `chapters`.
+fn order_chapters_preorder(chapters: &[String]) -> Vec<(String, usize, bool)> {
+    let all_set: HashSet<&str> = chapters.iter().map(String::as_str).collect();
+    let mut children_map: std::collections::HashMap<Option<&str>, Vec<&str>> =
+        std::collections::HashMap::new();
+    for rel in chapters {
+        let parent = crate::domain::chapter::parent_chapter_rel(rel)
+            .filter(|p| all_set.contains(p.as_str()));
+        let key = parent.and_then(|p| all_set.get(p.as_str()).copied());
+        children_map.entry(key).or_default().push(rel.as_str());
+    }
+
+    fn walk<'a>(
+        children_map: &std::collections::HashMap<Option<&'a str>, Vec<&'a str>>,
+        parent: Option<&'a str>,
+        depth: usize,
+        out: &mut Vec<(String, usize, bool)>,
+    ) {
+        let Some(list) = children_map.get(&parent) else {
+            return;
+        };
+        for &rel in list {
+            let has_children = children_map.get(&Some(rel)).is_some_and(|c| !c.is_empty());
+            out.push((rel.to_owned(), depth, has_children));
+            if has_children {
+                walk(children_map, Some(rel), depth + 1, out);
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(chapters.len());
+    walk(&children_map, None, 0, &mut out);
+    out
+}
+
 fn chapter_rel_slug(rel_path: &str) -> Option<String> {
     let trimmed = rel_path.strip_prefix("chapters/").unwrap_or(rel_path);
     let no_ext = trimmed.strip_suffix(".md")?;
@@ -2663,6 +2699,36 @@ impl App {
             }
         }
 
+        if created_count > 0 || !sections.is_empty() {
+            // Reorder `dom.chapters` into recursive parent->child pre-order so sub-levels
+            // always sit directly beneath their parent chapter (even when added on re-parse).
+            if let Ok(mut refreshed) = self.repo.load_dom(project_slug, dom_slug) {
+                let mut outline_order: Vec<String> = Vec::with_capacity(refreshed.chapters.len());
+                let mut used = HashSet::new();
+                for node in &flat_nodes {
+                    if let Some(found) = refreshed.chapters.iter().find(|rel| {
+                        chapter_rel_slug(rel).as_deref() == Some(node.slug_key.as_str())
+                    }) && used.insert(found.clone())
+                    {
+                        outline_order.push(found.clone());
+                    }
+                }
+                for rel in &refreshed.chapters {
+                    if used.insert(rel.clone()) {
+                        outline_order.push(rel.clone());
+                    }
+                }
+                let ordered: Vec<String> = order_chapters_preorder(&outline_order)
+                    .into_iter()
+                    .map(|(rel, _, _)| rel)
+                    .collect();
+                if refreshed.chapters != ordered {
+                    refreshed.chapters = ordered;
+                    let _ = self.repo.update_dom(project_slug, dom_slug, refreshed);
+                }
+            }
+        }
+
         created_count
     }
 
@@ -4583,14 +4649,21 @@ impl App {
                 rel_path,
                 display_name,
             } => {
-                if from_enter {
+                let key = (project_slug.clone(), dom_slug.clone(), rel_path.clone());
+                let has_children = self.nodes.get(self.cursor).is_some_and(|n| n.expandable);
+                if has_children {
+                    if from_enter {
+                        if !self.expanded_chapters.remove(&key) {
+                            self.expanded_chapters.insert(key);
+                        }
+                    } else {
+                        self.expanded_chapters.insert(key);
+                    }
+                    let _ = self.reload_tree();
+                } else if from_enter {
                     self.open_chapter_in_pdf(&project_slug, &dom_slug, &rel_path, &display_name);
                     self.show_floating_browser = false;
                     self.focus = Focus::RightPanel;
-                } else if self.nodes.get(self.cursor).is_some_and(|n| n.expandable) {
-                    self.expanded_chapters
-                        .insert((project_slug, dom_slug, rel_path));
-                    let _ = self.reload_tree();
                 }
             }
         }
@@ -6216,24 +6289,18 @@ impl App {
         };
         let query = self.floating_query.trim();
         if query.is_empty() {
-            let nodes = dom
-                .chapters
+            let nodes = order_chapters_preorder(&dom.chapters)
                 .into_iter()
-                .map(|rel_path| {
+                .map(|(rel_path, depth, has_children)| {
                     let display_name = rel_path
                         .rsplit('/')
                         .next()
                         .unwrap_or(&rel_path)
                         .to_owned();
-                    let rel_depth = rel_path
-                        .strip_prefix("chapters/")
-                        .unwrap_or(&rel_path)
-                        .matches('/')
-                        .count();
                     BrowserNode {
-                        depth: rel_depth,
-                        expandable: false,
-                        expanded: false,
+                        depth,
+                        expandable: has_children,
+                        expanded: has_children,
                         entity: EntityRef::Chapter {
                             project_slug: project_slug.clone(),
                             dom_slug: dom_slug.clone(),
@@ -6246,6 +6313,11 @@ impl App {
             return (dom.title, nodes);
         }
 
+        let has_children_map: std::collections::HashMap<String, bool> =
+            order_chapters_preorder(&dom.chapters)
+            .into_iter()
+            .map(|(rel, _, has)| (rel, has))
+            .collect();
         let mut scored: Vec<(usize, BrowserNode)> = dom
             .chapters
             .into_iter()
@@ -6256,11 +6328,12 @@ impl App {
                     .unwrap_or(&rel_path)
                     .to_owned();
                 let score = fuzzy_score(query, &display_name, &dom.title)?;
+                let has_children = has_children_map.get(&rel_path).copied().unwrap_or(false);
                 Some((
                     score,
                     BrowserNode {
                         depth: 0,
-                        expandable: false,
+                        expandable: has_children,
                         expanded: false,
                         entity: EntityRef::Chapter {
                             project_slug: project_slug.clone(),

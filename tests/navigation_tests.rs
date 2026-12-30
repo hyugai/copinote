@@ -350,11 +350,27 @@ fn nested_chapter_notes_expand_collapse_and_jump_to_parent() {
     assert!(app.nodes[2].expandable);
     assert!(!app.nodes[2].expanded);
 
-    // Move to intro.md and press `l` to expand -> background.md appears at depth + 1.
+    // Move to intro.md: Enter toggles expand/collapse (does NOT open Focus Mode).
     app.cursor = 2;
+    app.handle_key_event(key(KeyCode::Enter));
+    assert_eq!(app.nodes.len(), 4);
+    assert!(!app.is_focus_mode());
+    app.handle_key_event(key(KeyCode::Enter));
+    assert_eq!(app.nodes.len(), 3);
+    assert!(!app.is_focus_mode());
+
+    // Press `l` to expand -> background.md appears at depth + 1.
     app.handle_key_event(key(KeyCode::Char('l')));
     assert_eq!(app.nodes.len(), 4);
     assert_eq!(app.nodes[3].depth, app.nodes[2].depth + 1);
+
+    // Enter on leaf background.md opens Focus Mode at page 2; `q` exits back to Browser.
+    app.cursor = 3;
+    app.handle_key_event(key(KeyCode::Enter));
+    assert!(app.is_focus_mode());
+    assert_eq!(app.pdf_viewer.as_ref().unwrap().current_page, 2);
+    app.handle_key_event(key(KeyCode::Char('q')));
+    assert!(!app.is_focus_mode());
 
     // Move to background.md, `h` jumps to intro.md, `h` collapses intro.md.
     app.cursor = 3;

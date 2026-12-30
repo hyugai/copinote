@@ -303,3 +303,19 @@ src/
   - Updated `ensure_dom_chapters()` to flatten recursive outlines into separate nested note files, deduplicating by full relative slug path (`chapter_rel_slug()`) and assigning each underline to the single deepest/latest matching section with `page <= ul.page`.
   - Added `expanded_chapters` and recursive `push_chapter_nodes()` (with `l`/`h` expand/collapse/parent navigation, `select_chapter()` ancestor expansion, delete cleanup, and nested indentation in the `ff` floating browser).
 - **Tests:** Updated `auto_parse_chapters_with_sections_subsections_and_paragraphs` and `deep_outline_creates_nested_separate_notes_with_unique_slugs_and_unwraps_containers` (`tests/pdf_poppler_tests.rs`), and added `nested_chapter_notes_expand_collapse_and_jump_to_parent` (`tests/navigation_tests.rs`) and `delete_chapter_cascades_nested_child_notes` (`tests/storage_tests.rs`).
+
+### Nested Chapter Ordering & `plan.md` Icons
+
+- **`src/ui/browser.rs`:**
+  - Updated `entity_icon_and_color()` to match `plan.md`'s icon spec via `chapter_level(rel_path)` (accurate in both main Browser and `ff` floating Browser, including during fuzzy search):
+    - PDF open: `\u{ede2}` / closed: `\u{f02d}` (`Color::Magenta`)
+    - Chapter (`level == 0`): `\u{f069f}`
+    - Section (`level == 1`): `\u{f02e}` with sub-sections, `\u{f097}` without sub-sections
+    - Sub-section (`level >= 2`): `\u{f060d}`
+  - Added `format_tree_prefix()` using two spaces after every icon (`"{icon}  "`) in both main `Browser` and `ff` floating `Browser` so wide Nerd Font glyphs never crowd or misalign labels.
+- **`src/app.rs`:**
+  - Added `order_chapters_preorder()` returning `(rel_path, depth, has_children)` in recursive parent→child pre-order while preserving sibling order.
+  - Updated `ensure_dom_chapters()` to reorder `dom.chapters` into outline/tree pre-order (fixing existing DOMs where nested sub-levels were appended after top-level chapters on re-parse, without modifying Markdown files).
+  - Updated `floating_pdf_chapter_nodes()` to emit chapters via `order_chapters_preorder()` when `floating_query` is empty and preserve `expandable` flags during fuzzy filtering.
+  - Updated `expand_or_open_current()` for `EntityRef::Chapter` to mirror `EntityRef::Note`: `Enter` toggles expand/collapse on chapters/sections with children, and opens the PDF in Focus Mode on leaf items (`l`/`Right` expands, `h`/`Left` collapses/parent).
+- **Test:** Added `nested_chapters_keep_preorder_in_dom_toml_and_floating_browser_with_folder_icons` (`tests/pdf_poppler_tests.rs`) verifying pre-order, floating browser structure, and all 6 new icon glyphs.

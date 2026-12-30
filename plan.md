@@ -128,6 +128,16 @@
 - save point
     - save where user left for each chapter
 
+- icons
+    - pdf    
+        - open: 
+        - close: 
+    - chapter: 󰚟
+    - section: 
+        - without sub-sections: 
+        - with sub-sections: 
+    - sub-section: 󰘍
+                
 # expected techstack
 - TUI
     - Ratatui

@@ -10,9 +10,21 @@ const ICON_FOLDER_OPEN: &str = "\u{f115}";
 const ICON_FOLDER_CLOSED: &str = "\u{f07b}";
 const ICON_FOLDER_EMPTY: &str = "\u{f114}";
 const ICON_DOM: &str = "\u{f02d}";
-const ICON_PDF: &str = "\u{f1c1}";
-const ICON_CHAPTER: &str = "\u{f15c}";
+const ICON_PDF_OPEN: &str = "\u{ede2}";
+const ICON_PDF_CLOSED: &str = "\u{f02d}";
+const ICON_CHAPTER: &str = "\u{f069f}";
+const ICON_SECTION: &str = "\u{f097}";
+const ICON_SECTION_WITH_CHILDREN: &str = "\u{f02e}";
+const ICON_SUBSECTION: &str = "\u{f060d}";
 const ICON_NOTE: &str = "\u{f249}";
+
+fn chapter_level(rel_path: &str) -> usize {
+    rel_path
+        .strip_prefix("chapters/")
+        .unwrap_or(rel_path)
+        .matches('/')
+        .count()
+}
 
 fn entity_icon_and_color(node: &BrowserNode) -> (&'static str, Color) {
     match &node.entity {
@@ -39,9 +51,31 @@ fn entity_icon_and_color(node: &BrowserNode) -> (&'static str, Color) {
             (icon, Color::Cyan)
         }
         EntityRef::Dom { .. } => (ICON_DOM, Color::Yellow),
-        EntityRef::Pdf { .. } => (ICON_PDF, Color::Magenta),
-        EntityRef::Chapter { .. } => (ICON_CHAPTER, Color::Gray),
+        EntityRef::Pdf { .. } => {
+            let icon = if node.expanded {
+                ICON_PDF_OPEN
+            } else {
+                ICON_PDF_CLOSED
+            };
+            (icon, Color::Magenta)
+        }
+        EntityRef::Chapter { rel_path, .. } => {
+            let icon = match chapter_level(rel_path) {
+                0 => ICON_CHAPTER,
+                1 if node.expandable => ICON_SECTION_WITH_CHILDREN,
+                1 => ICON_SECTION,
+                _ => ICON_SUBSECTION,
+            };
+            (icon, Color::Gray)
+        }
     }
+}
+
+fn format_tree_prefix(node: &BrowserNode) -> (String, String, Color) {
+    let indent = "  ".repeat(node.depth);
+    let (icon, base_color) = entity_icon_and_color(node);
+    // Use two spaces after Nerd Font icons so wide PUA glyphs never crowd or shift labels.
+    (indent, format!("{icon}  "), base_color)
 }
 
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
@@ -119,8 +153,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             gutter_style,
         ))));
 
-        let indent = "  ".repeat(node.depth);
-        let (icon, base_color) = entity_icon_and_color(node);
+        let (indent, icon_cell, base_color) = format_tree_prefix(node);
         let label = match &node.entity {
             EntityRef::Project { name, .. } => name.as_str(),
             EntityRef::Note { display_name, .. } => display_name.as_str(),
@@ -147,7 +180,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
 
         let item = ListItem::new(Line::from(vec![
             Span::raw(indent),
-            Span::styled(format!("{icon} "), icon_style),
+            Span::styled(icon_cell, icon_style),
             Span::styled(label, name_style),
         ]));
         tree_items.push(if in_visual {
@@ -298,8 +331,7 @@ pub fn render_floating(frame: &mut Frame, area: Rect, app: &App) {
             gutter_style,
         ))));
 
-        let indent = "  ".repeat(node.depth);
-        let (icon, base_color) = entity_icon_and_color(node);
+        let (indent, icon_cell, base_color) = format_tree_prefix(node);
         let label = node.entity.display_name();
         let (icon_style, name_style) = if gutter.is_current {
             (selected_text_style, selected_text_style)
@@ -311,7 +343,7 @@ pub fn render_floating(frame: &mut Frame, area: Rect, app: &App) {
         };
         tree_items.push(ListItem::new(Line::from(vec![
             Span::raw(indent),
-            Span::styled(format!("{icon} "), icon_style),
+            Span::styled(icon_cell, icon_style),
             Span::styled(label, name_style),
         ])));
     }

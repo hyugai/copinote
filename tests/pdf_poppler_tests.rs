@@ -1621,3 +1621,142 @@ fn png_cache_eviction_and_clear_all_preserve_metadata_and_protected_page() {
     assert!(pdf.exists());
     assert!(ann.exists());
 }
+
+#[test]
+fn nested_chapters_keep_preorder_in_dom_toml_and_floating_browser_with_folder_icons() {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use copinote::pdf::cache::outline_json_path;
+    use copinote::pdf::{OutlineEntry, PageBBoxes, PdfResult};
+
+    struct EmptyStub;
+    impl PdfBackend for EmptyStub {
+        fn page_count(&self, _: &Path) -> PdfResult<usize> {
+            Ok(20)
+        }
+        fn render_page(&self, _: &Path, _: usize, _: u16, out: &Path) -> PdfResult<PathBuf> {
+            Ok(out.to_path_buf())
+        }
+        fn extract_bboxes(&self, _: &Path) -> PdfResult<Vec<PageBBoxes>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = Repository::init(Config::for_repo_root(tmp.path())).unwrap();
+    repo.create_project("Books", "").unwrap();
+    let pdf_path = tmp.path().join("quantum.pdf");
+    fs::write(&pdf_path, b"%PDF-1.4 stub").unwrap();
+    let mut dom = repo
+        .create_dom_from_pdf("books", "Quantum", &pdf_path, 20)
+        .unwrap();
+
+    // Seed an outline with nested subsections (depth 3).
+    let outline = vec![
+        OutlineEntry {
+            title: "Chapter 1".to_owned(),
+            page: 1,
+            children: vec![OutlineEntry {
+                title: "States".to_owned(),
+                page: 3,
+                children: vec![OutlineEntry {
+                    title: "Qubits".to_owned(),
+                    page: 4,
+                    children: Vec::new(),
+                }],
+            }],
+        },
+        OutlineEntry {
+            title: "Chapter 2".to_owned(),
+            page: 10,
+            children: Vec::new(),
+        },
+    ];
+    let cache_dir = repo.dom_cache_dir("books", &dom.slug);
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::write(
+        outline_json_path(&cache_dir),
+        serde_json::to_string(&outline).unwrap(),
+    )
+    .unwrap();
+
+    // Simulate legacy DOM that already had only top-level chapters.
+    repo.create_structured_chapter_at_rel("books", &dom.slug, "chapters/chapter-1.md", "Chapter 1", 1, &[])
+        .unwrap();
+    repo.create_structured_chapter_at_rel("books", &dom.slug, "chapters/chapter-2.md", "Chapter 2", 10, &[])
+        .unwrap();
+    dom = repo.load_dom("books", &dom.slug).unwrap();
+    assert_eq!(dom.chapters.len(), 2);
+
+    let mut app = App::with_pdf_backend(repo.clone(), Arc::new(EmptyStub)).unwrap();
+    let created = app.auto_parse_pdf_chapters("books", &dom.slug);
+    assert_eq!(created, 2);
+
+    // dom.toml must now be in parent->child pre-order (not appended at the end).
+    let updated = repo.load_dom("books", &dom.slug).unwrap();
+    assert_eq!(
+        updated.chapters,
+        vec![
+            "chapters/chapter-1.md",
+            "chapters/chapter-1/states.md",
+            "chapters/chapter-1/states/qubits.md",
+            "chapters/chapter-2.md",
+        ]
+    );
+
+    // Focus Mode `ff` floating Browser must preserve tree pre-order, depths, and expandable flags.
+    app.open_chapter_in_pdf("books", &dom.slug, "chapters/chapter-1.md", "chapter-1.md");
+    let (_, floating) = app.floating_pdf_chapter_nodes();
+    let summary: Vec<(&str, usize, bool)> = floating
+        .iter()
+        .map(|n| (n.entity.display_name(), n.depth, n.expandable))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("chapter-1.md", 0, true),
+            ("states.md", 1, true),
+            ("qubits.md", 2, false),
+            ("chapter-2.md", 0, false),
+        ]
+    );
+
+    // Also add a leaf section under Chapter 1 to verify both section icons.
+    repo.create_structured_chapter_at_rel("books", &dom.slug, "chapters/chapter-1/summary.md", "Summary", 8, &[])
+        .unwrap();
+
+    let render_text = |app: &App| -> String {
+        let backend = ratatui::backend::TestBackend::new(80, 20);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| copinote::ui::browser::render(f, f.area(), app))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    };
+
+    // Closed PDF uses U+F02D.
+    app.expand_project("books");
+    app.expanded_doms.remove(&("books".to_owned(), dom.slug.clone()));
+    app.reload_tree().unwrap();
+    let pdf_closed = render_text(&app);
+    assert!(pdf_closed.contains('\u{f02d}'), "expected closed PDF icon U+F02D");
+
+    // Open PDF uses U+EDE2; top-level chapter uses U+F069F; section with children U+F02E;
+    // section without children U+F097; sub-section U+F060D.
+    app.expand_dom("books", &dom.slug);
+    app.reload_tree().unwrap();
+    app.select_chapter("books", &dom.slug, "chapters/chapter-1/states/qubits.md");
+    app.reload_tree().unwrap();
+    let expanded = render_text(&app);
+    assert!(expanded.contains('\u{ede2}'), "expected open PDF icon U+EDE2");
+    assert!(expanded.contains('\u{f069f}'), "expected chapter icon U+F069F");
+    assert!(expanded.contains('\u{f02e}'), "expected section-with-children icon U+F02E");
+    assert!(expanded.contains('\u{f097}'), "expected leaf section icon U+F097");
+    assert!(expanded.contains('\u{f060d}'), "expected sub-section icon U+F060D");
+}
