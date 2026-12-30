@@ -6,9 +6,10 @@ pub const COMMAND_SPECS: &[(&str, &str)] = &[
     ("project", "Create root or nested project"),
     ("note", "Create a note under project or selected note"),
     ("pdf", "Open external file explorer to pick a PDF"),
-    ("open", "Open PDF in read-only view (creates/reuses DOM)"),
+    ("open", "Open PDF in right panel"),
+    ("details", "Show note in left panel"),
     ("refresh", "Sync & detect external PDF underlines/highlights"),
-    ("edit", "Edit selected note or PDF (alias: i)"),
+    ("edit", "Edit selected note or PDF"),
     ("chapter", "Add a new chapter note to selected PDF"),
     ("del", "Delete selected entity (or active underline)"),
     ("help", "Toggle keybindings & command help"),
@@ -75,6 +76,7 @@ pub enum Command {
     Note { title: String },
     Pdf { start_dir: Option<String> },
     Open { path: Option<String> },
+    Details,
     Refresh,
     Edit,
     Chapter { title: String },
@@ -149,6 +151,15 @@ pub fn parse_command(input: &str) -> Result<Command, CommandError> {
                 Some(rest.to_owned())
             },
         }),
+        "details" => {
+            if !rest.is_empty() {
+                return Err(CommandError::UnexpectedArg {
+                    command: "details",
+                    arg: rest.to_owned(),
+                });
+            }
+            Ok(Command::Details)
+        }
         "refresh" => {
             if !rest.is_empty() {
                 return Err(CommandError::UnexpectedArg {

@@ -47,6 +47,9 @@ fn desired_cursor_shape(app: &App) -> CursorShape {
         Mode::Normal if app.show_floating_browser && app.focus == Focus::Browser => {
             CursorShape::Bar
         }
+        Mode::Normal if app.focus == Focus::RightPanel && app.pty_editor.is_some() => {
+            CursorShape::Block
+        }
         Mode::Normal if app.focus == Focus::LiveNote && app.is_editing_in_focus_mode() => {
             match &app.active_editor {
                 Some(RightEditor::Chapter(ch)) | Some(RightEditor::Note(ch)) if ch.insert_mode => {
@@ -289,11 +292,21 @@ fn main() -> anyhow::Result<()> {
             if app.poll_update_notice() {
                 needs_redraw = true;
             }
+            if app.poll_pty_editor() {
+                current_shape = CursorShape::Default;
+                needs_redraw = true;
+            }
             if let Some(req) = app.pending_external_edit.take() {
-                if let Err(err) = spawn_external_editor(&mut terminal, &req) {
-                    app.set_status(StatusLevel::Error, err);
+                let size = terminal.size().unwrap_or_default();
+                let right_w = ((size.width as usize * 60) / 100).saturating_sub(2) as u16;
+                let right_h = size.height.saturating_sub(6).max(4);
+                if let Err(err) = app.start_pty_editor(req.clone(), right_h, right_w.max(12)) {
+                    // Fallback to full-screen external editor if PTY launch fails.
+                    if let Err(fb_err) = spawn_external_editor(&mut terminal, &req) {
+                        app.set_status(StatusLevel::Error, format!("{err} (fallback failed: {fb_err})"));
+                    }
+                    app.finish_external_edit(&req);
                 }
-                app.finish_external_edit(&req);
                 current_shape = CursorShape::Default;
                 last_activity = Instant::now();
                 needs_redraw = true;
@@ -330,14 +343,25 @@ fn main() -> anyhow::Result<()> {
                     match event::read()? {
                         Event::Key(key) if key.kind == KeyEventKind::Press => {
                             last_activity = Instant::now();
-                            app.handle_key_event(key);
+                            if app.focus == Focus::RightPanel
+                                && let Some(pty) = app.pty_editor.as_ref()
+                            {
+                                pty.send_key(key);
+                            } else {
+                                app.handle_key_event(key);
+                            }
                             needs_redraw = true;
                             if app.should_quit {
                                 break;
                             }
                         }
-                        Event::Resize(_, _) => {
+                        Event::Resize(w, h) => {
                             last_activity = Instant::now();
+                            if let Some(pty) = app.pty_editor.as_mut() {
+                                let right_w = ((w as usize * 60) / 100).saturating_sub(2) as u16;
+                                let right_h = h.saturating_sub(6).max(4);
+                                pty.resize(right_h, right_w.max(12));
+                            }
                             needs_redraw = true;
                         }
                         _ => {}

@@ -81,6 +81,11 @@ fn parses_valid_and_invalid_commands() {
         }
     );
     assert_eq!(parse_command("open").unwrap(), Command::Open { path: None });
+    assert_eq!(parse_command("details").unwrap(), Command::Details);
+    assert!(matches!(
+        parse_command("/details extra"),
+        Err(CommandError::UnexpectedArg { command: "details", .. })
+    ));
     assert_eq!(parse_command("/pdf").unwrap(), Command::Pdf { start_dir: None });
     assert_eq!(
         parse_command("/pdf /tmp/papers").unwrap(),
@@ -141,13 +146,13 @@ fn command_mode_project_chapter_edit_del_and_quit() {
     assert_eq!(app.command_history, vec!["/project Systems".to_owned()]);
 
     // `/edit` is restricted to notes and PDFs (rejects Project).
-    app.handle_key_event(key(KeyCode::Char('i')));
+    execute_raw(&mut app, "/edit");
     assert!(app.active_editor.is_none());
     assert_eq!(app.focus, Focus::Browser);
 
     // Create a note and verify /edit queues external editor (`$EDITOR`).
     execute_raw(&mut app, "/note Scratch");
-    app.handle_key_event(key(KeyCode::Char('i')));
+    execute_raw(&mut app, "/edit");
     let req = app
         .pending_external_edit
         .take()
@@ -259,19 +264,29 @@ fn pdf_command_external_picker_outcomes() {
     assert_eq!(app.right_panel, RightPanelView::Hidden);
 
     // /edit on unopened PDF opens the PDF directly (into annotate mode or scanned notice).
-    app.handle_key_event(key(KeyCode::Char('i')));
+    execute_raw(&mut app, "/edit");
     assert!(matches!(app.right_panel, RightPanelView::OpenDom { .. }));
     assert!(app.active_editor.is_none());
     app.force_close_right_panel();
     assert_eq!(app.right_panel, RightPanelView::Hidden);
 
-    // /open on selected Project is rejected; /open on selected PDF opens right panel.
+    // /open on selected Project is rejected; /open on selected PDF opens right panel
+    // while leaving left panel as Browser.
     app.select_project("inbox");
     execute_raw(&mut app, "/open");
     assert_eq!(app.right_panel, RightPanelView::Hidden);
     app.select_pdf("inbox", "picked");
     execute_raw(&mut app, "/open");
     assert!(matches!(app.right_panel, RightPanelView::OpenDom { .. }));
+    assert_eq!(app.left_panel, copinote::app::LeftPanelView::Browser);
+
+    // /details on selected PDF is rejected (notes only).
+    execute_raw(&mut app, "/details");
+    assert_eq!(
+        app.status.as_ref().map(|s| s.level),
+        Some(copinote::app::StatusLevel::Error)
+    );
+    assert_eq!(app.left_panel, copinote::app::LeftPanelView::Browser);
 
     // Cancelled leaves state intact.
     app.set_file_picker(Arc::new(MockPicker(PickOutcome::Cancelled)));
@@ -416,41 +431,39 @@ fn q_exits_focus_mode_first_and_only_exits_app_from_browser_normal() {
     app.expand_dom("study", &dom.slug);
     app.reload_tree().unwrap();
 
-    // 1) In Focus Mode focused on PDF viewer: Esc does NOT exit; `q` exits Focus Mode (not app).
+    // 1) In right-panel PDF viewer: `Esc` or `q` closes the right PDF panel (not app).
     app.open_chapter_in_pdf("study", &dom.slug, &ch.rel_path, "One");
     app.focus = Focus::RightPanel;
-    assert!(app.is_focus_mode());
+    assert!(app.has_open_pdf());
     app.handle_key_event(key(KeyCode::Esc));
     assert!(!app.should_quit);
-    assert!(app.is_focus_mode());
-    app.handle_key_event(key(KeyCode::Char('q')));
-    assert!(!app.should_quit);
-    assert!(!app.is_focus_mode());
-    assert_eq!(app.focus, Focus::Browser);
+    assert!(!app.has_open_pdf());
 
-    // 2) In Focus Mode focused on Live Note: Esc does NOT exit; `q` exits Focus Mode (not app).
-    app.open_chapter_in_pdf("study", &dom.slug, &ch.rel_path, "One");
+    // 2) With left-panel Live Note open: `q` closes left note back to Browser (not app).
+    app.open_chapter_details("study", &dom.slug, &ch.rel_path, "One");
     app.focus = Focus::LiveNote;
-    app.handle_key_event(key(KeyCode::Esc));
-    assert!(!app.should_quit);
-    assert!(app.is_focus_mode());
     app.handle_key_event(key(KeyCode::Char('q')));
     assert!(!app.should_quit);
-    assert!(!app.is_focus_mode());
+    assert_eq!(app.left_panel, copinote::app::LeftPanelView::Browser);
+    assert_eq!(app.focus, Focus::Browser);
+    // Right PDF stays open independently; closing it returns cleanly to Browser.
+    assert!(app.has_open_pdf());
+    app.close_right_panel();
 
-    // 3) In PDF annotate/insert mode: `q` is ignored (does not exit Focus Mode or app).
-    app.open_chapter_in_pdf("study", &dom.slug, &ch.rel_path, "One");
+    // 3) In PDF annotate/insert mode: `q` is ignored (does not exit annotate or app).
+    app.open_chapter_details("study", &dom.slug, &ch.rel_path, "One");
     app.pdf_viewer.as_mut().unwrap().annotate.active = true;
     app.focus = Focus::RightPanel;
     app.handle_key_event(key(KeyCode::Char('q')));
     assert!(!app.should_quit);
-    assert!(app.is_focus_mode());
+    assert!(app.has_open_pdf());
     app.pdf_viewer.as_mut().unwrap().annotate.active = false;
     app.close_right_panel();
+    app.close_left_note_panel();
 
     // 4) In Browser Normal mode: `q` exits the app.
     assert_eq!(app.focus, Focus::Browser);
-    assert!(!app.is_focus_mode());
+    assert!(!app.has_open_pdf());
     app.handle_key_event(key(KeyCode::Char('q')));
     assert!(app.should_quit);
 }
@@ -474,7 +487,7 @@ fn exiting_note_or_chapter_edit_restores_last_opened_chapter_or_attached_pdf() {
 
     // Case 1: Editing a standalone note from Browser queues external editor and stays in Browser.
     app.select_note("study", "notes/scratch.md");
-    app.handle_key_event(key(KeyCode::Char('i')));
+    execute_raw(&mut app, "/edit");
     let req = app.pending_external_edit.take().expect("external edit for note");
     assert!(req.path.ends_with("notes/scratch.md"));
     app.finish_external_edit(&req);
@@ -483,7 +496,7 @@ fn exiting_note_or_chapter_edit_restores_last_opened_chapter_or_attached_pdf() {
 
     // Case 2: Editing a chapter note from Browser queues external editor and returns to Browser.
     app.select_chapter("study", &dom.slug, &ch2.rel_path);
-    app.handle_key_event(key(KeyCode::Char('i')));
+    execute_raw(&mut app, "/edit");
     let req = app.pending_external_edit.take().expect("external edit for chapter");
     assert!(req.path.ends_with(&ch2.rel_path));
     std::fs::write(&req.path, "# Two\n!\n").unwrap();
@@ -496,14 +509,14 @@ fn exiting_note_or_chapter_edit_restores_last_opened_chapter_or_attached_pdf() {
         .unwrap()
         .contains('!'));
 
-    // Case 3: Editing a note *inside* Focus Mode queues external editor with line hint and reloads Live Note.
+    // Case 3: Editing a note from left-panel Live Note queues external editor with line hint and reloads.
     app.repo()
         .save_chapter("study", &dom.slug, &ch1.rel_path, "# One\n\nLine 2\n")
         .unwrap();
-    app.open_chapter_in_pdf("study", &dom.slug, &ch1.rel_path, "One");
+    app.open_chapter_details("study", &dom.slug, &ch1.rel_path, "One");
     app.focus = Focus::LiveNote;
     app.handle_key_event(key(KeyCode::Char('j')));
-    app.handle_key_event(key(KeyCode::Char('i')));
+    execute_raw(&mut app, "/edit");
     let req = app.pending_external_edit.take().expect("external edit from Live Note");
     assert_eq!(req.line, Some(2));
     std::fs::write(&req.path, "# One\n\nUpdated Line 2\n").unwrap();

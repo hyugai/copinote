@@ -126,7 +126,7 @@ fn universal_edit_project_dom_and_chapter_editors() {
     execute_raw(&mut app, "/project Systems");
 
     // 1) /edit is restricted to notes and PDFs (rejects Project).
-    app.handle_key_event(key(KeyCode::Char('i')));
+    execute_raw(&mut app, "/edit");
     assert!(app.active_editor.is_none());
     assert!(app
         .status
@@ -143,7 +143,7 @@ fn universal_edit_project_dom_and_chapter_editors() {
         .repo()
         .note_path("systems", "notes/overview/details.md")
         .exists());
-    app.handle_key_event(key(KeyCode::Char('i')));
+    execute_raw(&mut app, "/edit");
     let req = app.pending_external_edit.take().expect("external edit for note");
     assert!(req.path.ends_with("notes/overview/details.md"));
     fs::write(&req.path, "# Details\nNested note body\n").unwrap();
@@ -164,7 +164,7 @@ fn universal_edit_project_dom_and_chapter_editors() {
     // 2) Edit Chapter note: queues external editor (`$EDITOR`).
     app.focus = Focus::Browser;
     app.select_chapter("systems", "raft", "chapters/intro.md");
-    app.handle_key_event(key(KeyCode::Char('i')));
+    execute_raw(&mut app, "/edit");
     let req = app
         .pending_external_edit
         .take()
@@ -217,7 +217,7 @@ fn pdf_annotate_underline_cite_two_way_jump_and_delete_strips_link() {
     // Select PDF node and enter /edit (PDF annotate mode).
     app.focus = Focus::Browser;
     app.select_pdf("reading", "paper");
-    app.handle_key_event(key(KeyCode::Char('i')));
+    execute_raw(&mut app, "/edit");
     assert!(app.pdf_viewer.as_ref().unwrap().annotate.active);
 
     // Move to page 2, select "Consensus requires", underline with 'u'.
@@ -362,7 +362,7 @@ fn edit_on_closed_pdf_or_focused_pdf_viewer_enters_annotate_mode() {
     app.focus = Focus::Browser;
     app.select_pdf("docs", &dom.slug);
     assert_eq!(app.right_panel, RightPanelView::Hidden);
-    app.handle_key_event(key(KeyCode::Char('i')));
+    execute_raw(&mut app, "/edit");
     assert!(matches!(app.right_panel, RightPanelView::OpenDom { .. }));
     assert!(app.active_editor.is_none());
     assert!(app.pdf_viewer.as_ref().unwrap().annotate.active);
@@ -376,13 +376,13 @@ fn edit_on_closed_pdf_or_focused_pdf_viewer_enters_annotate_mode() {
     assert_eq!(app.focus, Focus::RightPanel);
     execute_raw(&mut app, ":q");
     assert!(!app.pdf_viewer.as_ref().unwrap().annotate.active);
-    assert!(app.is_focus_mode());
+    assert!(app.has_open_pdf());
 
     // 2) Select a Chapter `.md` row in Browser, focus open PDF viewer, run `/edit` ->
     //    must annotate the open PDF rather than opening the Chapter Markdown editor.
     app.select_chapter("docs", &dom.slug, "chapters/intro.md");
     app.focus = Focus::RightPanel;
-    app.handle_key_event(key(KeyCode::Char('i')));
+    execute_raw(&mut app, "/edit");
     assert!(matches!(app.right_panel, RightPanelView::OpenDom { .. }));
     assert!(app.active_editor.is_none());
     assert!(app.pdf_viewer.as_ref().unwrap().annotate.active);
@@ -390,7 +390,7 @@ fn edit_on_closed_pdf_or_focused_pdf_viewer_enters_annotate_mode() {
     // 3) Focus Browser on Chapter `.md` row and run `/edit` -> queues external editor.
     app.focus = Focus::Browser;
     app.select_chapter("docs", &dom.slug, "chapters/intro.md");
-    app.handle_key_event(key(KeyCode::Char('i')));
+    execute_raw(&mut app, "/edit");
     let req = app
         .pending_external_edit
         .take()
@@ -569,12 +569,12 @@ fn open_pdf_shows_live_note_with_normal_insert_and_i_enters_pdf_insert_mode() {
     fs::write(&pdf_path, b"%PDF-1.4 book").unwrap();
     execute_raw(&mut app, &format!("/open {}", pdf_path.display()));
 
-    // Live note auto-loaded on /open alongside PDF.
-    assert!(app.live_note.is_some());
+    // Running `/details` on a PDF opens the PDF in the right panel while keeping Browser on the left.
+    assert_eq!(app.left_panel, copinote::app::LeftPanelView::Browser);
     assert_eq!(app.focus, Focus::RightPanel);
 
-    // Pressing `i` in read-only PDF Normal mode enters PDF INSERT (underline) mode.
-    app.handle_key_event(key(KeyCode::Char('i')));
+    // `/edit` in read-only PDF Normal mode enters PDF INSERT (underline) mode.
+    execute_raw(&mut app, "/edit");
     assert!(app.pdf_viewer.as_ref().unwrap().annotate.active);
 
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 28)).unwrap();
@@ -590,9 +590,9 @@ fn open_pdf_shows_live_note_with_normal_insert_and_i_enters_pdf_insert_mode() {
         .collect();
     assert!(pdf_insert_screen.contains("[INSERT]"));
     assert!(pdf_insert_screen.contains(" INSERT "));
-    assert!(pdf_insert_screen.contains("chapters/main.md"));
+    assert!(pdf_insert_screen.contains("Browser"));
 
-    // Esc and Tab do NOT exit PDF INSERT; :q exits back to read-only NORMAL in Focus Mode.
+    // Esc and Tab do NOT exit PDF INSERT; :q exits back to read-only NORMAL.
     app.handle_key_event(key(KeyCode::Esc));
     assert!(app.pdf_viewer.as_ref().unwrap().annotate.active);
     app.handle_key_event(key(KeyCode::Tab));
@@ -600,19 +600,25 @@ fn open_pdf_shows_live_note_with_normal_insert_and_i_enters_pdf_insert_mode() {
     assert_eq!(app.focus, Focus::RightPanel);
     execute_raw(&mut app, ":q");
     assert!(!app.pdf_viewer.as_ref().unwrap().annotate.active);
-    assert!(app.is_focus_mode());
+    assert!(app.has_open_pdf());
 
-    // Dirty PDF annotate: :q warns, :q! discards & exits annotate while keeping Focus Mode open.
-    app.handle_key_event(key(KeyCode::Char('i')));
+    // Dirty PDF annotate: :q warns, :q! discards & exits annotate while keeping PDF open.
+    execute_raw(&mut app, "/edit");
     app.pdf_viewer.as_mut().unwrap().dirty = true;
     execute_raw(&mut app, ":q");
     assert!(app.pdf_viewer.as_ref().unwrap().annotate.active);
     execute_raw(&mut app, ":q!");
     assert!(!app.pdf_viewer.as_ref().unwrap().annotate.active);
     assert!(!app.pdf_viewer.as_ref().unwrap().dirty);
-    assert!(app.is_focus_mode());
+    assert!(app.has_open_pdf());
 
-    // In Focus Mode, Tab switches directly between RightPanel and LiveNote.
+    // Open the chapter note in the left panel via `/details`, then Tab switches RightPanel <-> LiveNote.
+    app.select_chapter("study", "book", "chapters/main.md");
+    execute_raw(&mut app, "/details");
+    assert_eq!(app.left_panel, copinote::app::LeftPanelView::Note);
+    assert_eq!(app.focus, Focus::LiveNote);
+    app.handle_key_event(key(KeyCode::Tab));
+    assert_eq!(app.focus, Focus::RightPanel);
     app.handle_key_event(key(KeyCode::Tab));
     assert_eq!(app.focus, Focus::LiveNote);
 
@@ -642,7 +648,7 @@ fn open_pdf_shows_live_note_with_normal_insert_and_i_enters_pdf_insert_mode() {
 
     // Pressing `i` in Live Note queues the external editor with the current 1-based line number.
     app.handle_key_event(key(KeyCode::Char('j')));
-    app.handle_key_event(key(KeyCode::Char('i')));
+    execute_raw(&mut app, "/edit");
     let req = app
         .pending_external_edit
         .take()
@@ -679,7 +685,7 @@ fn pdf_visual_x_removes_overlapping_annotations_staged_and_persisted() {
     app.focus = Focus::RightPanel;
 
     // Enter PDF annotate mode and underline "Consensus requires" (row 0, words 0..=1).
-    app.handle_key_event(key(KeyCode::Char('i')));
+    execute_raw(&mut app, "/edit");
     app.handle_key_event(key(KeyCode::Char('v')));
     app.handle_key_event(key(KeyCode::Char('l')));
     app.handle_key_event(key(KeyCode::Char('u')));
@@ -737,7 +743,7 @@ fn pdf_visual_x_removes_overlapping_annotations_staged_and_persisted() {
     app.open_dom_pdf("reading", "paper");
     app.pdf_goto_page(2);
     app.focus = Focus::RightPanel;
-    app.handle_key_event(key(KeyCode::Char('i')));
+    execute_raw(&mut app, "/edit");
     app.handle_key_event(key(KeyCode::Char('v')));
     app.handle_key_event(key(KeyCode::Char('l')));
     app.handle_key_event(key(KeyCode::Char('x')));
@@ -818,7 +824,7 @@ fn pdf_annotate_keeps_cursor_in_viewport_instead_of_jumping_to_top() {
         viewer.current_bboxes = Some(page);
     }
     app.focus = Focus::RightPanel;
-    app.handle_key_event(key(KeyCode::Char('i')));
+    execute_raw(&mut app, "/edit");
     let viewer = app.pdf_viewer.as_ref().unwrap();
     assert!(viewer.annotate.active);
     assert!(viewer.scroll_px > 0, "scroll_px should not jump back to 0");
@@ -844,7 +850,7 @@ fn gg_count_g_bottom_g_and_dollar_in_note_and_pdf_edit_modes() {
         .unwrap();
 
     // 1) Note editing (Normal & Visual): gg, <number>G, G, $.
-    app.open_chapter_in_pdf("read", &dom.slug, &ch.rel_path, "notes");
+    app.open_chapter_details("read", &dom.slug, &ch.rel_path, "notes");
     let ch_content = app
         .repo()
         .load_chapter("read", &dom.slug, &ch.rel_path)
@@ -912,7 +918,7 @@ fn gg_count_g_bottom_g_and_dollar_in_note_and_pdf_edit_modes() {
         ],
     };
     app.focus = Focus::RightPanel;
-    app.handle_key_event(key(KeyCode::Char('i')));
+    execute_raw(&mut app, "/edit");
     app.pdf_viewer.as_mut().unwrap().current_bboxes = Some(page);
 
     app.handle_key_event(key(KeyCode::Char('G')));

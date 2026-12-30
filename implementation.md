@@ -304,6 +304,42 @@ src/
   - Added `expanded_chapters` and recursive `push_chapter_nodes()` (with `l`/`h` expand/collapse/parent navigation, `select_chapter()` ancestor expansion, delete cleanup, and nested indentation in the `ff` floating browser).
 - **Tests:** Updated `auto_parse_chapters_with_sections_subsections_and_paragraphs` and `deep_outline_creates_nested_separate_notes_with_unique_slugs_and_unwraps_containers` (`tests/pdf_poppler_tests.rs`), and added `nested_chapter_notes_expand_collapse_and_jump_to_parent` (`tests/navigation_tests.rs`) and `delete_chapter_cascades_nested_child_notes` (`tests/storage_tests.rs`).
 
+### Unified Context-Adapted Fuzzy Finder (`ff`, `Ctrl-F` Removed)
+
+- **`src/app.rs`:**
+  - Added `open_fuzzy_finder()` and routed `ff` in both `handle_normal_key()` and `handle_live_note_key()` through it:
+    - `Browser` → global entity fuzzy search (`Mode::FuzzySearch`).
+    - `LiveNote` (`note`) → floating fuzzy finder scoped to notes under the same PDF (switching only the left `Live Note`, leaving the PDF page unchanged).
+    - `RightPanel` (`pdf`) → global PDF content search across all chapter notes and indexed PDF pages (`n`/`N` iterate matches).
+  - Removed the `Ctrl-F` keybinding.
+- **`src/ui/command_bar.rs`:** Updated Focus Mode hints (`Live Note`: `ff: notes`; PDF viewer: `ff: search  n/N: next/prev`).
+- **Tests:** Updated `tests/navigation_tests.rs` and `tests/ui_tests.rs` (including verifying `Ctrl-F` is no longer bound).
+
+### `/details`, Remove Focus Mode & `i` Alias, Embedded `$EDITOR` Inside Right Panel
+
+- **Renamed `/open` → `/details` (`src/command/mod.rs`, `src/command/handlers.rs`, `src/app.rs`):**
+  - Replaced `Command::Open` with `Command::Details` (`/details`).
+  - `/details` on a PDF (or path) opens the PDF viewer in the **right panel** while leaving the left panel as `Browser` (or existing note).
+  - `/details` on a standalone note opens the rendered Markdown note in the **left panel** (`open_note_in_left_panel()`).
+  - `/details` on a chapter note opens the rendered note in the **left panel** and its PDF at the linked page in the **right panel** (`open_chapter_details()`).
+- **Decoupled left & right panels (`src/app.rs`, `src/ui/mod.rs`, `src/ui/command_bar.rs`):**
+  - Added `LeftPanelView { Browser, Note }` and `has_open_pdf()` / `is_note_in_left_panel()` / `close_left_note_panel()` so left and right panels operate independently (no monolithic Focus Mode).
+  - `Tab` cycles between the visible left panel (`Browser` or `LiveNote`) and the right panel (`OpenDom` / `Edit`).
+  - `Esc` / `q` close only the focused panel (`LiveNote` → `Browser`; right-panel PDF → `Hidden`), while `q` in `Browser` Normal mode quits the app.
+- **Removed `/edit` `i` alias (`src/app.rs`, `src/ui/command_bar.rs`, `src/ui/confirm.rs`):**
+  - Removed `KeyCode::Char('i')` triggers from `Browser`, `LiveNote`, and read-only PDF viewer; editing uses `/edit` only.
+- **Embedded `$EDITOR` (default `vim`) inside the right panel (`Cargo.toml`, `src/pty_editor.rs`, `src/ui/right_panel.rs`, `src/main.rs`):**
+  - Added cached offline crates `portable-pty = "0.9"` and `vt100 = "0.15"` (using `scrollback_len = 0` for minimal RAM).
+  - Added `PtyEditor` spawning `$EDITOR` (default `vim`, passing `+<line>` for `vim`/`nvim`/`vi`/`view`/`nano`) inside a right-panel PTY, forwarding raw crossterm key events, resizing on terminal resize, rendering `vt100` cells/colors/cursor inside the bordered right panel, and reloading/syncing/restoring the previous right panel automatically on exit (with full-screen fallback if PTY launch fails).
+- **Tests:** Updated `tests/{annotation_tests,command_tests,navigation_tests,pdf_poppler_tests,ui_tests}.rs` for `/details`, removed `i` alias, and independent left/right panels.
+- **Keep Browser on left when opening PDF (`src/app.rs`):** Updated `open_dom_pdf()` and `open_chapter_in_pdf()` so opening a PDF (via `/open` on PDF or `Enter` on a chapter) leaves the left panel as `Browser` instead of opening the note.
+- **Split Read into `/open` (PDF) and `/details` (note) (`src/command/mod.rs`, `src/command/handlers.rs`, `src/app.rs`, `src/ui/command_bar.rs`, `src/ui/confirm.rs`):**
+  - Restored `Command::Open { path: Option<String> }` (`/open`) for PDFs → opens PDF viewer in the **right panel** without touching the left panel (rejects non-PDF selections).
+  - Scoped `Command::Details` (`/details`, no args) to standalone notes and chapter notes → opens the rendered Markdown note in the **left panel** (`open_note_in_left_panel()` / `open_chapter_in_left_panel()`) without modifying the right panel (rejects PDFs/projects).
+- **Note icons & stripped `.md` extension (`src/ui/browser.rs`, `src/app.rs`):**
+  - Updated `EntityRef::Note` icons: `\u{e678}` (``) with nested notes, `\u{f24a}` (``) without nested notes.
+  - Stripped `.md` suffix from note and chapter `display_name` in Browser tree (`push_note_nodes()`, `push_chapter_nodes()`) and floating fuzzy popup (`floating_pdf_chapter_nodes()`).
+
 ### Nested Chapter Ordering & `plan.md` Icons
 
 - **`src/ui/browser.rs`:**

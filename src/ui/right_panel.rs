@@ -11,7 +11,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             pdf_view::render(frame, area, app);
         }
         RightPanelView::Edit => {
-            if let Some(active_editor) = app.active_editor.clone() {
+            if let Some(pty) = app.pty_editor.as_mut() {
+                pty.render(frame, area, app.focus == crate::app::Focus::RightPanel);
+            } else if let Some(active_editor) = app.active_editor.clone() {
                 editor::render(frame, area, app, &active_editor);
             }
         }

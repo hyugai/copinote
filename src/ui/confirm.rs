@@ -58,20 +58,20 @@ Normal Mode:\n  \
   Enter         Expand node or open chapter in PDF\n  \
   h             Collapse node or jump to parent\n  \
   v / Ctrl+q    Visual / Visual-Block (d/x: delete, o: swap)\n  \
-  ff            Fuzzy search (Tab/S-Tab: move, Enter: jump)\n  \
-  i             Edit selected note/PDF (or Insert inside Vim editor)\n  \
-  Tab           Cycle focus (Browser -> Live Note -> PDF)\n  \
+  ff            Fuzzy search (adapts to browser / note / pdf)\n  \
+  Tab           Cycle focus between visible panels\n  \
   /                 Enter Command mode\n  \
   :                 Ex command (:w, :q, :q!, :wq)\n  \
-  q                 Quit\n  \
-  Esc               Clear pending count, close popup, or return to Normal/cancel visual\n\n\
+  q                 Quit (from Browser)\n  \
+  Esc               Clear pending count, close popup/panel, or cancel visual\n\n\
 Commands:\n  \
   /project <name>   Create project\n  \
-  /note <title>     Create note (under project or selected note)\n  \
+  /note <title>     Create note (under project, PDF, or selected note)\n  \
   /pdf [start-dir]  Pick PDF and extract outline chapters\n  \
-  /open [pdf-path]  Open selected PDF in right panel\n  \
+  /open [pdf-path]  Open PDF in right panel\n  \
+  /details          Show note in left panel\n  \
   /refresh          Sync & detect external underlines/highlights\n  \
-  /edit             Edit selected note or PDF (alias: i)\n  \
+  /edit             Edit selected note ($EDITOR in panel) or PDF\n  \
   /chapter <title>  Create chapter note in selected PDF\n  \
   /del              Delete selected entity (inline confirm)\n  \
   /help             Toggle this overlay\n\n\

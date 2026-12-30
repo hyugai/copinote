@@ -191,6 +191,29 @@ pub fn execute(app: &mut App, cmd: Command) {
                 }
             },
         },
+        Command::Details => match app.selected_entity() {
+            Some(crate::app::EntityRef::Note {
+                project_slug,
+                rel_path,
+                ..
+            }) => {
+                app.open_note_in_left_panel(&project_slug, &rel_path);
+            }
+            Some(crate::app::EntityRef::Chapter {
+                project_slug,
+                dom_slug,
+                rel_path,
+                ..
+            }) => {
+                app.open_chapter_in_left_panel(&project_slug, &dom_slug, &rel_path);
+            }
+            _ => {
+                app.set_status(
+                    StatusLevel::Error,
+                    "Select a note before running /details",
+                );
+            }
+        },
         Command::Refresh => {
             app.refresh_active_pdf_annotations();
         }

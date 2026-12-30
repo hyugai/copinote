@@ -660,18 +660,18 @@ fn focus_mode_shows_full_height_live_note_and_ff_floating_pdf_browser() {
     app.expand_dom("books", &dom_a.slug);
     app.reload_tree().unwrap();
     app.select_chapter("books", &dom_a.slug, &ch1.rel_path);
-    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-
+    app.open_chapter_details("books", &dom_a.slug, &ch1.rel_path, "First");
     let mut terminal = Terminal::new(TestBackend::new(110, 26)).unwrap();
     terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
     let screen = buffer_text(&terminal);
-    // Focus mode: Live Note fills left column, no docked Browser split visible.
+    // With chapter details open, Live Note fills left column, no docked Browser split visible.
     assert!(app.is_focus_mode());
     assert!(!app.show_floating_browser);
     assert!(!screen.contains("Browser (Normal)"));
     assert!(!screen.contains("Chapters — Alpha"));
 
-    // Press `ff` -> floating Browser opens showing ONLY Alpha's chapters.
+    // Focus LiveNote (`note` pane), then press `ff` -> floating Browser opens showing ONLY Alpha's chapters.
+    app.focus = copinote::app::Focus::LiveNote;
     app.handle_key_event(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
     app.handle_key_event(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
     terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
@@ -706,7 +706,7 @@ fn focus_mode_shows_full_height_live_note_and_ff_floating_pdf_browser() {
     assert!(filtered_screen.contains("second"));
     let (_, filtered_nodes) = app.floating_pdf_chapter_nodes();
     assert_eq!(filtered_nodes.len(), 1);
-    assert_eq!(filtered_nodes[0].entity.display_name(), "second.md");
+    assert_eq!(filtered_nodes[0].entity.display_name(), "second");
 
     // Press Enter -> switches Live Note to second chapter and closes popup.
     app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -722,7 +722,6 @@ fn focus_mode_shows_full_height_live_note_and_ff_floating_pdf_browser() {
     repo_update_page(&app, "books", &dom_a.slug, &ch2.rel_path, 3);
     app.pdf_goto_page(3);
     assert_eq!(app.pdf_viewer.as_ref().unwrap().current_page, 3);
-    app.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
     assert_eq!(app.focus, copinote::app::Focus::LiveNote);
     app.handle_key_event(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
     app.handle_key_event(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
@@ -767,7 +766,7 @@ fn live_note_shows_full_wrapped_last_line_when_scrolled_to_bottom() {
         .unwrap();
 
     let mut app = App::new(repo).unwrap();
-    app.open_chapter_in_pdf("books", &dom.slug, &ch.rel_path, "notes");
+    app.open_chapter_details("books", &dom.slug, &ch.rel_path, "notes");
     app.focus = copinote::app::Focus::LiveNote;
     // Scroll Live Note all the way down to the last line.
     let last_idx = app.live_note.as_ref().unwrap().lines.len().saturating_sub(1);
@@ -800,13 +799,13 @@ fn editing_note_in_focus_mode_stays_in_left_column_and_keeps_pdf_open() {
         .unwrap();
 
     let mut app = App::new(repo).unwrap();
-    app.open_chapter_in_pdf("books", &dom.slug, &ch.rel_path, "notes");
+    app.open_chapter_details("books", &dom.slug, &ch.rel_path, "notes");
     app.focus = copinote::app::Focus::LiveNote;
     assert!(app.is_focus_mode());
     assert!(!app.is_editing_in_focus_mode());
 
-    // Press `i` from Live Note -> stays in Focus Mode (PDF stays on right) and queues external editor.
-    app.handle_key_event(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+    // `/edit` from Live Note keeps PDF open on right and queues external editor.
+    copinote::command::handlers::execute_raw(&mut app, "/edit");
     assert!(app.is_focus_mode());
     let req = app
         .pending_external_edit
@@ -873,7 +872,7 @@ fn focus_mode_ctrl_f_fuzzy_searches_entire_pdf_and_restores_chapter_save_points(
     .unwrap();
 
     let mut app = App::new(repo.clone()).unwrap();
-    app.open_chapter_in_pdf("books", &dom.slug, &ch1.rel_path, "Intro");
+    app.open_chapter_details("books", &dom.slug, &ch1.rel_path, "Intro");
     // Move PDF to page 4 and Live Note to row 2 in ch1.
     app.pdf_goto_page(4);
     app.focus = copinote::app::Focus::LiveNote;
@@ -889,24 +888,41 @@ fn focus_mode_ctrl_f_fuzzy_searches_entire_pdf_and_restores_chapter_save_points(
         ]);
     }
 
-    // Ctrl-F from LiveNote opens fuzzy PDF content search.
+    // Ctrl-F is removed and no longer triggers search.
     app.handle_key_event(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+    assert_eq!(app.mode, Mode::Normal);
+    assert!(!app.focus_content_search);
+
+    // `ff` from LiveNote opens same-PDF notes fuzzy finder (switching only LiveNote).
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    assert!(app.show_floating_browser);
+    assert_eq!(app.focus, copinote::app::Focus::Browser);
+    app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!app.show_floating_browser);
+    assert_eq!(app.focus, copinote::app::Focus::LiveNote);
+
+    // `ff` from PDF pane opens global PDF content search across notes and PDF pages.
+    app.focus = copinote::app::Focus::RightPanel;
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
     assert_eq!(app.mode, Mode::FuzzySearch);
     assert!(app.focus_content_search);
-    assert_eq!(app.search_return_focus, copinote::app::Focus::LiveNote);
+    assert_eq!(app.search_return_focus, copinote::app::Focus::RightPanel);
 
     let mut terminal = Terminal::new(TestBackend::new(100, 22)).unwrap();
     terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
     assert!(buffer_text(&terminal).contains("PDF Content Search"));
 
-    // Esc cancels and restores focus to LiveNote.
+    // Esc cancels and restores focus to RightPanel.
     app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert_eq!(app.mode, Mode::Normal);
     assert!(!app.focus_content_search);
-    assert_eq!(app.focus, copinote::app::Focus::LiveNote);
+    assert_eq!(app.focus, copinote::app::Focus::RightPanel);
 
     // Fuzzy query "hdmrd" matches ch2's "Hadamard transform..." note line.
-    app.handle_key_event(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
     for c in "hdmrd".chars() {
         app.handle_key_event(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
     }
@@ -926,9 +942,10 @@ fn focus_mode_ctrl_f_fuzzy_searches_entire_pdf_and_restores_chapter_save_points(
     assert_eq!(sp.page, 4);
     assert_eq!(sp.note_row, 2);
 
-    // Ctrl-F from PDF pane matching "bellstate" jumps PDF viewer to page 5.
+    // `ff` from PDF pane matching "bellstate" jumps PDF viewer to page 5.
     app.focus = copinote::app::Focus::RightPanel;
-    app.handle_key_event(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
     for c in "bellstate".chars() {
         app.handle_key_event(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
     }
@@ -1108,7 +1125,8 @@ fn focus_mode_ctrl_f_n_and_shift_n_iterate_matches() {
         ]);
     }
     app.focus = copinote::app::Focus::RightPanel;
-    app.handle_key_event(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
     for c in "photon".chars() {
         app.handle_key_event(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
     }
@@ -1142,7 +1160,7 @@ fn live_note_renders_styled_markdown_and_update_notice_popup_dismisses() {
     .unwrap();
 
     let mut app = App::new(repo).unwrap();
-    app.open_chapter_in_pdf("books", &dom.slug, &ch.rel_path, "main");
+    app.open_chapter_details("books", &dom.slug, &ch.rel_path, "main");
     app.update_notice = Some(copinote::update::UpdateNotice {
         behind_count: 2,
         latest_commit: "abc1234 polish ui".to_owned(),

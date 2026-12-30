@@ -18,7 +18,8 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
     };
     let is_editing_focus_left = app.focus == Focus::LiveNote && app.is_editing_in_focus_mode();
     let is_live_note =
-        app.focus == Focus::LiveNote && app.live_note.is_some() && !is_editing_focus_left;
+        app.focus == Focus::LiveNote && app.is_note_in_left_panel() && !is_editing_focus_left;
+    let is_pty_editing = app.focus == Focus::RightPanel && app.pty_editor.is_some();
     let is_chapter_insert = matches!(
         app.active_editor,
         Some(RightEditor::Chapter(ref ch)) | Some(RightEditor::Note(ref ch)) if ch.insert_mode
@@ -47,6 +48,7 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
         Mode::ConfirmDelete => (" DELETE ", Color::Red),
         Mode::ConfirmQuit => (" CONFIRM ", Color::Yellow),
         Mode::Help => (" HELP ", Color::Yellow),
+        Mode::Normal if is_pty_editing => (" VIM ", Color::Magenta),
         Mode::Normal if is_editing && is_chapter_insert => (" VIM INSERT ", Color::Green),
         Mode::Normal if is_editing && chapter_visual == Some(EditorVisualKind::Block) => {
             (" VIM V-BLOCK ", Color::LightMagenta)
@@ -129,8 +131,9 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
             Mode::Normal if is_editing && chapter_visual.is_some() => {
                 "  |  h/j/k/l 0/$ gg/G  y: yank  d/x: del  o: swap  Esc: normal"
             }
+            Mode::Normal if is_pty_editing => "  |  embedded $EDITOR (:w save, :q/:wq close)",
             Mode::Normal if is_live_note => {
-                "  |  j/k: scroll  ff: chapters  Tab: panel  q: exit  /: cmd"
+                "  |  j/k: scroll  ff: notes  Tab: panel  Esc/q: browser  /: cmd"
             }
             Mode::Normal if is_editing && is_editing_focus_left => {
                 "  |  i/a/o: insert  v/Ctrl+Q: visual  f/F: search  :w/:q/:q!/:wq"
@@ -141,8 +144,8 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
             Mode::Normal if is_annotating => {
                 "  |  h/j/k/l gg/G/$ v: vis u: ul x: rm c: cite :w/:q/:q!/:wq"
             }
-            Mode::Normal if app.is_focus_mode() => {
-                "  |  j/k: scroll  Up/Dn: page  +/-: zoom  t: text  i: annotate  ff: chapters  Tab: panel  q: exit"
+            Mode::Normal if app.has_open_pdf() => {
+                "  |  j/k: scroll  Up/Dn: page  +/-: zoom  t: text  /edit: annotate  ff: search  n/N: next/prev  Tab: panel  Esc/q: close"
             }
             Mode::Normal if app.has_right_panel() => {
                 "  |  j/k: move  h/l: fold  v/Ctrl+Q: visual  Tab: panel  Esc: close  /: cmd"
@@ -277,7 +280,7 @@ pub fn render_command_box(frame: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(Color::DarkGray),
             " Command ",
             Line::from(Span::styled(
-                "Press / for commands (/project, /pdf, /open, /refresh, /edit, /chapter, /del, /help), i to edit, :w/:q/:wq, or q to quit",
+                "Press / for commands (/project, /pdf, /note, /open, /details, /refresh, /edit, /chapter, /del, /help), :w/:q/:wq, or q to quit",
                 Style::default().fg(Color::DarkGray),
             )),
         ),

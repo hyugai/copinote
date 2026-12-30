@@ -170,13 +170,14 @@ fn expand_collapse_and_tab_focus_cycling() {
     assert_eq!(app.focus, Focus::Browser);
     assert!(!app.has_right_panel());
 
-    // Once right panel is open (PDF viewer), Tab toggles RightPanel <-> LiveNote.
+    // Once right panel is open (PDF viewer via /details), Browser stays on left; Tab toggles Browser <-> RightPanel.
     app.select_pdf("project-01", &dom.slug);
     app.open_dom_pdf("project-01", &dom.slug);
     assert!(app.has_right_panel());
+    assert_eq!(app.left_panel, copinote::app::LeftPanelView::Browser);
     assert_eq!(app.focus, Focus::RightPanel);
     app.handle_key_event(key(KeyCode::Tab));
-    assert_eq!(app.focus, Focus::LiveNote);
+    assert_eq!(app.focus, Focus::Browser);
     app.handle_key_event(key(KeyCode::Tab));
     assert_eq!(app.focus, Focus::RightPanel);
     app.handle_key_event(key(KeyCode::Char('q')));
@@ -207,14 +208,16 @@ fn enter_on_chapter_locks_browser_tab_toggles_live_and_pdf_esc_returns_to_browse
     app.reload_tree().unwrap();
     app.select_chapter("project-01", &dom.slug, &ch.rel_path);
 
-    // Enter on chapter enters Focus Mode (Live Note full left + PDF full right, floating browser hidden).
-    app.handle_key_event(key(KeyCode::Enter));
+    // Opening chapter details shows left LiveNote + right PDF.
+    app.open_chapter_details("project-01", &dom.slug, &ch.rel_path, "Intro");
     assert!(app.is_focus_mode());
     assert!(!app.show_floating_browser);
     assert!(app.has_right_panel());
-    assert_eq!(app.focus, Focus::RightPanel);
+    assert_eq!(app.focus, Focus::LiveNote);
 
     // Tab toggles strictly between RightPanel and LiveNote (never Browser).
+    app.handle_key_event(key(KeyCode::Tab));
+    assert_eq!(app.focus, Focus::RightPanel);
     app.handle_key_event(key(KeyCode::Tab));
     assert_eq!(app.focus, Focus::LiveNote);
     app.handle_key_event(key(KeyCode::Tab));
@@ -235,36 +238,35 @@ fn enter_on_chapter_locks_browser_tab_toggles_live_and_pdf_esc_returns_to_browse
     assert_eq!(app.focus, Focus::LiveNote);
     assert!(app.has_right_panel());
 
-    // Tab to RightPanel, then `ff` opens the floating browser; Enter selects chapter & returns to RightPanel.
+    // Tab to RightPanel (PDF), then `ff` opens global PDF content search; Esc restores RightPanel.
     app.handle_key_event(key(KeyCode::Tab));
     assert_eq!(app.focus, Focus::RightPanel);
     app.handle_key_event(key(KeyCode::Char('f')));
     app.handle_key_event(key(KeyCode::Char('f')));
-    assert!(app.show_floating_browser);
-    app.handle_key_event(key(KeyCode::Enter));
-    assert!(!app.show_floating_browser);
+    assert_eq!(app.mode, Mode::FuzzySearch);
+    assert!(app.focus_content_search);
+    app.handle_key_event(key(KeyCode::Esc));
+    assert_eq!(app.mode, Mode::Normal);
+    assert!(!app.focus_content_search);
     assert_eq!(app.focus, Focus::RightPanel);
     assert!(app.is_focus_mode());
 
-    // Esc in Focus Mode (when floating browser is closed) does NOT exit Focus Mode.
+    // Esc in right-panel PDF viewer closes the right PDF panel; Esc in left LiveNote returns to Browser.
     app.handle_key_event(key(KeyCode::Esc));
-    assert!(app.is_focus_mode());
-    assert!(app.has_right_panel());
-    assert_eq!(app.focus, Focus::RightPanel);
-
-    app.handle_key_event(key(KeyCode::Tab));
-    assert_eq!(app.focus, Focus::LiveNote);
-    app.handle_key_event(key(KeyCode::Esc));
-    assert!(app.is_focus_mode());
-    assert!(app.has_right_panel());
+    assert!(!app.has_right_panel());
+    assert!(app.is_note_in_left_panel());
     assert_eq!(app.focus, Focus::LiveNote);
 
-    // Only `q` exits Focus Mode back to full Browser.
-    app.handle_key_event(key(KeyCode::Char('q')));
-    assert!(!app.should_quit);
+    app.handle_key_event(key(KeyCode::Esc));
+    assert_eq!(app.left_panel, copinote::app::LeftPanelView::Browser);
+    assert_eq!(app.focus, Focus::Browser);
+
+    // Now both panels are back to Browser; `q` quits the app.
     assert!(!app.has_right_panel());
     assert!(!app.show_floating_browser);
     assert_eq!(app.focus, Focus::Browser);
+    app.handle_key_event(key(KeyCode::Char('q')));
+    assert!(app.should_quit);
 }
 
 #[test]
@@ -364,13 +366,15 @@ fn nested_chapter_notes_expand_collapse_and_jump_to_parent() {
     assert_eq!(app.nodes.len(), 4);
     assert_eq!(app.nodes[3].depth, app.nodes[2].depth + 1);
 
-    // Enter on leaf background.md opens Focus Mode at page 2; `q` exits back to Browser.
+    // Enter on leaf background.md opens right PDF at page 2 without opening the left note panel.
     app.cursor = 3;
     app.handle_key_event(key(KeyCode::Enter));
-    assert!(app.is_focus_mode());
+    assert!(app.has_open_pdf());
+    assert_eq!(app.left_panel, copinote::app::LeftPanelView::Browser);
     assert_eq!(app.pdf_viewer.as_ref().unwrap().current_page, 2);
     app.handle_key_event(key(KeyCode::Char('q')));
-    assert!(!app.is_focus_mode());
+    assert!(!app.has_open_pdf());
+    assert_eq!(app.left_panel, copinote::app::LeftPanelView::Browser);
 
     // Move to background.md, `h` jumps to intro.md, `h` collapses intro.md.
     app.cursor = 3;

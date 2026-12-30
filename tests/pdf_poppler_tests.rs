@@ -522,10 +522,11 @@ fn outline_extraction_and_enter_on_chapter_jumps_to_pdf_page() {
     app.select_chapter("study", &dom.slug, &ch.rel_path);
     assert_eq!(app.right_panel, RightPanelView::Hidden);
 
-    // Enter on chapter enters Focus Mode, jumps straight to page 2, and focuses the PDF viewer.
+    // Enter on chapter opens the PDF right at page 2 while leaving Browser on the left.
     app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(matches!(app.right_panel, RightPanelView::OpenDom { .. }));
-    assert!(app.is_focus_mode());
+    assert!(app.has_open_pdf());
+    assert_eq!(app.left_panel, copinote::app::LeftPanelView::Browser);
     assert!(!app.show_floating_browser);
     assert_eq!(app.focus, Focus::RightPanel);
     assert_eq!(app.pdf_viewer.as_ref().unwrap().current_page, 2);
@@ -1714,10 +1715,10 @@ fn nested_chapters_keep_preorder_in_dom_toml_and_floating_browser_with_folder_ic
     assert_eq!(
         summary,
         vec![
-            ("chapter-1.md", 0, true),
-            ("states.md", 1, true),
-            ("qubits.md", 2, false),
-            ("chapter-2.md", 0, false),
+            ("chapter-1", 0, true),
+            ("states", 1, true),
+            ("qubits", 2, false),
+            ("chapter-2", 0, false),
         ]
     );
 

@@ -26,14 +26,16 @@
                 - if there's no parsed chatpers, use only note named `main`
                 - deep parsing but still keep the overall structure clear
         - /note
-        - inline suggestion + popup right above the `bottom component`
-            - effective for: 
-                - /project, /pdf, /note
-            - cycle options with Tab/Shift-Tab 
-            - Enter to confirm the selection
-            - suggest 1 level at a time
+
     - Read
         - /open
+            - effective:
+                - `pdf`
+                    - right panel
+        - /details
+            - effective:
+                - `note`
+                    - left panel
     - Update
         - /refresh
             - effective for:
@@ -41,16 +43,15 @@
                 - note linked to a pdf
             - extract underlined texts that are existing or created by external softwares
         - /edit
-            - alias `i`
             - effective:
-                - note
-                - pdf
+                - `note`
+                - `pdf`
     - Delete
         - /del
-            - effective for:
-                - project
-                - pdf
-                - note
+            - effective:
+                - `project`
+                - `pdf`
+                - `note`
 
 - append `copinote` to PATH
 
@@ -79,9 +80,15 @@
         - `pdf`:
             - viewer/editor
         - `note`:
-            - spawn external editor ($EDITOR=vim)
+            - spawn external editor ($EDITOR=vim) inside panel
     - bottom component
         - user's input
+        - inline suggestion + popup right above the `bottom component`
+            - effective for: 
+                - /project, /pdf, /note
+            - cycle options with Tab/Shift-Tab 
+            - Enter to confirm the selection
+            - suggest 1 level at a time
 - modes: 
     - Normal: Vim-like
 
@@ -101,21 +108,14 @@
         - `pdf`
             - underline
     
-- focus mode
-    - triggered when a pdf is opened
-    - left column
-        - rendered `note`
-    - right column 
+- fuzzy finder
+    - adapt to:
+        - `browser`
+        - `note`
+            - find notes under same `pdf`
         - `pdf`
-            - global search 
-                - key binding: Ctrl-F
-                - iterate by `n`
-    - browser 
-        - floating window
-        - triggered by `ff`, closed by `Esc`
-        - fuzzy finding
-            - if the focus column is left, only note is changed, otherwise chapter
-        - contain notes of that pdf only
+            - global search
+            - iterate matches by `n`
 
 - update
     - `copinote update` (manually)
@@ -129,7 +129,7 @@
     - save where user left for each chapter
 
 - icons
-    - pdf    
+    - pdf:
         - open: 
         - close: 
     - chapter: 󰚟
@@ -137,6 +137,9 @@
         - without sub-sections: 
         - with sub-sections: 
     - sub-section: 󰘍
+    - note: 
+        - with nested notes: 
+        - without nested notes: 
                 
 # expected techstack
 - TUI

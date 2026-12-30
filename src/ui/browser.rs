@@ -16,7 +16,8 @@ const ICON_CHAPTER: &str = "\u{f069f}";
 const ICON_SECTION: &str = "\u{f097}";
 const ICON_SECTION_WITH_CHILDREN: &str = "\u{f02e}";
 const ICON_SUBSECTION: &str = "\u{f060d}";
-const ICON_NOTE: &str = "\u{f249}";
+const ICON_NOTE_WITH_CHILDREN: &str = "\u{e678}";
+const ICON_NOTE: &str = "\u{f24a}";
 
 fn chapter_level(rel_path: &str) -> usize {
     rel_path
@@ -40,11 +41,7 @@ fn entity_icon_and_color(node: &BrowserNode) -> (&'static str, Color) {
         }
         EntityRef::Note { .. } => {
             let icon = if node.expandable {
-                if node.expanded {
-                    ICON_FOLDER_OPEN
-                } else {
-                    ICON_FOLDER_CLOSED
-                }
+                ICON_NOTE_WITH_CHILDREN
             } else {
                 ICON_NOTE
             };

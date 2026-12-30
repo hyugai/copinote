@@ -383,6 +383,12 @@ pub struct BrowserNode {
     pub entity: EntityRef,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeftPanelView {
+    Browser,
+    Note,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RightPanelView {
     Hidden,
@@ -890,7 +896,10 @@ pub struct App {
     picker: Picker,
     pub pdf_viewer: Option<PdfViewerState>,
     pub active_editor: Option<RightEditor>,
+    pub pty_editor: Option<crate::pty_editor::PtyEditor>,
+    pub prev_right_panel: Option<RightPanelView>,
     pub live_note: Option<ChapterEditor>,
+    pub left_panel: LeftPanelView,
     pub mode: Mode,
     pub focus: Focus,
     pub should_quit: bool,
@@ -961,7 +970,10 @@ impl App {
             picker: Picker::from_fontsize((8, 16)),
             pdf_viewer: None,
             active_editor: None,
+            pty_editor: None,
+            prev_right_panel: None,
             live_note: None,
+            left_panel: LeftPanelView::Browser,
             mode: Mode::Normal,
             focus: Focus::Browser,
             should_quit: false,
@@ -1739,6 +1751,47 @@ impl App {
                 self.enter_pdf_annotate_mode(project_slug, dom_slug);
             }
         }
+    }
+
+    /// Spawns `$EDITOR` (default `vim`) inside the right panel PTY.
+    pub fn start_pty_editor(
+        &mut self,
+        req: ExternalEditRequest,
+        rows: u16,
+        cols: u16,
+    ) -> std::result::Result<(), String> {
+        let pty = crate::pty_editor::PtyEditor::spawn(req, rows, cols)?;
+        if !matches!(self.right_panel, RightPanelView::Edit) {
+            self.prev_right_panel = Some(self.right_panel.clone());
+        }
+        self.pty_editor = Some(pty);
+        self.right_panel = RightPanelView::Edit;
+        self.focus = Focus::RightPanel;
+        Ok(())
+    }
+
+    /// Polls the embedded right-panel PTY editor. Returns `true` when redraw is needed.
+    pub fn poll_pty_editor(&mut self) -> bool {
+        let Some(pty) = self.pty_editor.as_mut() else {
+            return false;
+        };
+        let (dirty, exited) = pty.poll();
+        if exited {
+            if let Some(finished) = self.pty_editor.take() {
+                let req = finished.req.clone();
+                drop(finished);
+                self.finish_external_edit(&req);
+                let restore = self.prev_right_panel.take().unwrap_or(RightPanelView::Hidden);
+                self.right_panel = restore;
+                self.focus = if self.is_note_in_left_panel() {
+                    Focus::LiveNote
+                } else {
+                    Focus::Browser
+                };
+            }
+            return true;
+        }
+        dirty
     }
 
     /// Reloads state and triggers auto-sync after an external editor process exits.
@@ -3125,16 +3178,8 @@ impl App {
         self.show_floating_browser = false;
         self.floating_cursor = 0;
         self.floating_query.clear();
-        self.sync_live_note();
-        if let Some(live) = self.live_note.as_ref()
-            && !live.dom_slug.is_empty()
-        {
-            let p = live.project_slug.clone();
-            let d = live.dom_slug.clone();
-            let rel = live.rel_path.clone();
-            self.last_opened_chapter = Some((p.clone(), d.clone(), rel.clone()));
-            self.apply_chapter_save_point(&p, &d, &rel, true);
-        }
+        self.left_panel = LeftPanelView::Browser;
+        self.live_note = None;
         self.trigger_auto_sync();
         self.focus_right_panel();
 
@@ -3599,8 +3644,6 @@ impl App {
 
         self.record_current_chapter_save_point();
         self.right_panel = RightPanelView::Hidden;
-        self.live_note = None;
-        self.last_opened_chapter = None;
         self.last_focus_search_matches.clear();
         self.last_focus_search_idx = 0;
         self.last_focus_search_query.clear();
@@ -3617,8 +3660,12 @@ impl App {
                 viewer.current_bboxes = None;
             }
         }
-        if matches!(self.focus, Focus::RightPanel | Focus::LiveNote) {
-            self.focus = Focus::Browser;
+        if matches!(self.focus, Focus::RightPanel) {
+            self.focus = if self.is_note_in_left_panel() {
+                Focus::LiveNote
+            } else {
+                Focus::Browser
+            };
         }
         crate::pdf::trim_heap();
     }
@@ -3844,38 +3891,7 @@ impl App {
         }
     }
 
-    fn apply_chapter_save_point(
-        &mut self,
-        project_slug: &str,
-        dom_slug: &str,
-        rel_path: &str,
-        restore_pdf: bool,
-    ) {
-        let Ok(dom) = self.repo.load_dom(project_slug, dom_slug) else {
-            return;
-        };
-        let Some(sp) = dom.save_point(rel_path).cloned() else {
-            return;
-        };
-        if restore_pdf {
-            let target_page = sp.page.max(1);
-            self.pdf_goto_page(target_page);
-            if let Some(viewer) = self.pdf_viewer.as_mut() {
-                viewer.scroll_px = sp.scroll_px;
-                viewer.text_scroll = sp.text_scroll;
-                viewer.last_slice_key = None;
-            }
-        }
-        if let Some(live) = self.live_note.as_mut()
-            && live.project_slug == project_slug
-            && live.dom_slug == dom_slug
-            && live.rel_path == rel_path
-        {
-            live.row = sp.note_row.min(live.lines.len().saturating_sub(1));
-        }
-    }
-
-    /// Lazily indexes all extracted PDF page lines for Focus Mode `Ctrl-F` fuzzy search.
+    /// Lazily indexes all extracted PDF page lines for PDF global fuzzy search (`ff`).
     pub fn ensure_pdf_search_index(&mut self) {
         let (pdf_path, cache_dir, needs_index) = match self.pdf_viewer.as_ref() {
             Some(v) => (v.pdf_path.clone(), v.cache_dir.clone(), v.search_index.is_none()),
@@ -3913,10 +3929,104 @@ impl App {
         }
     }
 
-    /// Opens Focus Mode `Ctrl-F` fuzzy content search across the entire opened PDF
+    /// Opens a standalone note in the left panel (rendered Markdown view).
+    pub fn open_note_in_left_panel(&mut self, project_slug: &str, rel_path: &str) {
+        match self.repo.load_note(project_slug, rel_path) {
+            Ok(content) => {
+                self.live_note = Some(ChapterEditor::new(
+                    project_slug.to_owned(),
+                    String::new(),
+                    rel_path.to_owned(),
+                    &content,
+                ));
+                self.left_panel = LeftPanelView::Note;
+                self.show_floating_browser = false;
+                self.focus = Focus::LiveNote;
+            }
+            Err(err) => self.set_status(StatusLevel::Error, err.to_string()),
+        }
+    }
+
+    /// Opens a chapter note in the left panel (rendered Markdown) without changing the right panel.
+    pub fn open_chapter_in_left_panel(
+        &mut self,
+        project_slug: &str,
+        dom_slug: &str,
+        rel_path: &str,
+    ) {
+        match self.repo.load_chapter(project_slug, dom_slug, rel_path) {
+            Ok(content) => {
+                self.live_note = Some(ChapterEditor::new(
+                    project_slug.to_owned(),
+                    dom_slug.to_owned(),
+                    rel_path.to_owned(),
+                    &content,
+                ));
+                self.left_panel = LeftPanelView::Note;
+                self.show_floating_browser = false;
+                self.focus = Focus::LiveNote;
+            }
+            Err(err) => self.set_status(StatusLevel::Error, err.to_string()),
+        }
+    }
+
+    /// Opens a chapter note in the left panel (rendered Markdown) and opens its PDF in the right
+    /// panel at the linked page.
+    pub fn open_chapter_details(
+        &mut self,
+        project_slug: &str,
+        dom_slug: &str,
+        rel_path: &str,
+        display_name: &str,
+    ) {
+        self.open_chapter_in_pdf(project_slug, dom_slug, rel_path, display_name);
+        self.left_panel = LeftPanelView::Note;
+        self.show_floating_browser = false;
+        self.focus = Focus::LiveNote;
+    }
+
+    /// Closes the left-panel rendered note view back to the Browser tree (leaving any open PDF
+    /// in the right panel intact).
+    pub fn close_left_note_panel(&mut self) {
+        self.record_current_chapter_save_point();
+        self.left_panel = LeftPanelView::Browser;
+        self.show_floating_browser = false;
+        self.floating_cursor = 0;
+        self.floating_query.clear();
+        self.focus = Focus::Browser;
+    }
+
+    /// Opens the unified context-adapted fuzzy finder triggered by `ff`:
+    /// - `Browser`: fuzzy-finds entities in the browser.
+    /// - `LiveNote`: finds notes under the same open PDF (switching only the left note).
+    /// - `RightPanel` (PDF open): global search across the opened PDF's notes and pages
+    ///   (matches iterated with `n`/`N`).
+    pub fn open_fuzzy_finder(&mut self) {
+        match self.focus {
+            Focus::RightPanel if self.has_open_pdf() => self.open_focus_content_search(),
+            Focus::LiveNote
+                if self
+                    .live_note
+                    .as_ref()
+                    .is_some_and(|l| !l.dom_slug.is_empty()) =>
+            {
+                self.open_floating_browser();
+            }
+            _ => {
+                self.fuzzy_input.clear();
+                self.fuzzy_cursor = 0;
+                self.fuzzy_selected = 0;
+                self.global_search_only = false;
+                self.focus_content_search = false;
+                self.mode = Mode::FuzzySearch;
+            }
+        }
+    }
+
+    /// Opens global fuzzy content search across the entire opened PDF
     /// (all its chapter notes and all extracted PDF page text).
     pub fn open_focus_content_search(&mut self) {
-        if !self.is_focus_mode() {
+        if !self.has_open_pdf() {
             return;
         }
         self.search_return_focus = if self.focus == Focus::LiveNote {
@@ -4263,7 +4373,11 @@ impl App {
                 entity: EntityRef::Note {
                     project_slug: project_slug.to_owned(),
                     rel_path: note.rel_path.clone(),
-                    display_name: note.display_name().to_owned(),
+                    display_name: note
+                        .display_name()
+                        .strip_suffix(".md")
+                        .unwrap_or(note.display_name())
+                        .to_owned(),
                 },
             });
             if expanded && !note.children.is_empty() {
@@ -4325,11 +4439,8 @@ impl App {
                     dom_slug.to_owned(),
                     rel_path.clone(),
                 ));
-            let display_name = rel_path
-                .rsplit('/')
-                .next()
-                .unwrap_or(rel_path)
-                .to_owned();
+            let file = rel_path.rsplit('/').next().unwrap_or(rel_path);
+            let display_name = file.strip_suffix(".md").unwrap_or(file).to_owned();
             nodes.push(BrowserNode {
                 depth,
                 expandable: has_children,
@@ -5217,18 +5328,6 @@ impl App {
                     self.count_buffer.clear();
                     return;
                 }
-                KeyCode::Char('f') if self.is_focus_mode() => {
-                    let is_inserting = self.is_editing_in_focus_mode()
-                        && matches!(
-                            self.active_editor.as_ref(),
-                            Some(RightEditor::Chapter(ch) | RightEditor::Note(ch))
-                                if ch.insert_mode
-                        );
-                    if !is_inserting {
-                        self.open_focus_content_search();
-                        return;
-                    }
-                }
                 KeyCode::Char('q') if self.focus == Focus::Browser => {
                     if !self.nodes.is_empty() {
                         self.pending_g = false;
@@ -5255,11 +5354,8 @@ impl App {
             return;
         }
 
-        // Route keys to left-panel Live Note editor when focused.
-        if self.focus == Focus::LiveNote
-            && matches!(self.right_panel, RightPanelView::OpenDom { .. })
-            && self.live_note.is_some()
-        {
+        // Route keys to left-panel Live Note view when focused (works with or without a PDF open).
+        if self.focus == Focus::LiveNote && self.is_note_in_left_panel() {
             self.handle_live_note_key(key);
             return;
         }
@@ -5315,15 +5411,7 @@ impl App {
                 self.count_buffer.clear();
                 if self.pending_f {
                     self.pending_f = false;
-                    if self.is_focus_mode() {
-                        self.open_floating_browser();
-                    } else {
-                        self.fuzzy_input.clear();
-                        self.fuzzy_cursor = 0;
-                        self.fuzzy_selected = 0;
-                        self.global_search_only = false;
-                        self.mode = Mode::FuzzySearch;
-                    }
+                    self.open_fuzzy_finder();
                 } else {
                     self.pending_f = true;
                 }
@@ -5467,10 +5555,8 @@ impl App {
                 self.pending_g = false;
                 self.pending_f = false;
                 self.count_buffer.clear();
-                if self.is_focus_mode() {
-                    if !self.show_floating_browser {
-                        self.close_right_panel();
-                    }
+                if self.focus == Focus::RightPanel && self.has_open_pdf() {
+                    self.close_right_panel();
                 } else if self.focus == Focus::Browser {
                     self.request_quit();
                 }
@@ -5546,59 +5632,36 @@ impl App {
                     self.collapse_current();
                 }
             }
-            KeyCode::Char('i') if readonly_pdf => {
-                self.pending_g = false;
-                self.pending_f = false;
-                self.count_buffer.clear();
-                if let RightPanelView::OpenDom {
-                    project_slug,
-                    dom_slug,
-                } = self.right_panel.clone()
-                {
-                    self.enter_pdf_annotate_mode(project_slug, dom_slug);
-                }
-            }
-            KeyCode::Char('i') if self.focus == Focus::Browser => {
-                self.pending_g = false;
-                self.pending_f = false;
-                self.count_buffer.clear();
-                self.edit_selected_entity();
-            }
             KeyCode::Tab => {
                 self.pending_g = false;
                 self.pending_f = false;
                 self.count_buffer.clear();
-                if self.is_focus_mode() {
+                if self.has_right_panel() {
+                    let left_focus = if self.is_note_in_left_panel() {
+                        Focus::LiveNote
+                    } else {
+                        Focus::Browser
+                    };
                     self.show_floating_browser = false;
                     self.focus = match self.focus {
-                        Focus::RightPanel => Focus::LiveNote,
+                        Focus::RightPanel => left_focus,
                         _ => Focus::RightPanel,
                     };
-                } else if self.has_right_panel() {
-                    let mut next = self.focus.next();
-                    for _ in 0..3 {
-                        let visible = match next {
-                            Focus::Browser => true,
-                            Focus::LiveNote => false,
-                            Focus::RightPanel => self.has_right_panel(),
-                        };
-                        if visible {
-                            break;
-                        }
-                        next = next.next();
-                    }
-                    self.focus = next;
                 } else {
-                    self.focus = Focus::Browser;
+                    self.focus = if self.is_note_in_left_panel() {
+                        Focus::LiveNote
+                    } else {
+                        Focus::Browser
+                    };
                 }
             }
-            KeyCode::Char('n') if self.is_focus_mode() && readonly_pdf => {
+            KeyCode::Char('n') if self.has_open_pdf() && readonly_pdf => {
                 self.pending_g = false;
                 self.pending_f = false;
                 self.count_buffer.clear();
                 self.step_focus_search_match(true);
             }
-            KeyCode::Char('N') if self.is_focus_mode() && readonly_pdf => {
+            KeyCode::Char('N') if self.has_open_pdf() && readonly_pdf => {
                 self.pending_g = false;
                 self.pending_f = false;
                 self.count_buffer.clear();
@@ -5616,10 +5679,14 @@ impl App {
                 if !had_pending {
                     if self.show_floating_browser {
                         self.show_floating_browser = false;
-                        self.focus = Focus::RightPanel;
+                        self.focus = if self.is_note_in_left_panel() {
+                            Focus::LiveNote
+                        } else {
+                            Focus::RightPanel
+                        };
                     } else if self.update_notice.is_some() && !self.update_notice_dismissed {
                         self.update_notice_dismissed = true;
-                    } else if self.has_right_panel() && !self.is_focus_mode() {
+                    } else if self.has_right_panel() {
                         self.close_right_panel();
                     }
                 }
@@ -6234,14 +6301,25 @@ impl App {
         }
     }
 
-    /// Returns `true` when Focus Mode is active (a PDF is open in the right panel).
-    pub fn is_focus_mode(&self) -> bool {
+    /// Returns `true` when a PDF is currently open in the right panel.
+    pub fn has_open_pdf(&self) -> bool {
         matches!(self.right_panel, RightPanelView::OpenDom { .. })
     }
 
-    /// Returns `true` when PDF annotate (`INSERT`) mode is currently active in Focus Mode.
+    /// Returns `true` when the left panel is showing a rendered Markdown note (`Live Note`).
+    pub fn is_note_in_left_panel(&self) -> bool {
+        matches!(self.left_panel, LeftPanelView::Note) && self.live_note.is_some()
+    }
+
+    /// Returns `true` when Focus Mode is active (retained for compatibility: true when a PDF
+    /// is open AND the rendered note is active in the left panel).
+    pub fn is_focus_mode(&self) -> bool {
+        self.has_open_pdf() && self.is_note_in_left_panel()
+    }
+
+    /// Returns `true` when PDF annotate (`INSERT`) mode is currently active.
     pub fn is_pdf_annotating(&self) -> bool {
-        self.is_focus_mode() && self.pdf_viewer.as_ref().is_some_and(|v| v.annotate.active)
+        self.has_open_pdf() && self.pdf_viewer.as_ref().is_some_and(|v| v.annotate.active)
     }
 
     /// Exits PDF annotate (`INSERT`) mode back to read-only PDF view while staying in Focus Mode.
@@ -6292,11 +6370,8 @@ impl App {
             let nodes = order_chapters_preorder(&dom.chapters)
                 .into_iter()
                 .map(|(rel_path, depth, has_children)| {
-                    let display_name = rel_path
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or(&rel_path)
-                        .to_owned();
+                    let file = rel_path.rsplit('/').next().unwrap_or(&rel_path);
+                    let display_name = file.strip_suffix(".md").unwrap_or(file).to_owned();
                     BrowserNode {
                         depth,
                         expandable: has_children,
@@ -6322,11 +6397,8 @@ impl App {
             .chapters
             .into_iter()
             .filter_map(|rel_path| {
-                let display_name = rel_path
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(&rel_path)
-                    .to_owned();
+                let file = rel_path.rsplit('/').next().unwrap_or(&rel_path);
+                let display_name = file.strip_suffix(".md").unwrap_or(file).to_owned();
                 let score = fuzzy_score(query, &display_name, &dom.title)?;
                 let has_children = has_children_map.get(&rel_path).copied().unwrap_or(false);
                 Some((
@@ -6353,9 +6425,9 @@ impl App {
         (dom.title, nodes)
     }
 
-    /// Opens the floating chapter Browser window in Focus Mode with fuzzy finding active.
+    /// Opens the floating same-PDF note fuzzy finder popup when focused on a PDF-linked note.
     pub fn open_floating_browser(&mut self) {
-        if !self.is_focus_mode() {
+        if !self.has_open_pdf() && !self.is_note_in_left_panel() {
             return;
         }
         self.floating_query.clear();
@@ -6497,27 +6569,20 @@ impl App {
                 if self.pending_f {
                     self.pending_f = false;
                     self.live_note = Some(ch);
-                    self.open_floating_browser();
+                    self.open_fuzzy_finder();
                     return;
                 } else {
                     self.pending_f = true;
                 }
-            }
-            KeyCode::Char('i') => {
-                ch.pending_g = false;
-                ch.pending_d = false;
-                ch.count_buffer.clear();
-                self.pending_f = false;
-                self.live_note = Some(ch);
-                self.edit_selected_entity();
-                return;
             }
             KeyCode::Tab => {
                 ch.pending_g = false;
                 ch.pending_d = false;
                 ch.count_buffer.clear();
                 self.pending_f = false;
-                self.focus = Focus::RightPanel;
+                if self.has_right_panel() {
+                    self.focus = Focus::RightPanel;
+                }
             }
             KeyCode::Char(d) if d.is_ascii_digit() => {
                 self.pending_f = false;
@@ -6559,7 +6624,7 @@ impl App {
                 ch.count_buffer.clear();
                 self.pending_f = false;
                 self.live_note = Some(ch);
-                self.close_right_panel();
+                self.close_left_note_panel();
                 return;
             }
             KeyCode::Esc => {
@@ -6569,6 +6634,10 @@ impl App {
                 self.pending_f = false;
                 if self.update_notice.is_some() && !self.update_notice_dismissed {
                     self.update_notice_dismissed = true;
+                } else {
+                    self.live_note = Some(ch);
+                    self.close_left_note_panel();
+                    return;
                 }
             }
             _ => {
