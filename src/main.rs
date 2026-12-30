@@ -153,6 +153,28 @@ fn main() -> anyhow::Result<()> {
                 }
                 return Ok(());
             }
+            "auth" => {
+                if env::args().nth(2).is_some() {
+                    anyhow::bail!("`copinote auth` does not accept extra arguments.");
+                }
+                copinote::remote::oauth::reauth_interactive(&config.storage_root)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                println!("Signed in to Google Drive with updated credentials.");
+                if let Some(client) =
+                    copinote::remote::gdrive::GoogleDriveClient::from_storage_root(
+                        &config.storage_root,
+                    )
+                {
+                    match copinote::remote::sync::reconcile_once(&config.storage_root, &client) {
+                        Ok(s) => println!(
+                            "Initial sync complete (pushed: {}, pulled: {}, conflicts: {}).",
+                            s.pushed, s.pulled, s.conflicts
+                        ),
+                        Err(err) => eprintln!("Initial sync skipped (using local fallback): {err}"),
+                    }
+                }
+                return Ok(());
+            }
             "logout" => {
                 copinote::remote::oauth::delete_token(&config.storage_root)
                     .map_err(|e| anyhow::anyhow!(e))?;
@@ -191,7 +213,7 @@ fn main() -> anyhow::Result<()> {
             }
             other => {
                 anyhow::bail!(
-                    "Unknown subcommand: {other} (expected login, logout, sync, clean, or update)"
+                    "Unknown subcommand: {other} (expected login, auth, logout, sync, clean, or update)"
                 );
             }
         }

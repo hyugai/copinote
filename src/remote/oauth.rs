@@ -309,6 +309,18 @@ pub fn refresh_access_token(
     Ok(fresh)
 }
 
+/// Deletes the stored OAuth token and sync state (auto log-out), then saves the replacement
+/// Google Drive OAuth credentials atomically into `<storage_root>/config.toml` (`0600`).
+pub fn replace_credentials_and_logout(
+    storage_root: &Path,
+    creds: &GDriveCredentials,
+) -> Result<(), String> {
+    delete_token(storage_root)?;
+    crate::remote::sync::SyncStateFile::delete(storage_root)?;
+    save_credentials(storage_root, creds)?;
+    Ok(())
+}
+
 /// Runs the interactive OAuth 2.0 PKCE loopback login flow using the system browser (`xdg-open`).
 pub fn login_interactive(storage_root: &Path) -> Result<StoredToken, String> {
     let creds = match GDriveCredentials::load(storage_root) {
@@ -327,6 +339,43 @@ pub fn login_interactive(storage_root: &Path) -> Result<StoredToken, String> {
             entered
         }
     };
+
+    login_with_credentials(storage_root, &creds)
+}
+
+/// Prompts for new Google Drive OAuth credentials, automatically logs out (clearing stored
+/// token and sync state), saves the new credentials to `config.toml`, and signs back in via
+/// the browser. Leaves existing credentials and session intact if the prompt fails or is empty.
+pub fn reauth_interactive(storage_root: &Path) -> Result<StoredToken, String> {
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut reader = stdin.lock();
+    let mut writer = stdout.lock();
+    let entered = prompt_credentials_from(&mut reader, &mut writer)?;
+
+    if std::env::var("COPINOTE_GDRIVE_CLIENT_ID")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        eprintln!(
+            "Warning: COPINOTE_GDRIVE_CLIENT_ID is set in the environment and will override {}/{CONFIG_FILE_NAME} on future runs.",
+            storage_root.display()
+        );
+    }
+
+    replace_credentials_and_logout(storage_root, &entered)?;
+    println!(
+        "Signed out from previous session and updated Google Drive credentials in {}/{CONFIG_FILE_NAME}.\n",
+        storage_root.display()
+    );
+
+    login_with_credentials(storage_root, &entered)
+}
+
+fn login_with_credentials(
+    storage_root: &Path,
+    creds: &GDriveCredentials,
+) -> Result<StoredToken, String> {
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|e| format!("failed to bind OAuth loopback listener: {e}"))?;

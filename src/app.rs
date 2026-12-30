@@ -140,10 +140,17 @@ fn is_part_container(entry: &OutlineEntry) -> bool {
         return false;
     }
     let lower = entry.title.trim().to_ascii_lowercase();
-    lower == "part"
-        || lower.starts_with("part ")
-        || lower.starts_with("part\t")
-        || lower.starts_with("part:")
+    for prefix in ["part", "volume", "unit", "book", "module"] {
+        if lower == prefix {
+            return true;
+        }
+        if let Some(rest) = lower.strip_prefix(prefix)
+            && matches!(rest.as_bytes().first(), Some(b' ' | b'\t' | b':'))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_non_chapter_front_or_back_matter(title: &str) -> bool {
@@ -282,26 +289,32 @@ pub fn extract_text_for_rects(
 }
 
 fn chapter_rel_slug(rel_path: &str) -> Option<String> {
-    let file = rel_path.rsplit('/').next()?.strip_suffix(".md")?;
-    if let Some(rest) = file.strip_prefix('c')
-        && let Some((prefix, slug)) = rest.split_once('.')
-        && !prefix.is_empty()
-        && prefix.chars().all(|c| c.is_ascii_digit())
-        && !slug.is_empty()
-    {
-        return Some(slug.to_owned());
-    }
-    let slug = match file.split_once('-') {
-        Some((prefix, rest))
-            if prefix.len() >= 2
-                && prefix.chars().all(|c| c.is_ascii_digit())
-                && !rest.is_empty() =>
+    let trimmed = rel_path.strip_prefix("chapters/").unwrap_or(rel_path);
+    let no_ext = trimmed.strip_suffix(".md")?;
+    let mut parts: Vec<&str> = no_ext.split('/').collect();
+    if let Some(last) = parts.last_mut() {
+        let normalized = if let Some(rest) = last.strip_prefix('c')
+            && let Some((prefix, slug)) = rest.split_once('.')
+            && !prefix.is_empty()
+            && prefix.chars().all(|c| c.is_ascii_digit())
+            && !slug.is_empty()
         {
-            rest
-        }
-        _ => file,
-    };
-    Some(slug.to_owned())
+            slug
+        } else {
+            match last.split_once('-') {
+                Some((prefix, rest))
+                    if prefix.len() >= 2
+                        && prefix.chars().all(|c| c.is_ascii_digit())
+                        && !rest.is_empty() =>
+                {
+                    rest
+                }
+                _ => *last,
+            }
+        };
+        *last = normalized;
+    }
+    Some(parts.join("/"))
 }
 
 impl EntityRef {
@@ -880,6 +893,7 @@ pub struct App {
     pub expanded_projects: HashSet<String>,
     pub expanded_notes: HashSet<(String, String)>,
     pub expanded_doms: HashSet<(String, String)>,
+    pub expanded_chapters: HashSet<(String, String, String)>,
     sync_worker: Option<AutoSyncWorker>,
     pub sync_status: SyncStatus,
     update_rx: Option<std::sync::mpsc::Receiver<crate::update::UpdateNotice>>,
@@ -950,6 +964,7 @@ impl App {
             expanded_projects: HashSet::new(),
             expanded_notes: HashSet::new(),
             expanded_doms: HashSet::new(),
+            expanded_chapters: HashSet::new(),
             sync_worker: None,
             sync_status: SyncStatus::Unauthenticated,
             update_rx: None,
@@ -2071,8 +2086,8 @@ impl App {
         }
     }
 
-    /// Appends `ul`'s blockquote + `copinote://ul/<id>` link to `chapter_rel` unless that
-    /// underline ID is already referenced in the file. Returns `Ok(true)` if appended.
+    /// Appends `ul`'s blockquote to `chapter_rel` unless that quote/ID is already referenced in
+    /// the file. Returns `Ok(true)` if appended.
     fn append_underline_to_chapter_if_missing(
         &self,
         project_slug: &str,
@@ -2545,54 +2560,106 @@ impl App {
             .filter_map(|rel| chapter_rel_slug(rel))
             .collect();
 
-        let missing_indices: Vec<(usize, String)> = sections
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, sec)| {
-                let slug = slugify(&sec.title).ok()?;
-                if existing_slugs.contains(&slug) {
-                    None
-                } else {
-                    Some((idx, slug))
+        // Flatten recursive outline sections into separate nested chapter note entries.
+        struct FlatChapterNode {
+            slug_key: String,
+            rel_path: String,
+            title: String,
+            page: usize,
+        }
+        fn flatten_sections(
+            sections: &[ChapterSection],
+            dir_prefix: &str,
+            slug_prefix: &str,
+            page_count: usize,
+            seen_keys: &mut HashSet<String>,
+            out: &mut Vec<FlatChapterNode>,
+        ) {
+            for sec in sections {
+                let Ok(base_slug) = slugify(&sec.title) else {
+                    continue;
+                };
+                let mut slug = base_slug.clone();
+                let mut suffix = 2usize;
+                loop {
+                    let key = if slug_prefix.is_empty() {
+                        slug.clone()
+                    } else {
+                        format!("{slug_prefix}/{slug}")
+                    };
+                    if seen_keys.insert(key.clone()) {
+                        let rel_path = format!("{dir_prefix}/{slug}.md");
+                        let child_dir = format!("{dir_prefix}/{slug}");
+                        out.push(FlatChapterNode {
+                            slug_key: key.clone(),
+                            rel_path,
+                            title: sec.title.clone(),
+                            page: sec.page.clamp(1, page_count),
+                        });
+                        if !sec.children.is_empty() {
+                            flatten_sections(
+                                &sec.children,
+                                &child_dir,
+                                &key,
+                                page_count,
+                                seen_keys,
+                                out,
+                            );
+                        }
+                        break;
+                    }
+                    slug = format!("{base_slug}-{suffix}");
+                    suffix += 1;
                 }
-            })
-            .collect();
+            }
+        }
+
+        let mut seen_keys = HashSet::new();
+        let mut flat_nodes = Vec::new();
+        flatten_sections(
+            &sections,
+            crate::config::CHAPTERS_DIR_NAME,
+            "",
+            page_count,
+            &mut seen_keys,
+            &mut flat_nodes,
+        );
+
+        let annotations = self.repo.load_annotations(project_slug, dom_slug).ok();
+        let mut assigned: Vec<Vec<&Underline>> = vec![Vec::new(); flat_nodes.len()];
+        if let Some(ann) = annotations.as_ref() {
+            for ul in &ann.underlines {
+                let target = flat_nodes
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, node)| node.page <= ul.page)
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(0);
+                if let Some(bucket) = assigned.get_mut(target) {
+                    bucket.push(ul);
+                }
+            }
+        }
 
         let mut created_count = 0usize;
-        if !missing_indices.is_empty() {
-            let annotations = self.repo.load_annotations(project_slug, dom_slug).ok();
-            for (idx, slug) in missing_indices {
-                if !existing_slugs.insert(slug) {
-                    continue;
-                }
-                let sec = &sections[idx];
-                let start = sec.page.clamp(1, page_count);
-                let end_page = sections
-                    .get(idx + 1)
-                    .map(|next| {
-                        let next_start = next.page.clamp(1, page_count);
-                        if next_start > start {
-                            next_start - 1
-                        } else {
-                            start
-                        }
-                    })
-                    .unwrap_or(page_count);
-
-                if self
-                    .repo
-                    .create_structured_chapter(
-                        project_slug,
-                        dom_slug,
-                        sec,
-                        end_page,
-                        &[],
-                        annotations.as_ref(),
-                    )
-                    .is_ok()
-                {
-                    created_count += 1;
-                }
+        for (idx, node) in flat_nodes.iter().enumerate() {
+            if !existing_slugs.insert(node.slug_key.clone()) {
+                continue;
+            }
+            if self
+                .repo
+                .create_structured_chapter_at_rel(
+                    project_slug,
+                    dom_slug,
+                    &node.rel_path,
+                    &node.title,
+                    node.page,
+                    &assigned[idx],
+                )
+                .is_ok()
+            {
+                created_count += 1;
             }
         }
 
@@ -4093,24 +4160,14 @@ impl App {
                     });
 
                     if d_expanded {
-                        for rel_path in dom.chapters {
-                            let display_name = rel_path
-                                .rsplit('/')
-                                .next()
-                                .unwrap_or(&rel_path)
-                                .to_owned();
-                            nodes.push(BrowserNode {
-                                depth: depth + 2,
-                                expandable: false,
-                                expanded: false,
-                                entity: EntityRef::Chapter {
-                                    project_slug: project.slug.clone(),
-                                    dom_slug: dom.slug.clone(),
-                                    rel_path,
-                                    display_name,
-                                },
-                            });
-                        }
+                        self.push_chapter_nodes(
+                            nodes,
+                            &project.slug,
+                            &dom.slug,
+                            &dom.chapters,
+                            None,
+                            depth + 2,
+                        );
                     }
                 }
             }
@@ -4177,7 +4234,77 @@ impl App {
         }
     }
 
+    fn push_chapter_nodes(
+        &self,
+        nodes: &mut Vec<BrowserNode>,
+        project_slug: &str,
+        dom_slug: &str,
+        all_chapters: &[String],
+        parent_rel: Option<&str>,
+        depth: usize,
+    ) {
+        let all_set: HashSet<&str> = all_chapters.iter().map(String::as_str).collect();
+        for rel_path in all_chapters {
+            let effective_parent = crate::domain::chapter::parent_chapter_rel(rel_path)
+                .filter(|p| all_set.contains(p.as_str()));
+            if effective_parent.as_deref() != parent_rel {
+                continue;
+            }
+            let has_children = all_chapters.iter().any(|c| {
+                crate::domain::chapter::parent_chapter_rel(c).as_deref() == Some(rel_path.as_str())
+            });
+            let expanded = has_children
+                && self.expanded_chapters.contains(&(
+                    project_slug.to_owned(),
+                    dom_slug.to_owned(),
+                    rel_path.clone(),
+                ));
+            let display_name = rel_path
+                .rsplit('/')
+                .next()
+                .unwrap_or(rel_path)
+                .to_owned();
+            nodes.push(BrowserNode {
+                depth,
+                expandable: has_children,
+                expanded,
+                entity: EntityRef::Chapter {
+                    project_slug: project_slug.to_owned(),
+                    dom_slug: dom_slug.to_owned(),
+                    rel_path: rel_path.clone(),
+                    display_name,
+                },
+            });
+            if expanded {
+                self.push_chapter_nodes(
+                    nodes,
+                    project_slug,
+                    dom_slug,
+                    all_chapters,
+                    Some(rel_path.as_str()),
+                    depth + 1,
+                );
+            }
+        }
+    }
+
     pub fn select_chapter(&mut self, project_slug: &str, dom_slug: &str, rel_path: &str) {
+        // Ensure ancestor chapter notes are expanded so nested chapters are visible/selectable.
+        let mut anc = crate::domain::chapter::parent_chapter_rel(rel_path);
+        let mut changed = false;
+        while let Some(parent) = anc {
+            anc = crate::domain::chapter::parent_chapter_rel(&parent);
+            if self.expanded_chapters.insert((
+                project_slug.to_owned(),
+                dom_slug.to_owned(),
+                parent,
+            )) {
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = self.reload_tree();
+        }
         if let Some(idx) = self.nodes.iter().position(|n| {
             matches!(
                 &n.entity,
@@ -4460,6 +4587,10 @@ impl App {
                     self.open_chapter_in_pdf(&project_slug, &dom_slug, &rel_path, &display_name);
                     self.show_floating_browser = false;
                     self.focus = Focus::RightPanel;
+                } else if self.nodes.get(self.cursor).is_some_and(|n| n.expandable) {
+                    self.expanded_chapters
+                        .insert((project_slug, dom_slug, rel_path));
+                    let _ = self.reload_tree();
                 }
             }
         }
@@ -4610,9 +4741,33 @@ impl App {
             EntityRef::Chapter {
                 project_slug,
                 dom_slug,
+                rel_path,
                 ..
             } => {
-                self.select_pdf(&project_slug, &dom_slug);
+                if self.expanded_chapters.remove(&(
+                    project_slug.clone(),
+                    dom_slug.clone(),
+                    rel_path.clone(),
+                )) {
+                    let _ = self.reload_tree();
+                } else if let Some(parent_rel) =
+                    crate::domain::chapter::parent_chapter_rel(&rel_path)
+                    && self.nodes.iter().any(|n| {
+                        matches!(
+                            &n.entity,
+                            EntityRef::Chapter {
+                                project_slug: p,
+                                dom_slug: d,
+                                rel_path: r,
+                                ..
+                            } if p == &project_slug && d == &dom_slug && r == &parent_rel
+                        )
+                    })
+                {
+                    self.select_chapter(&project_slug, &dom_slug, &parent_rel);
+                } else {
+                    self.select_pdf(&project_slug, &dom_slug);
+                }
             }
         }
     }
@@ -4630,6 +4785,7 @@ impl App {
                     self.expanded_projects.remove(&slug);
                     self.expanded_notes.retain(|(p, _)| p != &slug);
                     self.expanded_doms.retain(|(p, _)| p != &slug);
+                    self.expanded_chapters.retain(|(p, _, _)| p != &slug);
                     self.repo
                         .delete_project(&slug)
                         .map(|()| format!("Deleted project '{name}'"))
@@ -4655,6 +4811,8 @@ impl App {
                 } => {
                     self.expanded_doms
                         .remove(&(project_slug.clone(), slug.clone()));
+                    self.expanded_chapters
+                        .retain(|(p, d, _)| !(p == &project_slug && d == &slug));
                     self.repo
                         .delete_dom(&project_slug, &slug)
                         .map(|()| format!("Deleted DOM '{title}'"))
@@ -4675,10 +4833,20 @@ impl App {
                     dom_slug,
                     rel_path,
                     ..
-                } => self
-                    .repo
-                    .delete_chapter(&project_slug, &dom_slug, &rel_path)
-                    .map(|()| format!("Deleted chapter '{rel_path}'")),
+                } => {
+                    let child_prefix = format!(
+                        "{}/",
+                        crate::domain::chapter::chapter_child_dir_rel(&rel_path)
+                    );
+                    self.expanded_chapters.retain(|(p, d, r)| {
+                        !(p == &project_slug
+                            && d == &dom_slug
+                            && (r == &rel_path || r.starts_with(&child_prefix)))
+                    });
+                    self.repo
+                        .delete_chapter(&project_slug, &dom_slug, &rel_path)
+                        .map(|()| format!("Deleted chapter '{rel_path}'"))
+                }
             },
             DeleteTarget::Batch(entities) => {
                 let mut deleted_projects: HashSet<String> = HashSet::new();
@@ -4717,6 +4885,15 @@ impl App {
                         ..
                     } = entity
                     {
+                        let child_prefix = format!(
+                            "{}/",
+                            crate::domain::chapter::chapter_child_dir_rel(rel_path)
+                        );
+                        self.expanded_chapters.retain(|(p, d, r)| {
+                            !(p == project_slug
+                                && d == dom_slug
+                                && (r == rel_path || r.starts_with(&child_prefix)))
+                        });
                         match self.repo.delete_chapter(project_slug, dom_slug, rel_path) {
                             Ok(()) => deleted_count += 1,
                             Err(err) => {
@@ -6048,8 +6225,13 @@ impl App {
                         .next()
                         .unwrap_or(&rel_path)
                         .to_owned();
+                    let rel_depth = rel_path
+                        .strip_prefix("chapters/")
+                        .unwrap_or(&rel_path)
+                        .matches('/')
+                        .count();
                     BrowserNode {
-                        depth: 0,
+                        depth: rel_depth,
                         expandable: false,
                         expanded: false,
                         entity: EntityRef::Chapter {

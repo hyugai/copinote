@@ -101,6 +101,25 @@ pub fn extract_paragraphs(lines: &[&str]) -> Vec<String> {
     paragraphs
 }
 
+/// Returns the relative directory holding child chapter notes for `chapter_rel_path`.
+/// Example: `chapters/intro.md` -> `chapters/intro`.
+pub fn chapter_child_dir_rel(chapter_rel_path: &str) -> &str {
+    chapter_rel_path
+        .strip_suffix(".md")
+        .unwrap_or(chapter_rel_path)
+}
+
+/// Returns the parent chapter relative path for a nested chapter note, or `None` for top-level.
+/// Example: `chapters/intro/background.md` -> `Some("chapters/intro.md")`.
+pub fn parent_chapter_rel(rel_path: &str) -> Option<String> {
+    let (dir, _) = rel_path.rsplit_once('/')?;
+    if dir == CHAPTERS_DIR_NAME {
+        None
+    } else {
+        Some(format!("{dir}.md"))
+    }
+}
+
 impl Chapter {
     pub fn new(_index: usize, title: impl Into<String>) -> Result<Self, DomainError> {
         let title = title.into();
@@ -132,9 +151,9 @@ impl Chapter {
         Self::new_structured(0, &section, section.page, &[], None)
     }
 
-    /// Creates an underline-only chapter Markdown file containing YAML `page:` frontmatter,
-    /// `# <Title>`, and any existing user underlines in `section.page..=end_page`.
-    /// No PDF body paragraphs or placeholder sections are emitted.
+    /// Creates an underline-only chapter/section Markdown file containing YAML `page:` frontmatter
+    /// (logical link to the PDF page), `# <Title>`, and any existing underlines assigned to this
+    /// section. Nested outline children are emitted as separate nested note files.
     pub fn new_structured(
         _index: usize,
         section: &ChapterSection,

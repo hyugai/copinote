@@ -276,3 +276,30 @@ src/
   - Updated `create_note()` so title-only `/note <title>` works when a `Pdf`, `Dom`, or `Chapter` is selected (or while in Focus Mode), and slash paths `/note <project>/<pdf>/<title>` resolve PDFs alongside standalone/nested notes.
   - Updated `create_inline_hint_entries()` so `/note <project>/` lists PDFs in 1-level-at-a-time suggestions (prioritizing the currently selected PDF) and stops descending inside `<project>/<pdf>/`.
 - **Tests:** Added `note_command_creates_notes_for_selected_pdf_chapter_and_pdf_path` and `pdf_command_accepts_target_project_path` (`tests/command_tests.rs`), and `pdf_and_note_commands_suggest_one_level_projects_and_pdfs` (`tests/ui_tests.rs`).
+
+### `copinote auth` Credential Replacement & Re-Login
+
+- **`src/remote/oauth.rs`:**
+  - Extracted loopback PKCE browser sign-in into `login_with_credentials()`.
+  - Added `replace_credentials_and_logout()` (deletes `gdrive_token.json` and `.sync_state.json`, then atomically writes the new `[gdrive]` credentials to `config.toml` with `0600` permissions while preserving unrelated keys).
+  - Added `reauth_interactive()` (prompts for new credentials first so aborting/empty input leaves the old session untouched, warns if `COPINOTE_GDRIVE_CLIENT_ID` env override is set, logs out, saves new credentials, and signs back in via the browser).
+- **`src/main.rs`:** Added `copinote auth` subcommand (rejecting extra arguments, running initial `reconcile_once()` after sign-in with local fallback warning) and updated the unknown-subcommand message.
+- **Tests:** Added `replace_credentials_and_logout_clears_session_and_preserves_config` in `tests/remote_tests.rs`.
+
+### `install.sh` Script
+
+- Added executable [install.sh](file:///home/cookies/repos/copinote/install.sh): pulls `--ff-only` when the working tree is clean (skips pull if dirty so local edits can be installed), runs `cargo build --release`, atomically installs to `${COPINOTE_INSTALL_DIR:-$HOME/.local/bin}/copinote` (`0755`, temp + `mv`), runs `cargo clean`, and notes if the install directory is missing from `PATH`.
+
+### Deep PDF Outline Parsing as Nested Separate Notes
+
+- **`src/domain/chapter.rs`:**
+  - Kept `Chapter::new_structured()` generating clean underline-only notes (`---\npage: <N>\n---\n\n# <Title>\n` + underlines assigned to that section) without duplicating nested subsections inside the parent file.
+  - Added `chapter_child_dir_rel()` and `parent_chapter_rel()`.
+- **`src/storage/repo.rs`:**
+  - Added `create_structured_chapter_at_rel()` to write nested outline notes (e.g. `chapters/intro/background.md`, `chapters/intro/background/history.md`), each with its own `page: <N>` frontmatter logical link.
+  - Updated `delete_chapter()` to cascade-remove nested child directories and their `dom.chapters` manifest entries.
+- **`src/app.rs` & `src/ui/browser.rs`:**
+  - Broadened `is_part_container()` to unwrap `Volume`, `Unit`, `Book`, and `Module` container nodes (in addition to `Part`) when they have children.
+  - Updated `ensure_dom_chapters()` to flatten recursive outlines into separate nested note files, deduplicating by full relative slug path (`chapter_rel_slug()`) and assigning each underline to the single deepest/latest matching section with `page <= ul.page`.
+  - Added `expanded_chapters` and recursive `push_chapter_nodes()` (with `l`/`h` expand/collapse/parent navigation, `select_chapter()` ancestor expansion, delete cleanup, and nested indentation in the `ff` floating browser).
+- **Tests:** Updated `auto_parse_chapters_with_sections_subsections_and_paragraphs` and `deep_outline_creates_nested_separate_notes_with_unique_slugs_and_unwraps_containers` (`tests/pdf_poppler_tests.rs`), and added `nested_chapter_notes_expand_collapse_and_jump_to_parent` (`tests/navigation_tests.rs`) and `delete_chapter_cascades_nested_child_notes` (`tests/storage_tests.rs`).

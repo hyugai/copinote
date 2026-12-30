@@ -617,6 +617,39 @@ impl Repository {
         Ok(chapter)
     }
 
+    /// Creates a structured chapter Markdown file at an explicit relative path (supporting
+    /// nested paths like `chapters/intro/background.md`).
+    pub fn create_structured_chapter_at_rel(
+        &self,
+        project_slug: &str,
+        dom_slug: &str,
+        desired_rel_path: &str,
+        title: &str,
+        page: usize,
+        underlines: &[&crate::domain::Underline],
+    ) -> Result<Chapter> {
+        let mut dom = self.load_dom(project_slug, dom_slug)?;
+        let rel_path = self.unique_chapter_rel_path(&dom, desired_rel_path);
+        let trimmed = title.trim().to_owned();
+        let ch_start = page.max(1);
+        let mut content = format!("---\npage: {ch_start}\n---\n\n# {trimmed}\n");
+        for ul in underlines {
+            content.push('\n');
+            content.push_str(&crate::domain::format_underline_quote(
+                ul.page, &ul.id, &ul.quote,
+            ));
+        }
+        let path = self.chapter_path(project_slug, dom_slug, &rel_path);
+        fs::atomic_write_string(&path, &content)?;
+        dom.add_chapter_ref(&rel_path);
+        fs::write_toml(&self.dom_manifest_path(project_slug, dom_slug), &dom)?;
+        Ok(Chapter {
+            rel_path,
+            title: trimmed,
+            content,
+        })
+    }
+
     /// Creates a structured chapter Markdown file from a recursive outline section,
     /// extracted PDF page text, and optional existing annotations.
     pub fn create_structured_chapter(
@@ -714,6 +747,23 @@ impl Repository {
         }
         fs::remove_file(&path)?;
         dom.remove_chapter_ref(rel_path);
+
+        let child_dir_rel = crate::domain::chapter::chapter_child_dir_rel(rel_path).to_owned();
+        let child_dir = self.dom_dir(project_slug, dom_slug).join(&child_dir_rel);
+        if child_dir.is_dir() {
+            let _ = std_fs::remove_dir_all(&child_dir);
+        }
+        let child_prefix = format!("{child_dir_rel}/");
+        let child_refs: Vec<String> = dom
+            .chapters
+            .iter()
+            .filter(|r| r.starts_with(&child_prefix))
+            .cloned()
+            .collect();
+        for child_rel in child_refs {
+            dom.remove_chapter_ref(&child_rel);
+        }
+
         fs::write_toml(&self.dom_manifest_path(project_slug, dom_slug), &dom)?;
         Ok(())
     }

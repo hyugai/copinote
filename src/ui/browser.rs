@@ -298,6 +298,7 @@ pub fn render_floating(frame: &mut Frame, area: Rect, app: &App) {
             gutter_style,
         ))));
 
+        let indent = "  ".repeat(node.depth);
         let (icon, base_color) = entity_icon_and_color(node);
         let label = node.entity.display_name();
         let (icon_style, name_style) = if gutter.is_current {
@@ -309,6 +310,7 @@ pub fn render_floating(frame: &mut Frame, area: Rect, app: &App) {
             )
         };
         tree_items.push(ListItem::new(Line::from(vec![
+            Span::raw(indent),
             Span::styled(format!("{icon} "), icon_style),
             Span::styled(label, name_style),
         ])));

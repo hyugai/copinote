@@ -24,6 +24,7 @@
             - open external file browser
             - auto-parse `pdf`
                 - if there's no parsed chatpers, use only note named `main`
+                - deep parsing but still keep the overall structure clear
         - /note
         - inline suggestion + popup right above the `bottom component`
             - effective for: 
@@ -119,6 +120,10 @@
 - update
     - `copinote update` (manually)
     - popup notification
+
+- auth
+    - `copinote auth`: change credentials
+    - auto log-out and sign-in
 
 - save point
     - save where user left for each chapter

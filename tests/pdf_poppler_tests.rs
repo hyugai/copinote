@@ -647,23 +647,43 @@ fn auto_parse_chapters_with_sections_subsections_and_paragraphs() {
         .unwrap();
     app.open_dom_pdf("docs", &dom.slug);
 
-    // `/open` eagerly parsed the PDF into separate chapter Markdown files.
+    // `/open` eagerly parsed the PDF into separate nested chapter/section Markdown files.
     assert!(outline_json_path(&cache_dir).exists());
     let updated_dom = app.repo().load_dom("docs", &dom.slug).unwrap();
-    assert_eq!(updated_dom.chapters.len(), 2);
+    assert_eq!(
+        updated_dom.chapters,
+        vec![
+            "chapters/intro.md",
+            "chapters/intro/background.md",
+            "chapters/intro/background/history.md",
+            "chapters/deep-dive.md",
+        ]
+    );
 
     let intro_md = app
         .repo()
-        .load_chapter("docs", &dom.slug, &updated_dom.chapters[0])
+        .load_chapter("docs", &dom.slug, "chapters/intro.md")
         .unwrap();
     assert_eq!(intro_md, "---\npage: 1\n---\n\n# Intro\n");
     assert!(!intro_md.contains("Overview paragraph"));
     assert!(!intro_md.contains("Paragraph annotation."));
     assert!(!intro_md.contains("## Background"));
 
+    let bg_md = app
+        .repo()
+        .load_chapter("docs", &dom.slug, "chapters/intro/background.md")
+        .unwrap();
+    assert_eq!(bg_md, "---\npage: 1\n---\n\n# Background\n");
+
+    let hist_md = app
+        .repo()
+        .load_chapter("docs", &dom.slug, "chapters/intro/background/history.md")
+        .unwrap();
+    assert_eq!(hist_md, "---\npage: 2\n---\n\n# History\n");
+
     let deep_md = app
         .repo()
-        .load_chapter("docs", &dom.slug, &updated_dom.chapters[1])
+        .load_chapter("docs", &dom.slug, "chapters/deep-dive.md")
         .unwrap();
     assert!(deep_md.contains("page: 3"));
     assert!(deep_md.contains("# Deep Dive"));
@@ -673,7 +693,7 @@ fn auto_parse_chapters_with_sections_subsections_and_paragraphs() {
     assert!(!deep_md.contains("[p.3]"));
     let _ = ul_id;
 
-    // Only real Chapter nodes exist in the browser tree.
+    // Collapsed nested children leave only the 2 top-level Chapter nodes visible initially.
     let chapter_count = app
         .nodes
         .iter()
@@ -684,14 +704,14 @@ fn auto_parse_chapters_with_sections_subsections_and_paragraphs() {
     // Re-running `/open` is idempotent and does not overwrite user edits.
     let custom_note = format!("{intro_md}\nMy custom note.\n");
     app.repo()
-        .save_chapter("docs", &dom.slug, &updated_dom.chapters[0], &custom_note)
+        .save_chapter("docs", &dom.slug, "chapters/intro.md", &custom_note)
         .unwrap();
     app.open_dom_pdf("docs", &dom.slug);
     let after_reopen = app.repo().load_dom("docs", &dom.slug).unwrap();
-    assert_eq!(after_reopen.chapters.len(), 2);
+    assert_eq!(after_reopen.chapters.len(), 4);
     let reloaded_intro = app
         .repo()
-        .load_chapter("docs", &dom.slug, &after_reopen.chapters[0])
+        .load_chapter("docs", &dom.slug, "chapters/intro.md")
         .unwrap();
     assert!(reloaded_intro.contains("My custom note."));
 
@@ -722,6 +742,144 @@ fn auto_parse_chapters_with_sections_subsections_and_paragraphs() {
     assert_eq!(fallback_md, "---\npage: 1\n---\n\n# main\n");
     assert!(!fallback_md.contains("Overview paragraph"));
     assert!(!fallback_md.contains("Closing deep dive remarks."));
+}
+
+#[test]
+fn deep_outline_creates_nested_separate_notes_with_unique_slugs_and_unwraps_containers() {
+    use copinote::app::extract_chapter_entries;
+    use copinote::pdf::{OutlineEntry, PageBBoxes, PdfBackend, PdfResult};
+    use image::{DynamicImage, Rgba, RgbaImage};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    struct NestedStubBackend;
+    impl PdfBackend for NestedStubBackend {
+        fn page_count(&self, _pdf_path: &Path) -> PdfResult<usize> {
+            Ok(6)
+        }
+        fn render_page(
+            &self,
+            _pdf_path: &Path,
+            _page: usize,
+            _dpi: u16,
+            out_png: &Path,
+        ) -> PdfResult<PathBuf> {
+            if let Some(p) = out_png.parent() {
+                fs::create_dir_all(p).unwrap();
+            }
+            DynamicImage::ImageRgba8(RgbaImage::from_pixel(32, 32, Rgba([255, 255, 255, 255])))
+                .save(out_png)
+                .unwrap();
+            Ok(out_png.to_path_buf())
+        }
+        fn extract_bboxes(&self, _pdf_path: &Path) -> PdfResult<Vec<PageBBoxes>> {
+            Ok(Vec::new())
+        }
+        fn extract_outline(&self, _pdf_path: &Path) -> PdfResult<Vec<OutlineEntry>> {
+            Ok(vec![
+                OutlineEntry {
+                    title: "Volume 1: Foundations".to_owned(),
+                    page: 1,
+                    children: vec![OutlineEntry {
+                        title: "Unit 1: Basics".to_owned(),
+                        page: 1,
+                        children: vec![OutlineEntry {
+                            title: "Chapter 1: Atoms".to_owned(),
+                            page: 2,
+                            children: vec![OutlineEntry {
+                                title: "Summary".to_owned(),
+                                page: 3,
+                                children: Vec::new(),
+                            }],
+                        }],
+                    }],
+                },
+                OutlineEntry {
+                    title: "Module 2: Bonds".to_owned(),
+                    page: 4,
+                    children: vec![OutlineEntry {
+                        title: "Chapter 2: Covalent".to_owned(),
+                        page: 4,
+                        children: vec![OutlineEntry {
+                            title: "Summary".to_owned(),
+                            page: 5,
+                            children: Vec::new(),
+                        }],
+                    }],
+                },
+            ])
+        }
+    }
+
+    let outline = NestedStubBackend.extract_outline(Path::new("x.pdf")).unwrap();
+    let sections = extract_chapter_entries(&outline);
+    assert_eq!(sections.len(), 2);
+    assert_eq!(sections[0].title, "Chapter 1: Atoms");
+    assert_eq!(sections[1].title, "Chapter 2: Covalent");
+
+    let dir = TempDir::new().unwrap();
+    let pdf_path = dir.path().join("chem.pdf");
+    fs::write(&pdf_path, b"%PDF-1.4 stub").unwrap();
+    let repo = Repository::init(Config::for_repo_root(dir.path().join("repo"))).unwrap();
+    repo.create_project("Chem", "").unwrap();
+    let dom = repo.create_dom_from_pdf("chem", "Chem", &pdf_path, 6).unwrap();
+    let mut anns = repo.load_annotations("chem", &dom.slug).unwrap();
+    anns.add(
+        Underline::new(
+            3,
+            vec![NormalizedRect::new(0.1, 0.2, 0.5, 0.25).unwrap()],
+            "Atomic summary quote",
+            "red",
+            None,
+        )
+        .unwrap(),
+    );
+    anns.add(
+        Underline::new(
+            5,
+            vec![NormalizedRect::new(0.1, 0.3, 0.5, 0.35).unwrap()],
+            "Covalent summary quote",
+            "red",
+            None,
+        )
+        .unwrap(),
+    );
+    repo.save_annotations("chem", &dom.slug, &anns).unwrap();
+
+    let app = App::with_pdf_backend(repo, Arc::new(NestedStubBackend)).unwrap();
+    app.auto_parse_pdf_chapters("chem", &dom.slug);
+    let parsed = app.repo().load_dom("chem", &dom.slug).unwrap();
+    assert_eq!(
+        parsed.chapters,
+        vec![
+            "chapters/chapter-1-atoms.md",
+            "chapters/chapter-1-atoms/summary.md",
+            "chapters/chapter-2-covalent.md",
+            "chapters/chapter-2-covalent/summary.md",
+        ]
+    );
+
+    let ch1 = app
+        .repo()
+        .load_chapter("chem", &dom.slug, "chapters/chapter-1-atoms.md")
+        .unwrap();
+    assert_eq!(ch1, "---\npage: 2\n---\n\n# Chapter 1: Atoms\n");
+
+    let ch1_sum = app
+        .repo()
+        .load_chapter("chem", &dom.slug, "chapters/chapter-1-atoms/summary.md")
+        .unwrap();
+    assert!(ch1_sum.contains("page: 3"));
+    assert!(ch1_sum.contains("> Atomic summary quote"));
+    assert!(!ch1_sum.contains("Covalent summary quote"));
+
+    let ch2_sum = app
+        .repo()
+        .load_chapter("chem", &dom.slug, "chapters/chapter-2-covalent/summary.md")
+        .unwrap();
+    assert!(ch2_sum.contains("page: 5"));
+    assert!(ch2_sum.contains("> Covalent summary quote"));
+    assert!(!ch2_sum.contains("Atomic summary quote"));
 }
 
 #[test]

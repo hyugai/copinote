@@ -311,3 +311,58 @@ fn nested_projects_render_recursively_and_h_jumps_to_parent_project() {
         Some(EntityRef::Project { slug, .. }) if slug == "research"
     ));
 }
+
+#[test]
+fn nested_chapter_notes_expand_collapse_and_jump_to_parent() {
+    let (dir, mut app) = setup_app_with_projects(1);
+    let pdf_path = dir.path().join("book.pdf");
+    std::fs::write(&pdf_path, b"%PDF-1.4 stub").unwrap();
+    let dom = app
+        .repo()
+        .create_dom_from_pdf("project-01", "Book", &pdf_path, 5)
+        .unwrap();
+    app.repo()
+        .create_structured_chapter_at_rel(
+            "project-01",
+            &dom.slug,
+            "chapters/intro.md",
+            "Intro",
+            1,
+            &[],
+        )
+        .unwrap();
+    app.repo()
+        .create_structured_chapter_at_rel(
+            "project-01",
+            &dom.slug,
+            "chapters/intro/background.md",
+            "Background",
+            2,
+            &[],
+        )
+        .unwrap();
+    app.expand_project("project-01");
+    app.expand_dom("project-01", &dom.slug);
+    app.reload_tree().unwrap();
+
+    // Only top-level chapter is shown initially, marked expandable.
+    assert_eq!(app.nodes.len(), 3); // project, pdf, intro.md
+    assert!(app.nodes[2].expandable);
+    assert!(!app.nodes[2].expanded);
+
+    // Move to intro.md and press `l` to expand -> background.md appears at depth + 1.
+    app.cursor = 2;
+    app.handle_key_event(key(KeyCode::Char('l')));
+    assert_eq!(app.nodes.len(), 4);
+    assert_eq!(app.nodes[3].depth, app.nodes[2].depth + 1);
+
+    // Move to background.md, `h` jumps to intro.md, `h` collapses intro.md.
+    app.cursor = 3;
+    app.handle_key_event(key(KeyCode::Char('h')));
+    assert!(matches!(
+        app.selected_entity(),
+        Some(EntityRef::Chapter { rel_path, .. }) if rel_path == "chapters/intro.md"
+    ));
+    app.handle_key_event(key(KeyCode::Char('h')));
+    assert_eq!(app.nodes.len(), 3);
+}

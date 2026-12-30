@@ -381,3 +381,51 @@ fn nested_projects_crud_rename_propagation_and_cascade_delete() {
     assert!(repo.load_project(&grand.slug).is_err());
     assert!(repo.load_project(&other.slug).is_ok());
 }
+
+#[test]
+fn delete_chapter_cascades_nested_child_notes() {
+    let dir = TempDir::new().unwrap();
+    let repo = Repository::init(Config::for_repo_root(dir.path())).unwrap();
+    let proj = repo.create_project("Books", "").unwrap();
+    let pdf = dir.path().join("sample.pdf");
+    fs::write(&pdf, b"%PDF-1.4 stub").unwrap();
+    let dom = repo
+        .create_dom_from_pdf(&proj.slug, "Sample", &pdf, 6)
+        .unwrap();
+
+    repo.create_structured_chapter_at_rel(&proj.slug, &dom.slug, "chapters/ch1.md", "Ch1", 1, &[])
+        .unwrap();
+    repo.create_structured_chapter_at_rel(
+        &proj.slug,
+        &dom.slug,
+        "chapters/ch1/sec1.md",
+        "Sec1",
+        2,
+        &[],
+    )
+    .unwrap();
+    repo.create_structured_chapter_at_rel(
+        &proj.slug,
+        &dom.slug,
+        "chapters/ch1/sec1/sub.md",
+        "Sub",
+        3,
+        &[],
+    )
+    .unwrap();
+    repo.create_structured_chapter_at_rel(&proj.slug, &dom.slug, "chapters/ch2.md", "Ch2", 4, &[])
+        .unwrap();
+
+    repo.delete_chapter(&proj.slug, &dom.slug, "chapters/ch1.md")
+        .unwrap();
+    let after = repo.load_dom(&proj.slug, &dom.slug).unwrap();
+    assert_eq!(after.chapters, vec!["chapters/ch2.md"]);
+    assert!(!repo.chapter_path(&proj.slug, &dom.slug, "chapters/ch1.md").exists());
+    assert!(!repo
+        .chapter_path(&proj.slug, &dom.slug, "chapters/ch1/sec1.md")
+        .exists());
+    assert!(!repo
+        .chapter_path(&proj.slug, &dom.slug, "chapters/ch1/sec1/sub.md")
+        .exists());
+    assert!(repo.chapter_path(&proj.slug, &dom.slug, "chapters/ch2.md").exists());
+}

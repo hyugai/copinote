@@ -344,3 +344,58 @@ fn gdrive_long_path_description_encoding_and_retry_classification() {
     assert!(!is_retryable_drive_error(Some(403), "insufficientPermissions"));
     assert!(!is_retryable_drive_error(Some(400), "badRequest"));
 }
+
+#[test]
+fn replace_credentials_and_logout_clears_session_and_preserves_config() {
+    use copinote::remote::oauth::{
+        GDriveCredentials, replace_credentials_and_logout, save_credentials,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("config.toml");
+    fs::write(&cfg_path, "theme = \"dark\"\n").unwrap();
+
+    let old_creds = GDriveCredentials {
+        client_id: "old-id".into(),
+        client_secret: Some("old-secret".into()),
+    };
+    save_credentials(dir.path(), &old_creds).unwrap();
+    save_token(
+        dir.path(),
+        &StoredToken {
+            access_token: "old-access".into(),
+            refresh_token: Some("old-refresh".into()),
+            expires_at_epoch_secs: u64::MAX / 2,
+        },
+    )
+    .unwrap();
+    let state = copinote::remote::sync::SyncStateFile::default();
+    state.save(dir.path()).unwrap();
+    let sync_state_path = dir.path().join(copinote::remote::SYNC_STATE_FILE_NAME);
+    assert!(sync_state_path.exists());
+    assert!(load_token(dir.path()).is_some());
+
+    let new_creds = GDriveCredentials {
+        client_id: "new-id".into(),
+        client_secret: Some("new-secret".into()),
+    };
+    replace_credentials_and_logout(dir.path(), &new_creds).unwrap();
+
+    // Old token and sync state are cleared.
+    assert!(load_token(dir.path()).is_none());
+    assert!(!sync_state_path.exists());
+
+    // New credentials replaced [gdrive] while preserving unrelated config keys and 0600 mode.
+    let saved = fs::read_to_string(&cfg_path).unwrap();
+    assert!(saved.contains("theme = \"dark\""));
+    assert!(saved.contains("client_id = \"new-id\""));
+    assert!(saved.contains("client_secret = \"new-secret\""));
+    assert!(!saved.contains("old-id"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+}
