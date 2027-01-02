@@ -91,6 +91,12 @@
             - suggest 1 level at a time
 - modes: 
     - Normal: Vim-like
+        - copy 
+        - paste
+            - `pdf` 
+                - `project`: nested task
+                - `note`: nested task
+        - delete
 
     - Command
         - only triggered by the `/`
@@ -103,6 +109,12 @@
         - `pdf`
             - key binding: `x`
             - remote annotation
+        - copy 
+        - paste
+            - `pdf` 
+                - `project`: nested task
+                - `note`: nested task
+        - delete
 
     - Insert: Vim-like
         - `pdf`

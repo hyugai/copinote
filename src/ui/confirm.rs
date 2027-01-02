@@ -57,7 +57,8 @@ Normal Mode:\n  \
   l / Right     Expand node\n  \
   Enter         Expand node or open chapter in PDF\n  \
   h             Collapse node or jump to parent\n  \
-  v / Ctrl+q    Visual / Visual-Block (d/x: delete, o: swap)\n  \
+  yy / p / dd   Copy / paste / delete item (Browser)\n  \
+  v / Ctrl+q    Visual / Visual-Block (y: copy, p: paste, d/x: delete, o: swap)\n  \
   ff            Fuzzy search (adapts to browser / note / pdf)\n  \
   Tab           Cycle focus between visible panels\n  \
   /                 Enter Command mode\n  \

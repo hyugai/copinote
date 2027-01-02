@@ -1251,3 +1251,121 @@ fn pdf_and_note_commands_suggest_one_level_projects_and_pdfs() {
         .chapter_path("alpha", "guide", "chapters/keytakeaways.md")
         .exists());
 }
+
+#[test]
+fn browser_normal_and_visual_copy_paste_and_placement_prompt() {
+    let dir = TempDir::new().unwrap();
+    let repo = Repository::init(Config::for_repo_root(dir.path())).unwrap();
+    repo.create_project("Alpha", "").unwrap();
+    repo.create_project("Beta", "").unwrap();
+    let n1 = repo.create_note("alpha", None, "First").unwrap();
+    repo.save_note("alpha", &n1.rel_path, "# First\nhello\n")
+        .unwrap();
+    let n2 = repo.create_note("beta", None, "Target").unwrap();
+    repo.save_note("beta", &n2.rel_path, "# Target\nworld\n")
+        .unwrap();
+
+    let pdf_path = dir.path().join("guide.pdf");
+    std::fs::write(&pdf_path, b"%PDF-1.4 stub").unwrap();
+    let dom = repo
+        .create_dom_from_pdf("alpha", "Guide", &pdf_path, 2)
+        .unwrap();
+    repo.create_structured_chapter_at_rel("alpha", &dom.slug, "chapters/intro.md", "Intro", 1, &[])
+        .unwrap();
+
+    let mut app = App::new(repo).unwrap();
+    app.expand_project("alpha");
+    app.expand_project("beta");
+    app.reload_tree().unwrap();
+
+    // 1. Normal mode `yy` on PDF -> `p` on target Note pastes PDF into Note's parent project (`beta`).
+    app.select_pdf("alpha", "guide");
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+    assert!(app.pending_y);
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+    assert!(!app.pending_y);
+    assert_eq!(app.browser_clipboard.len(), 1);
+
+    app.select_note("beta", &n2.rel_path);
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+    assert_eq!(app.mode, Mode::Normal);
+    assert!(app.repo().load_dom("beta", "guide").is_ok());
+    assert!(app
+        .repo()
+        .chapter_path("beta", "guide", "chapters/intro.md")
+        .exists());
+
+    // 2. Normal mode `yy` on Note -> `p` on another Note opens ConfirmPaste prompt.
+    app.select_note("alpha", &n1.rel_path);
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+
+    app.select_note("beta", &n2.rel_path);
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+    assert_eq!(app.mode, Mode::ConfirmPaste);
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 18)).unwrap();
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    let prompt_screen = buffer_text(&terminal);
+    assert!(prompt_screen.contains("PASTE"), "expected PASTE badge:\n{prompt_screen}");
+    assert!(prompt_screen.contains("same-level"), "expected prompt text:\n{prompt_screen}");
+
+    // Choose `s` (same-level) -> creates `notes/first.md` under `beta`.
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+    assert_eq!(app.mode, Mode::Normal);
+    assert!(app.repo().note_path("beta", "notes/first.md").exists());
+
+    // Paste again onto `notes/target.md` and choose `n` (nested) -> creates `notes/target/first.md`.
+    app.select_note("beta", &n2.rel_path);
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+    assert_eq!(app.mode, Mode::ConfirmPaste);
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+    assert_eq!(app.mode, Mode::Normal);
+    assert!(app
+        .repo()
+        .note_path("beta", "notes/target/first.md")
+        .exists());
+
+    // Paste again and cancel with Esc -> no new file created.
+    app.select_note("beta", &n2.rel_path);
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+    assert_eq!(app.mode, Mode::ConfirmPaste);
+    app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.mode, Mode::Normal);
+    assert!(!app.repo().note_path("beta", "notes/first-2.md").exists());
+
+    // 3. Normal mode `yy` on Project -> `p` on Project prompts same-level vs nested.
+    app.select_project("alpha");
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+    app.select_project("beta");
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+    assert_eq!(app.mode, Mode::ConfirmPaste);
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+    assert_eq!(app.mode, Mode::Normal);
+    let nested_children = app.repo().list_child_projects(Some("beta")).unwrap();
+    assert_eq!(nested_children.len(), 1);
+    assert_eq!(nested_children[0].slug, "alpha-2");
+
+    // 4. Visual mode `v` -> `y` yanks range (deduplicating nested descendants) and `p` pastes.
+    app.select_note("beta", &n2.rel_path);
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+    assert_eq!(app.mode, Mode::Visual);
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+    assert_eq!(app.mode, Mode::Normal);
+    // `notes/target.md` is ancestor of `notes/target/first.md`, so dedup leaves 1 clipboard item.
+    assert_eq!(app.browser_clipboard.len(), 1);
+
+    // Visual `p` onto `alpha` project exits Visual mode and pastes the note tree directly.
+    app.select_project("alpha");
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+    assert_eq!(app.mode, Mode::Visual);
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+    assert_eq!(app.mode, Mode::Normal);
+    assert!(app.repo().note_path("alpha", "notes/target.md").exists());
+    assert!(app
+        .repo()
+        .note_path("alpha", "notes/target/first.md")
+        .exists());
+}

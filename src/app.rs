@@ -42,6 +42,7 @@ pub enum Mode {
     Visual,
     VisualBlock,
     ConfirmDelete,
+    ConfirmPaste,
     ConfirmQuit,
     Help,
 }
@@ -55,6 +56,7 @@ impl Mode {
             Self::Visual => "VIM VISUAL",
             Self::VisualBlock => "VIM V-BLOCK",
             Self::ConfirmDelete => "DELETE",
+            Self::ConfirmPaste => "PASTE",
             Self::ConfirmQuit => "CONFIRM",
             Self::Help => "HELP",
         }
@@ -790,6 +792,19 @@ pub enum DeleteTarget {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PastePlacement {
+    SameLevel,
+    Nested,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPaste {
+    pub items: Vec<EntityRef>,
+    pub target: EntityRef,
+    pub prompt: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingDelete {
     pub target: DeleteTarget,
@@ -909,7 +924,9 @@ pub struct App {
     pub pending_g: bool,
     pub pending_f: bool,
     pub pending_d: bool,
+    pub pending_y: bool,
     pub visual_anchor: Option<usize>,
+    pub browser_clipboard: Vec<EntityRef>,
     pub command_input: String,
     pub command_cursor: usize,
     pub command_hint_idx: Option<usize>,
@@ -935,6 +952,7 @@ pub struct App {
     pub floating_query: String,
     pub floating_target: Focus,
     pub pending_delete: Option<PendingDelete>,
+    pub pending_paste: Option<PendingPaste>,
     pub expanded_projects: HashSet<String>,
     pub expanded_notes: HashSet<(String, String)>,
     pub expanded_doms: HashSet<(String, String)>,
@@ -983,7 +1001,9 @@ impl App {
             pending_g: false,
             pending_f: false,
             pending_d: false,
+            pending_y: false,
             visual_anchor: None,
+            browser_clipboard: Vec::new(),
             command_input: String::new(),
             command_cursor: 0,
             command_hint_idx: None,
@@ -1009,6 +1029,7 @@ impl App {
             floating_query: String::new(),
             floating_target: Focus::RightPanel,
             pending_delete: None,
+            pending_paste: None,
             expanded_projects: HashSet::new(),
             expanded_notes: HashSet::new(),
             expanded_doms: HashSet::new(),
@@ -5293,6 +5314,7 @@ impl App {
             Mode::FuzzySearch => self.handle_fuzzy_key(key),
             Mode::Visual | Mode::VisualBlock => self.handle_browser_visual_key(key),
             Mode::ConfirmDelete => self.handle_confirm_key(key),
+            Mode::ConfirmPaste => self.handle_confirm_paste_key(key),
             Mode::ConfirmQuit => self.handle_confirm_quit_key(key),
             Mode::Help => self.handle_help_key(key),
         }
@@ -5357,6 +5379,29 @@ impl App {
                     std::mem::swap(anchor, &mut self.cursor);
                     self.refresh_preview();
                 }
+            }
+            KeyCode::Char('y') => {
+                let Some((start, end)) = self.browser_visual_range() else {
+                    self.visual_anchor = None;
+                    self.mode = Mode::Normal;
+                    return;
+                };
+                let entities: Vec<EntityRef> = self.nodes[start..=end]
+                    .iter()
+                    .map(|n| n.entity.clone())
+                    .collect();
+                self.visual_anchor = None;
+                self.pending_g = false;
+                self.count_buffer.clear();
+                self.mode = Mode::Normal;
+                self.yank_browser_entities(entities);
+            }
+            KeyCode::Char('p') => {
+                self.visual_anchor = None;
+                self.pending_g = false;
+                self.count_buffer.clear();
+                self.mode = Mode::Normal;
+                self.request_browser_paste();
             }
             KeyCode::Char('d') | KeyCode::Char('x') => {
                 let Some((start, end)) = self.browser_visual_range() else {
@@ -5482,6 +5527,9 @@ impl App {
 
         if !matches!(key.code, KeyCode::Char('d')) {
             self.pending_d = false;
+        }
+        if !matches!(key.code, KeyCode::Char('y')) {
+            self.pending_y = false;
         }
 
         match key.code {
@@ -5685,6 +5733,25 @@ impl App {
                 } else {
                     self.pending_d = true;
                 }
+            }
+            KeyCode::Char('y') if self.focus == Focus::Browser => {
+                self.pending_g = false;
+                self.pending_f = false;
+                if self.pending_y {
+                    self.pending_y = false;
+                    self.count_buffer.clear();
+                    if let Some(entity) = self.selected_entity() {
+                        self.yank_browser_entities(vec![entity]);
+                    }
+                } else {
+                    self.pending_y = true;
+                }
+            }
+            KeyCode::Char('p') if self.focus == Focus::Browser => {
+                self.pending_g = false;
+                self.pending_f = false;
+                self.count_buffer.clear();
+                self.request_browser_paste();
             }
             KeyCode::Char('G') => {
                 self.pending_g = false;
@@ -7331,6 +7398,639 @@ impl App {
                 self.set_status(StatusLevel::Info, "Delete cancelled");
             }
             _ => {}
+        }
+    }
+
+    fn handle_confirm_paste_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('s') | KeyCode::Char('S') => {
+                let Some(pending) = self.pending_paste.take() else {
+                    self.mode = Mode::Normal;
+                    return;
+                };
+                self.mode = Mode::Normal;
+                self.execute_browser_paste(pending.items, pending.target, PastePlacement::SameLevel);
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') => {
+                let Some(pending) = self.pending_paste.take() else {
+                    self.mode = Mode::Normal;
+                    return;
+                };
+                self.mode = Mode::Normal;
+                self.execute_browser_paste(pending.items, pending.target, PastePlacement::Nested);
+            }
+            KeyCode::Esc => {
+                self.pending_paste = None;
+                self.mode = Mode::Normal;
+                self.set_status(StatusLevel::Info, "Paste cancelled");
+            }
+            _ => {}
+        }
+    }
+
+    fn parent_note_rel(rel_path: &str) -> Option<String> {
+        let (dir, _) = rel_path.rsplit_once('/')?;
+        if dir == crate::config::NOTES_DIR_NAME {
+            None
+        } else {
+            Some(format!("{dir}.md"))
+        }
+    }
+
+    fn entity_project_slug(entity: &EntityRef) -> &str {
+        match entity {
+            EntityRef::Project { slug, .. } => slug,
+            EntityRef::Note { project_slug, .. }
+            | EntityRef::Dom { project_slug, .. }
+            | EntityRef::Pdf { project_slug, .. }
+            | EntityRef::Chapter { project_slug, .. } => project_slug,
+        }
+    }
+
+    fn entity_label(entity: &EntityRef) -> &str {
+        match entity {
+            EntityRef::Project { name, .. } => name,
+            EntityRef::Note { display_name, .. } => display_name,
+            EntityRef::Dom { title, .. } => title,
+            EntityRef::Pdf { filename, .. } => filename,
+            EntityRef::Chapter { display_name, .. } => display_name,
+        }
+    }
+
+    fn project_is_ancestor_of(
+        ancestor_slug: &str,
+        candidate_slug: &str,
+        all_projects: &[crate::domain::Project],
+    ) -> bool {
+        let mut cur = all_projects
+            .iter()
+            .find(|p| p.slug == candidate_slug)
+            .and_then(|p| p.parent.as_deref());
+        let mut hops = 0;
+        while let Some(parent) = cur {
+            if parent == ancestor_slug {
+                return true;
+            }
+            hops += 1;
+            if hops > all_projects.len() {
+                break;
+            }
+            cur = all_projects
+                .iter()
+                .find(|p| p.slug == parent)
+                .and_then(|p| p.parent.as_deref());
+        }
+        false
+    }
+
+    fn entity_is_descendant_of(
+        candidate: &EntityRef,
+        ancestor: &EntityRef,
+        all_projects: &[crate::domain::Project],
+    ) -> bool {
+        if candidate == ancestor {
+            return false;
+        }
+        match ancestor {
+            EntityRef::Project { slug: anc_slug, .. } => match candidate {
+                EntityRef::Project { slug, .. } => {
+                    Self::project_is_ancestor_of(anc_slug, slug, all_projects)
+                }
+                _ => {
+                    let proj = Self::entity_project_slug(candidate);
+                    proj == anc_slug || Self::project_is_ancestor_of(anc_slug, proj, all_projects)
+                }
+            },
+            EntityRef::Note {
+                project_slug: ap,
+                rel_path: ar,
+                ..
+            } => matches!(
+                candidate,
+                EntityRef::Note { project_slug: cp, rel_path: cr, .. }
+                    if cp == ap
+                        && cr.starts_with(&format!("{}/", crate::domain::note_child_dir_rel(ar)))
+            ),
+            EntityRef::Dom {
+                project_slug: ap,
+                slug: ad,
+                ..
+            }
+            | EntityRef::Pdf {
+                project_slug: ap,
+                dom_slug: ad,
+                ..
+            } => matches!(
+                candidate,
+                EntityRef::Chapter { project_slug: cp, dom_slug: cd, .. }
+                    if cp == ap && cd == ad
+            ),
+            EntityRef::Chapter {
+                project_slug: ap,
+                dom_slug: ad,
+                rel_path: ar,
+                ..
+            } => matches!(
+                candidate,
+                EntityRef::Chapter { project_slug: cp, dom_slug: cd, rel_path: cr, .. }
+                    if cp == ap
+                        && cd == ad
+                        && cr.starts_with(&format!(
+                            "{}/",
+                            crate::domain::chapter::chapter_child_dir_rel(ar)
+                        ))
+            ),
+        }
+    }
+
+    fn deduplicate_yanked_entities(&self, raw: Vec<EntityRef>) -> Vec<EntityRef> {
+        let all_projects = self.repo.list_projects().unwrap_or_default();
+        let mut unique = Vec::new();
+        for item in raw {
+            if !unique.contains(&item) {
+                unique.push(item);
+            }
+        }
+        let snapshot = unique.clone();
+        unique
+            .into_iter()
+            .filter(|cand| {
+                !snapshot
+                    .iter()
+                    .any(|anc| Self::entity_is_descendant_of(cand, anc, &all_projects))
+            })
+            .collect()
+    }
+
+    fn yank_browser_entities(&mut self, entities: Vec<EntityRef>) {
+        let deduped = self.deduplicate_yanked_entities(entities);
+        if deduped.is_empty() {
+            return;
+        }
+        let msg = if deduped.len() == 1 {
+            let item = &deduped[0];
+            let kind = match item {
+                EntityRef::Project { .. } => "project",
+                EntityRef::Note { .. } => "note",
+                EntityRef::Dom { .. } | EntityRef::Pdf { .. } => "PDF",
+                EntityRef::Chapter { .. } => "chapter",
+            };
+            format!("Yanked {kind} '{}'", Self::entity_label(item))
+        } else {
+            format!("Yanked {} item(s)", deduped.len())
+        };
+        self.browser_clipboard = deduped;
+        self.set_status(StatusLevel::Info, msg);
+    }
+
+    fn needs_paste_placement_prompt(items: &[EntityRef], target: &EntityRef) -> bool {
+        match target {
+            EntityRef::Note { .. } | EntityRef::Chapter { .. } => items
+                .iter()
+                .any(|e| matches!(e, EntityRef::Note { .. } | EntityRef::Chapter { .. })),
+            EntityRef::Project { .. } => items
+                .iter()
+                .any(|e| matches!(e, EntityRef::Project { .. })),
+            EntityRef::Dom { .. } | EntityRef::Pdf { .. } => false,
+        }
+    }
+
+    fn request_browser_paste(&mut self) {
+        if self.browser_clipboard.is_empty() {
+            self.set_status(StatusLevel::Info, "Clipboard is empty");
+            return;
+        }
+        let items = self.browser_clipboard.clone();
+        let Some(target) = self.selected_entity() else {
+            // Empty browser: allow pasting projects at root.
+            if items.iter().all(|e| matches!(e, EntityRef::Project { .. })) {
+                self.paste_root_projects(items);
+            } else {
+                self.set_status(
+                    StatusLevel::Error,
+                    "Select a target project, PDF, or note to paste into",
+                );
+            }
+            return;
+        };
+
+        if Self::needs_paste_placement_prompt(&items, &target) {
+            let label = Self::entity_label(&target);
+            let prompt = if items.len() == 1 {
+                format!(
+                    "Paste '{}' at '{label}': [s] same-level  [n] nested  [Esc] cancel",
+                    Self::entity_label(&items[0])
+                )
+            } else {
+                format!(
+                    "Paste {} item(s) at '{label}': [s] same-level  [n] nested  [Esc] cancel",
+                    items.len()
+                )
+            };
+            self.pending_paste = Some(PendingPaste {
+                items,
+                target,
+                prompt,
+            });
+            self.mode = Mode::ConfirmPaste;
+        } else {
+            self.execute_browser_paste(items, target, PastePlacement::Nested);
+        }
+    }
+
+    fn paste_root_projects(&mut self, items: Vec<EntityRef>) {
+        let mut pasted = 0usize;
+        let mut first_slug: Option<String> = None;
+        let mut last_err: Option<String> = None;
+        for item in items {
+            if let EntityRef::Project { slug, .. } = item {
+                match self.repo.copy_project(&slug, None) {
+                    Ok(proj) => {
+                        pasted += 1;
+                        if first_slug.is_none() {
+                            first_slug = Some(proj.slug);
+                        }
+                    }
+                    Err(err) => last_err = Some(err.to_string()),
+                }
+            }
+        }
+        if pasted > 0 {
+            if let Err(err) = self.reload_tree() {
+                self.set_status(StatusLevel::Error, format!("Reload failed: {err}"));
+                return;
+            }
+            if let Some(slug) = first_slug {
+                self.select_project(&slug);
+            }
+            self.trigger_auto_sync();
+            let msg = match last_err {
+                Some(err) => format!("Pasted {pasted} project(s) (with error: {err})"),
+                None => format!("Pasted {pasted} project(s)"),
+            };
+            self.set_status(StatusLevel::Info, msg);
+        } else if let Some(err) = last_err {
+            self.set_status(StatusLevel::Error, err);
+        }
+    }
+
+    fn execute_browser_paste(
+        &mut self,
+        items: Vec<EntityRef>,
+        target: EntityRef,
+        placement: PastePlacement,
+    ) {
+        let target_proj = Self::entity_project_slug(&target).to_owned();
+        let mut pasted = 0usize;
+        let mut first_pasted: Option<EntityRef> = None;
+        let mut errors: Vec<String> = Vec::new();
+
+        for item in items {
+            match item {
+                EntityRef::Pdf {
+                    project_slug: sp,
+                    dom_slug: sd,
+                    ..
+                }
+                | EntityRef::Dom {
+                    project_slug: sp,
+                    slug: sd,
+                    ..
+                } => match self.repo.copy_dom(&sp, &sd, &target_proj) {
+                    Ok(dom) => {
+                        pasted += 1;
+                        self.expand_project_ancestors(&target_proj);
+                        self.expand_project(&target_proj);
+                        if first_pasted.is_none() {
+                            first_pasted = Some(EntityRef::Pdf {
+                                project_slug: target_proj.clone(),
+                                dom_slug: dom.slug,
+                                filename: dom.title,
+                            });
+                        }
+                    }
+                    Err(err) => errors.push(err.to_string()),
+                },
+                EntityRef::Project { slug: sp, .. } => {
+                    let parent_slug = match (&target, placement) {
+                        (EntityRef::Project { slug: tp, .. }, PastePlacement::SameLevel) => {
+                            self.repo.load_project(tp).ok().and_then(|p| p.parent)
+                        }
+                        _ => Some(target_proj.clone()),
+                    };
+                    match self.repo.copy_project(&sp, parent_slug.as_deref()) {
+                        Ok(proj) => {
+                            pasted += 1;
+                            if let Some(ref p) = parent_slug {
+                                self.expand_project_ancestors(p);
+                                self.expand_project(p);
+                            }
+                            if first_pasted.is_none() {
+                                first_pasted = Some(EntityRef::Project {
+                                    slug: proj.slug,
+                                    name: proj.name,
+                                });
+                            }
+                        }
+                        Err(err) => errors.push(err.to_string()),
+                    }
+                }
+                EntityRef::Note {
+                    project_slug: sp,
+                    rel_path: sr,
+                    ..
+                } => match &target {
+                    EntityRef::Project { slug: tp, .. } => {
+                        match self.repo.copy_note(&sp, &sr, tp, None) {
+                            Ok(new_rel) => {
+                                pasted += 1;
+                                self.expand_project_ancestors(tp);
+                                self.expand_project(tp);
+                                if first_pasted.is_none() {
+                                    first_pasted = Some(EntityRef::Note {
+                                        project_slug: tp.clone(),
+                                        display_name: new_rel.clone(),
+                                        rel_path: new_rel,
+                                    });
+                                }
+                            }
+                            Err(err) => errors.push(err.to_string()),
+                        }
+                    }
+                    EntityRef::Note {
+                        project_slug: tp,
+                        rel_path: tr,
+                        ..
+                    } => {
+                        let parent_rel = match placement {
+                            PastePlacement::Nested => Some(tr.clone()),
+                            PastePlacement::SameLevel => Self::parent_note_rel(tr),
+                        };
+                        match self
+                            .repo
+                            .copy_note(&sp, &sr, tp, parent_rel.as_deref())
+                        {
+                            Ok(new_rel) => {
+                                pasted += 1;
+                                self.expand_project_ancestors(tp);
+                                self.expand_project(tp);
+                                if let Some(ref p) = parent_rel {
+                                    self.expanded_notes.insert((tp.clone(), p.clone()));
+                                }
+                                if first_pasted.is_none() {
+                                    first_pasted = Some(EntityRef::Note {
+                                        project_slug: tp.clone(),
+                                        display_name: new_rel.clone(),
+                                        rel_path: new_rel,
+                                    });
+                                }
+                            }
+                            Err(err) => errors.push(err.to_string()),
+                        }
+                    }
+                    EntityRef::Dom {
+                        project_slug: tp,
+                        slug: td,
+                        ..
+                    }
+                    | EntityRef::Pdf {
+                        project_slug: tp,
+                        dom_slug: td,
+                        ..
+                    } => match self.repo.copy_note_to_chapter(&sp, &sr, tp, td, None) {
+                        Ok(new_rel) => {
+                            pasted += 1;
+                            self.expand_project_ancestors(tp);
+                            self.expand_project(tp);
+                            self.expand_dom(tp, td);
+                            if first_pasted.is_none() {
+                                first_pasted = Some(EntityRef::Chapter {
+                                    project_slug: tp.clone(),
+                                    dom_slug: td.clone(),
+                                    display_name: new_rel.clone(),
+                                    rel_path: new_rel,
+                                });
+                            }
+                        }
+                        Err(err) => errors.push(err.to_string()),
+                    },
+                    EntityRef::Chapter {
+                        project_slug: tp,
+                        dom_slug: td,
+                        rel_path: tr,
+                        ..
+                    } => {
+                        let parent_rel = match placement {
+                            PastePlacement::Nested => Some(tr.clone()),
+                            PastePlacement::SameLevel => {
+                                crate::domain::chapter::parent_chapter_rel(tr)
+                            }
+                        };
+                        match self.repo.copy_note_to_chapter(
+                            &sp,
+                            &sr,
+                            tp,
+                            td,
+                            parent_rel.as_deref(),
+                        ) {
+                            Ok(new_rel) => {
+                                pasted += 1;
+                                self.expand_project_ancestors(tp);
+                                self.expand_project(tp);
+                                self.expand_dom(tp, td);
+                                if let Some(ref p) = parent_rel {
+                                    self.expanded_chapters.insert((
+                                        tp.clone(),
+                                        td.clone(),
+                                        p.clone(),
+                                    ));
+                                }
+                                if first_pasted.is_none() {
+                                    first_pasted = Some(EntityRef::Chapter {
+                                        project_slug: tp.clone(),
+                                        dom_slug: td.clone(),
+                                        display_name: new_rel.clone(),
+                                        rel_path: new_rel,
+                                    });
+                                }
+                            }
+                            Err(err) => errors.push(err.to_string()),
+                        }
+                    }
+                },
+                EntityRef::Chapter {
+                    project_slug: sp,
+                    dom_slug: sd,
+                    rel_path: sr,
+                    ..
+                } => match &target {
+                    EntityRef::Dom {
+                        project_slug: tp,
+                        slug: td,
+                        ..
+                    }
+                    | EntityRef::Pdf {
+                        project_slug: tp,
+                        dom_slug: td,
+                        ..
+                    } => match self.repo.copy_chapter(&sp, &sd, &sr, tp, td, None) {
+                        Ok(new_rel) => {
+                            pasted += 1;
+                            self.expand_project_ancestors(tp);
+                            self.expand_project(tp);
+                            self.expand_dom(tp, td);
+                            if first_pasted.is_none() {
+                                first_pasted = Some(EntityRef::Chapter {
+                                    project_slug: tp.clone(),
+                                    dom_slug: td.clone(),
+                                    display_name: new_rel.clone(),
+                                    rel_path: new_rel,
+                                });
+                            }
+                        }
+                        Err(err) => errors.push(err.to_string()),
+                    },
+                    EntityRef::Chapter {
+                        project_slug: tp,
+                        dom_slug: td,
+                        rel_path: tr,
+                        ..
+                    } => {
+                        let parent_rel = match placement {
+                            PastePlacement::Nested => Some(tr.clone()),
+                            PastePlacement::SameLevel => {
+                                crate::domain::chapter::parent_chapter_rel(tr)
+                            }
+                        };
+                        match self.repo.copy_chapter(
+                            &sp,
+                            &sd,
+                            &sr,
+                            tp,
+                            td,
+                            parent_rel.as_deref(),
+                        ) {
+                            Ok(new_rel) => {
+                                pasted += 1;
+                                self.expand_project_ancestors(tp);
+                                self.expand_project(tp);
+                                self.expand_dom(tp, td);
+                                if let Some(ref p) = parent_rel {
+                                    self.expanded_chapters.insert((
+                                        tp.clone(),
+                                        td.clone(),
+                                        p.clone(),
+                                    ));
+                                }
+                                if first_pasted.is_none() {
+                                    first_pasted = Some(EntityRef::Chapter {
+                                        project_slug: tp.clone(),
+                                        dom_slug: td.clone(),
+                                        display_name: new_rel.clone(),
+                                        rel_path: new_rel,
+                                    });
+                                }
+                            }
+                            Err(err) => errors.push(err.to_string()),
+                        }
+                    }
+                    EntityRef::Project { slug: tp, .. } => {
+                        match self.repo.copy_chapter_to_note(&sp, &sd, &sr, tp, None) {
+                            Ok(new_rel) => {
+                                pasted += 1;
+                                self.expand_project_ancestors(tp);
+                                self.expand_project(tp);
+                                if first_pasted.is_none() {
+                                    first_pasted = Some(EntityRef::Note {
+                                        project_slug: tp.clone(),
+                                        display_name: new_rel.clone(),
+                                        rel_path: new_rel,
+                                    });
+                                }
+                            }
+                            Err(err) => errors.push(err.to_string()),
+                        }
+                    }
+                    EntityRef::Note {
+                        project_slug: tp,
+                        rel_path: tr,
+                        ..
+                    } => {
+                        let parent_rel = match placement {
+                            PastePlacement::Nested => Some(tr.clone()),
+                            PastePlacement::SameLevel => Self::parent_note_rel(tr),
+                        };
+                        match self.repo.copy_chapter_to_note(
+                            &sp,
+                            &sd,
+                            &sr,
+                            tp,
+                            parent_rel.as_deref(),
+                        ) {
+                            Ok(new_rel) => {
+                                pasted += 1;
+                                self.expand_project_ancestors(tp);
+                                self.expand_project(tp);
+                                if let Some(ref p) = parent_rel {
+                                    self.expanded_notes.insert((tp.clone(), p.clone()));
+                                }
+                                if first_pasted.is_none() {
+                                    first_pasted = Some(EntityRef::Note {
+                                        project_slug: tp.clone(),
+                                        display_name: new_rel.clone(),
+                                        rel_path: new_rel,
+                                    });
+                                }
+                            }
+                            Err(err) => errors.push(err.to_string()),
+                        }
+                    }
+                },
+            }
+        }
+
+        if pasted > 0 {
+            if let Err(err) = self.reload_tree() {
+                self.set_status(StatusLevel::Error, format!("Reload failed: {err}"));
+                return;
+            }
+            if let Some(first) = first_pasted {
+                match first {
+                    EntityRef::Project { slug, .. } => self.select_project(&slug),
+                    EntityRef::Pdf {
+                        project_slug,
+                        dom_slug,
+                        ..
+                    }
+                    | EntityRef::Dom {
+                        project_slug,
+                        slug: dom_slug,
+                        ..
+                    } => self.select_pdf(&project_slug, &dom_slug),
+                    EntityRef::Note {
+                        project_slug,
+                        rel_path,
+                        ..
+                    } => self.select_note(&project_slug, &rel_path),
+                    EntityRef::Chapter {
+                        project_slug,
+                        dom_slug,
+                        rel_path,
+                        ..
+                    } => self.select_chapter(&project_slug, &dom_slug, &rel_path),
+                }
+            }
+            self.trigger_auto_sync();
+            if errors.is_empty() {
+                self.set_status(StatusLevel::Info, format!("Pasted {pasted} item(s)"));
+            } else {
+                self.set_status(
+                    StatusLevel::Error,
+                    format!("Pasted {pasted} item(s); {} failed: {}", errors.len(), errors[0]),
+                );
+            }
+        } else if let Some(err) = errors.into_iter().next() {
+            self.set_status(StatusLevel::Error, err);
         }
     }
 

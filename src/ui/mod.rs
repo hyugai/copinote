@@ -65,7 +65,8 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         | Mode::FuzzySearch
         | Mode::Visual
         | Mode::VisualBlock
-        | Mode::ConfirmDelete => {}
+        | Mode::ConfirmDelete
+        | Mode::ConfirmPaste => {}
     }
 
     if let Some(notice) = app.update_notice.as_ref()

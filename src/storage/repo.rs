@@ -884,4 +884,553 @@ impl Repository {
 
         Ok((removed, stripped_lines))
     }
+
+    // --- Deep Copy / Clone Helpers ---
+
+    fn rel_path_stem(rel_path: &str) -> &str {
+        let file = rel_path.rsplit('/').next().unwrap_or(rel_path);
+        file.strip_suffix(".md").unwrap_or(file)
+    }
+
+    fn unique_project_slug(&self, base_slug: &str) -> (String, Option<usize>) {
+        if !self.project_dir(base_slug).exists() {
+            return (base_slug.to_owned(), None);
+        }
+        for n in 2.. {
+            let candidate = format!("{base_slug}-{n}");
+            if !self.project_dir(&candidate).exists() {
+                return (candidate, Some(n));
+            }
+        }
+        unreachable!("unbounded suffix range")
+    }
+
+    fn unique_dom_slug(&self, target_project: &str, base_slug: &str) -> (String, Option<usize>) {
+        if !self.dom_dir(target_project, base_slug).exists() {
+            return (base_slug.to_owned(), None);
+        }
+        for n in 2.. {
+            let candidate = format!("{base_slug}-{n}");
+            if !self.dom_dir(target_project, &candidate).exists() {
+                return (candidate, Some(n));
+            }
+        }
+        unreachable!("unbounded suffix range")
+    }
+
+    fn unique_note_rel_path(
+        &self,
+        target_project: &str,
+        parent_rel: Option<&str>,
+        base_stem: &str,
+    ) -> String {
+        let base_dir = parent_rel.map(note_child_dir_rel).unwrap_or(NOTES_DIR_NAME);
+        let first = format!("{base_dir}/{base_stem}.md");
+        if !self.note_path(target_project, &first).exists()
+            && !self
+                .project_dir(target_project)
+                .join(note_child_dir_rel(&first))
+                .exists()
+        {
+            return first;
+        }
+        for n in 2.. {
+            let cand = format!("{base_dir}/{base_stem}-{n}.md");
+            if !self.note_path(target_project, &cand).exists()
+                && !self
+                    .project_dir(target_project)
+                    .join(note_child_dir_rel(&cand))
+                    .exists()
+            {
+                return cand;
+            }
+        }
+        unreachable!("unbounded suffix range")
+    }
+
+    fn unique_chapter_rel_path_under(
+        &self,
+        target_project: &str,
+        target_dom: &str,
+        dom: &Dom,
+        parent_rel: Option<&str>,
+        base_stem: &str,
+    ) -> String {
+        let base_dir = parent_rel
+            .map(crate::domain::chapter::chapter_child_dir_rel)
+            .unwrap_or(CHAPTERS_DIR_NAME);
+        let is_free = |cand: &str| {
+            !dom.chapters.iter().any(|c| c == cand)
+                && !self.chapter_path(target_project, target_dom, cand).exists()
+                && !self
+                    .dom_dir(target_project, target_dom)
+                    .join(crate::domain::chapter::chapter_child_dir_rel(cand))
+                    .exists()
+        };
+        let first = format!("{base_dir}/{base_stem}.md");
+        if is_free(&first) {
+            return first;
+        }
+        for n in 2.. {
+            let cand = format!("{base_dir}/{base_stem}-{n}.md");
+            if is_free(&cand) {
+                return cand;
+            }
+        }
+        unreachable!("unbounded suffix range")
+    }
+
+    fn snapshot_note_tree(&self, project_slug: &str, rel_path: &str) -> Result<NoteTreeSnapshot> {
+        let content = self.load_note(project_slug, rel_path)?;
+        let stem = Self::rel_path_stem(rel_path).to_owned();
+        let child_rel_dir = note_child_dir_rel(rel_path).to_owned();
+        let child_dir = self.project_dir(project_slug).join(&child_rel_dir);
+        let mut children = Vec::new();
+        if child_dir.is_dir() {
+            let mut names = Vec::new();
+            let entries = std_fs::read_dir(&child_dir).map_err(|source| StorageError::Io {
+                path: child_dir.clone(),
+                source,
+            })?;
+            for entry in entries {
+                let entry = entry.map_err(|source| StorageError::Io {
+                    path: child_dir.clone(),
+                    source,
+                })?;
+                let path = entry.path();
+                if path.is_file()
+                    && path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+                    && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                {
+                    names.push(name.to_owned());
+                }
+            }
+            names.sort();
+            for name in names {
+                let child_rel = format!("{child_rel_dir}/{name}");
+                children.push(self.snapshot_note_tree(project_slug, &child_rel)?);
+            }
+        }
+        Ok(NoteTreeSnapshot {
+            stem,
+            content,
+            children,
+        })
+    }
+
+    fn snapshot_chapter_tree(
+        &self,
+        project_slug: &str,
+        dom_slug: &str,
+        rel_path: &str,
+    ) -> Result<NoteTreeSnapshot> {
+        let dom = self.load_dom(project_slug, dom_slug)?;
+        self.snapshot_chapter_tree_with_dom(project_slug, dom_slug, &dom, rel_path)
+    }
+
+    fn snapshot_chapter_tree_with_dom(
+        &self,
+        project_slug: &str,
+        dom_slug: &str,
+        dom: &Dom,
+        rel_path: &str,
+    ) -> Result<NoteTreeSnapshot> {
+        let content = self.load_chapter(project_slug, dom_slug, rel_path)?;
+        let stem = Self::rel_path_stem(rel_path).to_owned();
+        let child_dir_rel = crate::domain::chapter::chapter_child_dir_rel(rel_path).to_owned();
+        let child_prefix = format!("{child_dir_rel}/");
+        let mut child_rels: Vec<String> = dom
+            .chapters
+            .iter()
+            .filter(|r| {
+                r.strip_prefix(&child_prefix)
+                    .is_some_and(|rest| !rest.contains('/'))
+            })
+            .cloned()
+            .collect();
+
+        // Also include any child `.md` files on disk not yet listed in `dom.chapters`.
+        let child_dir = self.dom_dir(project_slug, dom_slug).join(&child_dir_rel);
+        if child_dir.is_dir()
+            && let Ok(entries) = std_fs::read_dir(&child_dir)
+        {
+            let mut disk_rels = Vec::new();
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file()
+                    && path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+                    && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                {
+                    let rel = format!("{child_dir_rel}/{name}");
+                    if !child_rels.contains(&rel) {
+                        disk_rels.push(rel);
+                    }
+                }
+            }
+            disk_rels.sort();
+            child_rels.extend(disk_rels);
+        }
+
+        let mut children = Vec::new();
+        for child_rel in child_rels {
+            if self.chapter_path(project_slug, dom_slug, &child_rel).exists() {
+                children.push(self.snapshot_chapter_tree_with_dom(
+                    project_slug,
+                    dom_slug,
+                    dom,
+                    &child_rel,
+                )?);
+            }
+        }
+        Ok(NoteTreeSnapshot {
+            stem,
+            content,
+            children,
+        })
+    }
+
+    fn write_note_tree_snapshot(
+        &self,
+        target_project: &str,
+        target_parent_rel: Option<&str>,
+        snap: &NoteTreeSnapshot,
+    ) -> Result<String> {
+        let new_rel = self.unique_note_rel_path(target_project, target_parent_rel, &snap.stem);
+        let path = self.note_path(target_project, &new_rel);
+        fs::atomic_write_string(&path, &snap.content)?;
+        for child in &snap.children {
+            self.write_note_tree_snapshot(target_project, Some(&new_rel), child)?;
+        }
+        Ok(new_rel)
+    }
+
+    fn write_chapter_tree_snapshot(
+        &self,
+        target_project: &str,
+        target_dom: &str,
+        dom: &mut Dom,
+        target_parent_rel: Option<&str>,
+        snap: &NoteTreeSnapshot,
+    ) -> Result<String> {
+        let new_rel = self.unique_chapter_rel_path_under(
+            target_project,
+            target_dom,
+            dom,
+            target_parent_rel,
+            &snap.stem,
+        );
+        let path = self.chapter_path(target_project, target_dom, &new_rel);
+        fs::atomic_write_string(&path, &snap.content)?;
+        dom.add_chapter_ref(&new_rel);
+        for child in &snap.children {
+            self.write_chapter_tree_snapshot(
+                target_project,
+                target_dom,
+                dom,
+                Some(&new_rel),
+                child,
+            )?;
+        }
+        Ok(new_rel)
+    }
+
+    /// Deep-copies a standalone note (and all nested child notes) into `target_project`
+    /// under `target_parent_rel` (or top-level `notes/` when `None`).
+    pub fn copy_note(
+        &self,
+        src_project: &str,
+        src_rel: &str,
+        target_project: &str,
+        target_parent_rel: Option<&str>,
+    ) -> Result<String> {
+        let _ = self.load_project(target_project)?;
+        if let Some(parent) = target_parent_rel
+            && !self.note_path(target_project, parent).exists()
+        {
+            return Err(StorageError::NoteNotFound {
+                project: target_project.to_owned(),
+                note: parent.to_owned(),
+            });
+        }
+        let snap = self.snapshot_note_tree(src_project, src_rel)?;
+        self.write_note_tree_snapshot(target_project, target_parent_rel, &snap)
+    }
+
+    /// Deep-copies a chapter note (and any nested child chapters) into `target_dom`
+    /// under `target_parent_rel` (or top-level `chapters/` when `None`).
+    pub fn copy_chapter(
+        &self,
+        src_project: &str,
+        src_dom: &str,
+        src_rel: &str,
+        target_project: &str,
+        target_dom: &str,
+        target_parent_rel: Option<&str>,
+    ) -> Result<String> {
+        let mut dom = self.load_dom(target_project, target_dom)?;
+        if let Some(parent) = target_parent_rel
+            && !self.chapter_path(target_project, target_dom, parent).exists()
+        {
+            return Err(StorageError::ChapterNotFound {
+                project: target_project.to_owned(),
+                dom: target_dom.to_owned(),
+                chapter: parent.to_owned(),
+            });
+        }
+        let snap = self.snapshot_chapter_tree(src_project, src_dom, src_rel)?;
+        let new_rel = self.write_chapter_tree_snapshot(
+            target_project,
+            target_dom,
+            &mut dom,
+            target_parent_rel,
+            &snap,
+        )?;
+        fs::write_toml(&self.dom_manifest_path(target_project, target_dom), &dom)?;
+        Ok(new_rel)
+    }
+
+    /// Deep-copies a standalone note (and its nested children) as chapter note(s) under `target_dom`.
+    pub fn copy_note_to_chapter(
+        &self,
+        src_project: &str,
+        src_rel: &str,
+        target_project: &str,
+        target_dom: &str,
+        target_parent_rel: Option<&str>,
+    ) -> Result<String> {
+        let mut dom = self.load_dom(target_project, target_dom)?;
+        if let Some(parent) = target_parent_rel
+            && !self.chapter_path(target_project, target_dom, parent).exists()
+        {
+            return Err(StorageError::ChapterNotFound {
+                project: target_project.to_owned(),
+                dom: target_dom.to_owned(),
+                chapter: parent.to_owned(),
+            });
+        }
+        let snap = self.snapshot_note_tree(src_project, src_rel)?;
+        let new_rel = self.write_chapter_tree_snapshot(
+            target_project,
+            target_dom,
+            &mut dom,
+            target_parent_rel,
+            &snap,
+        )?;
+        fs::write_toml(&self.dom_manifest_path(target_project, target_dom), &dom)?;
+        Ok(new_rel)
+    }
+
+    /// Deep-copies a chapter note (and its nested children) as standalone note(s) under `target_project`.
+    pub fn copy_chapter_to_note(
+        &self,
+        src_project: &str,
+        src_dom: &str,
+        src_rel: &str,
+        target_project: &str,
+        target_parent_rel: Option<&str>,
+    ) -> Result<String> {
+        let _ = self.load_project(target_project)?;
+        if let Some(parent) = target_parent_rel
+            && !self.note_path(target_project, parent).exists()
+        {
+            return Err(StorageError::NoteNotFound {
+                project: target_project.to_owned(),
+                note: parent.to_owned(),
+            });
+        }
+        let snap = self.snapshot_chapter_tree(src_project, src_dom, src_rel)?;
+        self.write_note_tree_snapshot(target_project, target_parent_rel, &snap)
+    }
+
+    fn copy_markdown_dir_recursive(src_dir: &Path, dst_dir: &Path) -> Result<()> {
+        if !src_dir.is_dir() {
+            return Ok(());
+        }
+        fs::ensure_dir(dst_dir)?;
+        let entries = std_fs::read_dir(src_dir).map_err(|source| StorageError::Io {
+            path: src_dir.to_path_buf(),
+            source,
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|source| StorageError::Io {
+                path: src_dir.to_path_buf(),
+                source,
+            })?;
+            let path = entry.path();
+            let dst_path = dst_dir.join(entry.file_name());
+            if path.is_dir() {
+                Self::copy_markdown_dir_recursive(&path, &dst_path)?;
+            } else if path.is_file() {
+                let bytes = std_fs::read(&path).map_err(|source| StorageError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+                fs::atomic_write_bytes(&dst_path, &bytes)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Deep-copies a DOM (PDF, `dom.toml`, `annotations.json`, and all `chapters/`, excluding PNG cache)
+    /// into `target_project` with a unique slug and fresh ID.
+    pub fn copy_dom(
+        &self,
+        src_project: &str,
+        src_dom_slug: &str,
+        target_project: &str,
+    ) -> Result<Dom> {
+        let _ = self.load_project(target_project)?;
+        let src_dom = self.load_dom(src_project, src_dom_slug)?;
+        let (new_slug, suffix) = self.unique_dom_slug(target_project, &src_dom.slug);
+        let new_title = match suffix {
+            Some(n) => format!("{} {n}", src_dom.title),
+            None => src_dom.title.clone(),
+        };
+        let now = chrono::Utc::now();
+        let new_dom = Dom {
+            version: src_dom.version,
+            id: crate::domain::new_prefixed_id("dom"),
+            title: new_title,
+            slug: new_slug.clone(),
+            pdf_file: src_dom.pdf_file.clone(),
+            source_path: src_dom.source_path.clone(),
+            pdf_sha256: src_dom.pdf_sha256.clone(),
+            page_count: src_dom.page_count,
+            chapters: src_dom.chapters.clone(),
+            chapter_save_points: src_dom.chapter_save_points.clone(),
+            created_at: now,
+            updated_at: now,
+        };
+
+        let dst_dir = self.dom_dir(target_project, &new_slug);
+        fs::ensure_dir(&dst_dir)?;
+        fs::ensure_dir(&self.dom_chapters_dir(target_project, &new_slug))?;
+        fs::ensure_dir(&self.dom_cache_dir(target_project, &new_slug))?;
+
+        let src_pdf = self.dom_pdf_path(src_project, &src_dom);
+        if src_pdf.exists() {
+            fs::copy_pdf_readonly(&src_pdf, &self.dom_pdf_path(target_project, &new_dom))?;
+        }
+
+        let src_ann = self.dom_annotations_path(src_project, src_dom_slug);
+        if src_ann.exists() {
+            let anns: AnnotationsFile = fs::read_json(&src_ann)?;
+            fs::write_json(&self.dom_annotations_path(target_project, &new_slug), &anns)?;
+        } else {
+            fs::write_json(
+                &self.dom_annotations_path(target_project, &new_slug),
+                &AnnotationsFile::new(new_dom.pdf_sha256.clone()),
+            )?;
+        }
+
+        Self::copy_markdown_dir_recursive(
+            &self.dom_chapters_dir(src_project, src_dom_slug),
+            &self.dom_chapters_dir(target_project, &new_slug),
+        )?;
+
+        fs::write_toml(&self.dom_manifest_path(target_project, &new_slug), &new_dom)?;
+        Ok(new_dom)
+    }
+
+    fn snapshot_project_tree(
+        &self,
+        slug: &str,
+        all_projects: &[Project],
+        visited: &mut std::collections::HashSet<String>,
+    ) -> Result<ProjectTreeSnapshot> {
+        let project = self.load_project(slug)?;
+        let notes = self
+            .list_notes(slug)?
+            .into_iter()
+            .map(|n| n.rel_path)
+            .collect();
+        let doms = self.list_doms(slug)?.into_iter().map(|d| d.slug).collect();
+        let mut children = Vec::new();
+        for p in all_projects {
+            if p.parent.as_deref() == Some(slug) && visited.insert(p.slug.clone()) {
+                children.push(self.snapshot_project_tree(&p.slug, all_projects, visited)?);
+            }
+        }
+        Ok(ProjectTreeSnapshot {
+            project,
+            root_note_rels: notes,
+            dom_slugs: doms,
+            children,
+        })
+    }
+
+    fn write_project_tree_snapshot(
+        &self,
+        snap: &ProjectTreeSnapshot,
+        target_parent_slug: Option<&str>,
+    ) -> Result<Project> {
+        let (new_slug, suffix) = self.unique_project_slug(&snap.project.slug);
+        let new_name = match suffix {
+            Some(n) => format!("{} {n}", snap.project.name),
+            None => snap.project.name.clone(),
+        };
+        let now = chrono::Utc::now();
+        let new_project = Project {
+            version: snap.project.version,
+            id: crate::domain::new_prefixed_id("prj"),
+            name: new_name,
+            slug: new_slug.clone(),
+            parent: target_parent_slug.map(str::to_owned),
+            description: snap.project.description.clone(),
+            tags: snap.project.tags.clone(),
+            created_at: now,
+            updated_at: now,
+        };
+        let dir = self.project_dir(&new_slug);
+        fs::ensure_dir(&dir)?;
+        fs::ensure_dir(&dir.join(DOMS_DIR_NAME))?;
+        fs::write_toml(&self.project_manifest_path(&new_slug), &new_project)?;
+
+        for note_rel in &snap.root_note_rels {
+            self.copy_note(&snap.project.slug, note_rel, &new_slug, None)?;
+        }
+        for dom_slug in &snap.dom_slugs {
+            self.copy_dom(&snap.project.slug, dom_slug, &new_slug)?;
+        }
+        for child in &snap.children {
+            self.write_project_tree_snapshot(child, Some(&new_slug))?;
+        }
+        Ok(new_project)
+    }
+
+    /// Deep-copies a project (including all notes, DOMs/PDFs, and descendant sub-projects)
+    /// under `target_parent_slug` (or at root when `None`).
+    pub fn copy_project(
+        &self,
+        src_slug: &str,
+        target_parent_slug: Option<&str>,
+    ) -> Result<Project> {
+        if let Some(parent) = target_parent_slug {
+            let _ = self.load_project(parent)?;
+        }
+        let all_projects = self.list_projects()?;
+        let mut visited = std::collections::HashSet::new();
+        visited.insert(src_slug.to_owned());
+        let snap = self.snapshot_project_tree(src_slug, &all_projects, &mut visited)?;
+        self.write_project_tree_snapshot(&snap, target_parent_slug)
+    }
+}
+
+struct NoteTreeSnapshot {
+    stem: String,
+    content: String,
+    children: Vec<NoteTreeSnapshot>,
+}
+
+struct ProjectTreeSnapshot {
+    project: Project,
+    root_note_rels: Vec<String>,
+    dom_slugs: Vec<String>,
+    children: Vec<ProjectTreeSnapshot>,
 }

@@ -429,3 +429,117 @@ fn delete_chapter_cascades_nested_child_notes() {
         .exists());
     assert!(repo.chapter_path(&proj.slug, &dom.slug, "chapters/ch2.md").exists());
 }
+
+#[test]
+fn copy_note_dom_chapter_and_project_deep_clones_with_unique_slugs() {
+    let dir = TempDir::new().unwrap();
+    let repo = Repository::init(Config::for_repo_root(dir.path())).unwrap();
+
+    let p1 = repo.create_project("Alpha", "Source").unwrap();
+    let p2 = repo.create_project("Beta", "Target").unwrap();
+    let sub = repo
+        .create_project_under("Sub", "Child project", Some(&p1.slug))
+        .unwrap();
+
+    // Standalone note with nested child note.
+    let parent_note = repo.create_note(&p1.slug, None, "Overview").unwrap();
+    repo.save_note(&p1.slug, &parent_note.rel_path, "# Overview\nParent body\n")
+        .unwrap();
+    let child_note = repo
+        .create_note(&p1.slug, Some(&parent_note.rel_path), "Details")
+        .unwrap();
+    repo.save_note(&p1.slug, &child_note.rel_path, "# Details\nChild body\n")
+        .unwrap();
+
+    // Copy note into same project (deduplicates to overview-2.md) and self-nest without infinite loop.
+    let dup_rel = repo
+        .copy_note(&p1.slug, &parent_note.rel_path, &p1.slug, None)
+        .unwrap();
+    assert_eq!(dup_rel, "notes/overview-2.md");
+    assert_eq!(
+        repo.load_note(&p1.slug, "notes/overview-2/details.md").unwrap(),
+        "# Details\nChild body\n"
+    );
+
+    let self_nested = repo
+        .copy_note(
+            &p1.slug,
+            &parent_note.rel_path,
+            &p1.slug,
+            Some(&parent_note.rel_path),
+        )
+        .unwrap();
+    assert_eq!(self_nested, "notes/overview/overview.md");
+    assert!(repo
+        .note_path(&p1.slug, "notes/overview/overview/details.md")
+        .exists());
+
+    // DOM with PDF, chapter + nested section, and a cache PNG that must NOT be copied.
+    let pdf = dir.path().join("paper.pdf");
+    fs::write(&pdf, b"%PDF-1.4 stub").unwrap();
+    let dom = repo
+        .create_dom_from_pdf(&p1.slug, "Paper", &pdf, 4)
+        .unwrap();
+    repo.create_structured_chapter_at_rel(&p1.slug, &dom.slug, "chapters/ch1.md", "Ch1", 1, &[])
+        .unwrap();
+    repo.create_structured_chapter_at_rel(
+        &p1.slug,
+        &dom.slug,
+        "chapters/ch1/sec1.md",
+        "Sec1",
+        2,
+        &[],
+    )
+    .unwrap();
+    fs::write(
+        repo.dom_cache_dir(&p1.slug, &dom.slug).join("p1.png"),
+        b"cached-png",
+    )
+    .unwrap();
+
+    // Copy DOM into Beta (keeps slug `paper`, skips cache, keeps chapters & new id).
+    let copied_dom = repo.copy_dom(&p1.slug, &dom.slug, &p2.slug).unwrap();
+    assert_eq!(copied_dom.slug, "paper");
+    assert_ne!(copied_dom.id, dom.id);
+    assert!(repo.dom_pdf_path(&p2.slug, &copied_dom).exists());
+    assert!(repo
+        .chapter_path(&p2.slug, &copied_dom.slug, "chapters/ch1/sec1.md")
+        .exists());
+    assert!(!repo
+        .dom_cache_dir(&p2.slug, &copied_dom.slug)
+        .join("p1.png")
+        .exists());
+
+    // Copy DOM again into Beta -> deduplicated slug `paper-2`.
+    let copied_dom2 = repo.copy_dom(&p1.slug, &dom.slug, &p2.slug).unwrap();
+    assert_eq!(copied_dom2.slug, "paper-2");
+    assert_eq!(copied_dom2.title, "Paper 2");
+
+    // Cross-type copy: note -> chapter and chapter -> note.
+    let new_ch = repo
+        .copy_note_to_chapter(&p1.slug, &parent_note.rel_path, &p2.slug, &copied_dom.slug, None)
+        .unwrap();
+    assert_eq!(new_ch, "chapters/overview.md");
+    assert!(repo
+        .chapter_path(&p2.slug, &copied_dom.slug, "chapters/overview/details.md")
+        .exists());
+    let new_note = repo
+        .copy_chapter_to_note(&p1.slug, &dom.slug, "chapters/ch1.md", &p2.slug, None)
+        .unwrap();
+    assert_eq!(new_note, "notes/ch1.md");
+    assert!(repo.note_path(&p2.slug, "notes/ch1/sec1.md").exists());
+
+    // Deep-copy project Alpha (with child project Sub, notes, DOM) under Beta.
+    let cloned_proj = repo.copy_project(&p1.slug, Some(&p2.slug)).unwrap();
+    assert_eq!(cloned_proj.slug, "alpha-2");
+    assert_eq!(cloned_proj.parent.as_deref(), Some(p2.slug.as_str()));
+    assert_ne!(cloned_proj.id, p1.id);
+    let cloned_children = repo.list_child_projects(Some(&cloned_proj.slug)).unwrap();
+    assert_eq!(cloned_children.len(), 1);
+    assert_ne!(cloned_children[0].slug, sub.slug);
+    assert_eq!(
+        cloned_children[0].parent.as_deref(),
+        Some(cloned_proj.slug.as_str())
+    );
+    assert_eq!(repo.list_doms(&cloned_proj.slug).unwrap().len(), 1);
+}

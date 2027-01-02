@@ -46,6 +46,7 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
         Mode::Visual => (" VIM VISUAL ", Color::LightMagenta),
         Mode::VisualBlock => (" VIM V-BLOCK ", Color::LightMagenta),
         Mode::ConfirmDelete => (" DELETE ", Color::Red),
+        Mode::ConfirmPaste => (" PASTE ", Color::Cyan),
         Mode::ConfirmQuit => (" CONFIRM ", Color::Yellow),
         Mode::Help => (" HELP ", Color::Yellow),
         Mode::Normal if is_pty_editing => (" VIM ", Color::Magenta),
@@ -105,6 +106,8 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
         spans.push(Span::styled(" [g]", Style::default().fg(Color::Yellow)));
     } else if app.pending_d {
         spans.push(Span::styled(" [d]", Style::default().fg(Color::Yellow)));
+    } else if app.pending_y {
+        spans.push(Span::styled(" [y]", Style::default().fg(Color::Yellow)));
     } else if app.pending_f {
         spans.push(Span::styled(" [f]", Style::default().fg(Color::Yellow)));
     }
@@ -122,9 +125,10 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
             Mode::Command => "  |  Enter: complete/run  Tab: complete  Esc: cancel",
             Mode::FuzzySearch => "  |  type to filter  Tab/S-Tab: move  Enter: jump  Esc: cancel",
             Mode::Visual | Mode::VisualBlock => {
-                "  |  j/k gg/G: select  o: swap  d/x: del  Esc: cancel"
+                "  |  j/k gg/G: select  o: swap  y: yank  p: paste  d/x: del  Esc: cancel"
             }
             Mode::ConfirmDelete => "  |  y: confirm  n/Esc: cancel",
+            Mode::ConfirmPaste => "  |  s: same-level  n: nested  Esc: cancel",
             Mode::ConfirmQuit => "  |  s: save & quit  y: discard  n/Esc: cancel",
             Mode::Help => "  |  Esc/q/Enter: close",
             Mode::Normal if is_editing && is_chapter_insert => "  |  Esc: Vim normal",
@@ -148,9 +152,11 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
                 "  |  j/k: scroll  Up/Dn: page  +/-: zoom  t: text  /edit: annotate  ff: search  n/N: next/prev  Tab: panel  Esc/q: close"
             }
             Mode::Normal if app.has_right_panel() => {
-                "  |  j/k: move  h/l: fold  v/Ctrl+Q: visual  Tab: panel  Esc: close  /: cmd"
+                "  |  j/k: move  h/l: fold  yy/p/dd  v/Ctrl+Q: visual  Tab: panel  Esc: close  /: cmd"
             }
-            Mode::Normal => "  |  j/k: move  h/l: fold  v/Ctrl+Q: visual  ff: fuzzy  /: cmd  /help",
+            Mode::Normal => {
+                "  |  j/k: move  h/l: fold  yy/p/dd  v/Ctrl+Q: visual  ff: fuzzy  /: cmd  /help"
+            }
         };
         spans.push(Span::styled(hints, Style::default().fg(Color::DarkGray)));
     }
@@ -273,6 +279,23 @@ pub fn render_command_box(frame: &mut Frame, area: Rect, app: &App) {
                 Line::from(Span::styled(
                     label,
                     Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )),
+            )
+        }
+        Mode::ConfirmPaste => {
+            let label = app
+                .pending_paste
+                .as_ref()
+                .map(|p| p.prompt.as_str())
+                .unwrap_or("Paste as [s] same-level or [n] nested? [Esc] cancel");
+            (
+                Style::default().fg(Color::Cyan),
+                " Paste Mode ",
+                Line::from(Span::styled(
+                    label,
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
                 )),
             )
         }

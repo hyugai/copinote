@@ -364,3 +364,18 @@ src/
   - Guarded `record_current_chapter_save_point()` so out-of-range PDF pages (from scrolling past a boundary, `ff` content search jumps, or left-only `Live Note` switches) never overwrite a part's saved PDF page/scroll (preserving any existing valid PDF position and updating only `note_row`).
   - Guarded `open_chapter_in_pdf()` to ignore out-of-bounds stored save points in `dom.toml` and self-heal back to `start_page` with `scroll_px = 0`.
 - **Test:** Added `save_points_stay_within_part_page_range_and_self_heal_out_of_bounds` (`tests/pdf_poppler_tests.rs`).
+
+### Browser Normal & Visual Copy / Paste / Delete
+
+- **Deep-copy storage helpers (`src/storage/repo.rs`):**
+  - Added collision-free unique slug/path helpers (`-2`, `-3`, …) and snapshot-first recursive cloning (`copy_note`, `copy_chapter`, `copy_note_to_chapter`, `copy_chapter_to_note`, `copy_dom`, `copy_project`) using atomic writes and skipping rendered `.cache/` PNGs (safe against self-nesting loops).
+- **Browser clipboard & placement prompt (`src/app.rs`):**
+  - Added `Mode::ConfirmPaste`, `PastePlacement::{SameLevel, Nested}`, `PendingPaste`, `pending_y`, and `browser_clipboard`.
+  - **Normal mode (`Focus::Browser`):** `yy` yanks the selected entity, `p` pastes clipboard items onto the cursor target, `dd` deletes (inline confirm).
+  - **Visual / Visual-Block mode:** `y` yanks the selected range (deduplicating descendants when an ancestor is also selected), `p` pastes and exits Visual mode, `d`/`x` batch-deletes (inline confirm).
+  - **Paste rules:**
+    - Copied `Pdf`/`Dom` pasted onto `Project` or `Note` (or `Pdf`/`Chapter`) clones the PDF into that target's containing project.
+    - Pasting `Note`/`Chapter` onto `Note`/`Chapter`, or `Project` onto `Project`, opens inline `Mode::ConfirmPaste` (`s`: same-level sibling, `n`: nested child, `Esc`: cancel).
+    - Pasting `Note` onto `Project`/`Pdf` or `Chapter` onto `Project`/`Pdf` pastes directly without prompting and calls `trigger_auto_sync()`.
+- **UI (`src/ui/command_bar.rs`, `src/ui/mod.rs`, `src/ui/confirm.rs`):** Added `PASTE` status badge, `[y]` pending indicator, inline `Paste Mode` prompt box, and updated Normal/Visual/Help keybinding hints.
+- **Tests:** Added `copy_note_dom_chapter_and_project_deep_clones_with_unique_slugs` (`tests/storage_tests.rs`) and `browser_normal_and_visual_copy_paste_and_placement_prompt` (`tests/ui_tests.rs`).
