@@ -3453,6 +3453,37 @@ impl App {
 
     /// Navigates to `page`, landing at the bottom (`at_end = true`) or top (`at_end = false`).
     pub fn pdf_goto_page_with_pos(&mut self, page: usize, at_end: bool) {
+        // Before leaving the active chapter/section's page range, snapshot its last in-range
+        // save point so scrolling past a boundary never loses progress or crosses into another part.
+        if let Some((p, d, rel, cur_page, page_count)) = self
+            .pdf_viewer
+            .as_ref()
+            .and_then(|v| {
+                self.last_opened_chapter
+                    .as_ref()
+                    .filter(|(lp, ld, _)| lp == &v.project_slug && ld == &v.dom_slug)
+                    .map(|(lp, ld, r)| {
+                        (
+                            lp.clone(),
+                            ld.clone(),
+                            r.clone(),
+                            v.current_page,
+                            v.page_count.max(1),
+                        )
+                    })
+            })
+        {
+            let clamped = page.clamp(1, page_count);
+            if clamped != cur_page
+                && let Some((start, end)) = self.chapter_page_range(&p, &d, &rel)
+                && cur_page >= start
+                && cur_page <= end
+                && (clamped < start || clamped > end)
+            {
+                self.record_current_chapter_save_point();
+            }
+        }
+
         let (changed, needs_bboxes) = {
             let Some(viewer) = self.pdf_viewer.as_mut() else {
                 return;
@@ -3839,7 +3870,51 @@ impl App {
         out
     }
 
+    /// Computes the inclusive `[start_page, end_page]` bounds for `rel_path` based on YAML
+    /// `page:` frontmatter across `dom.chapters` in tree pre-order.
+    ///
+    /// - Parent chapters span through their descendants up to the page before the next
+    ///   non-descendant chapter/section with frontmatter.
+    /// - Sections and sub-sections span up to the page before the next non-descendant part
+    ///   (same-page siblings yield `start_page..=start_page`).
+    /// - Returns `None` when `rel_path` has no explicit `page:` frontmatter.
+    pub fn chapter_page_range(
+        &self,
+        project_slug: &str,
+        dom_slug: &str,
+        rel_path: &str,
+    ) -> Option<(usize, usize)> {
+        let dom = self.repo.load_dom(project_slug, dom_slug).ok()?;
+        let content = self.repo.load_chapter(project_slug, dom_slug, rel_path).ok()?;
+        let start_page = crate::domain::parse_chapter_frontmatter_page(&content)?;
+        let total_pages = dom.page_count.max(start_page);
+
+        let ordered = order_chapters_preorder(&dom.chapters);
+        let Some(pos) = ordered.iter().position(|(r, _, _)| r == rel_path) else {
+            return Some((start_page, total_pages));
+        };
+
+        let child_prefix = format!(
+            "{}/",
+            crate::domain::chapter::chapter_child_dir_rel(rel_path)
+        );
+        for (other, _, _) in &ordered[pos + 1..] {
+            if other.starts_with(&child_prefix) {
+                continue;
+            }
+            if let Ok(md) = self.repo.load_chapter(project_slug, dom_slug, other)
+                && let Some(next_start) = crate::domain::parse_chapter_frontmatter_page(&md)
+            {
+                let end_page = next_start.saturating_sub(1).max(start_page);
+                return Some((start_page, end_page.min(total_pages)));
+            }
+        }
+
+        Some((start_page, total_pages))
+    }
+
     /// Persists the active chapter's reading/cursor position into `dom.toml` if changed.
+    /// Refuses to write a PDF page outside the chapter/section's own `[start_page, end_page]`.
     pub fn record_current_chapter_save_point(&mut self) {
         let Some(viewer) = self.pdf_viewer.as_ref() else {
             return;
@@ -3878,15 +3953,34 @@ impl App {
                     .map(|n| n.row)
             })
             .unwrap_or(0);
-        let sp = ChapterSavePoint {
-            page: viewer.current_page.max(1),
-            scroll_px: viewer.scroll_px,
-            text_scroll: viewer.text_scroll,
-            note_row,
+        let cur_page = viewer.current_page.max(1);
+        let scroll_px = viewer.scroll_px;
+        let text_scroll = viewer.text_scroll;
+        let range = self.chapter_page_range(&p, &d, &rel_path);
+        let in_range = range.is_none_or(|(start, end)| cur_page >= start && cur_page <= end);
+
+        let Ok(mut dom) = self.repo.load_dom(&p, &d) else {
+            return;
         };
-        if let Ok(mut dom) = self.repo.load_dom(&p, &d)
-            && dom.set_save_point(&rel_path, sp)
+        let sp = if in_range {
+            ChapterSavePoint {
+                page: cur_page,
+                scroll_px,
+                text_scroll,
+                note_row,
+            }
+        } else if let Some(existing) = dom.save_point(&rel_path).cloned()
+            && range.is_none_or(|(start, end)| existing.page >= start && existing.page <= end)
         {
+            // Keep the existing in-range PDF position, updating only the note cursor row.
+            ChapterSavePoint {
+                note_row,
+                ..existing
+            }
+        } else {
+            return;
+        };
+        if dom.set_save_point(&rel_path, sp) {
             let _ = self.repo.update_dom(&p, &d, dom);
         }
     }
@@ -4801,8 +4895,11 @@ impl App {
             .unwrap_or_default();
         let annotations = self.repo.load_annotations(project_slug, dom_slug).ok();
         let resolved = resolve_chapter_page(&content, annotations.as_ref());
-        let target_page = saved_point
-            .as_ref()
+        let range = self.chapter_page_range(project_slug, dom_slug, rel_path);
+        let valid_pdf_save_point = saved_point.as_ref().filter(|sp| {
+            range.is_none_or(|(start, end)| sp.page >= start && sp.page <= end)
+        });
+        let target_page = valid_pdf_save_point
             .map(|s| s.page.max(1))
             .or(resolved)
             .unwrap_or(1);
@@ -4817,7 +4914,7 @@ impl App {
             self.select_chapter(project_slug, dom_slug, rel_path);
         }
         self.pdf_goto_page(target_page);
-        if let Some(sp) = saved_point.as_ref()
+        if let Some(sp) = valid_pdf_save_point
             && let Some(viewer) = self.pdf_viewer.as_mut()
         {
             viewer.scroll_px = sp.scroll_px;

@@ -1761,3 +1761,119 @@ fn nested_chapters_keep_preorder_in_dom_toml_and_floating_browser_with_folder_ic
     assert!(expanded.contains('\u{f097}'), "expected leaf section icon U+F097");
     assert!(expanded.contains('\u{f060d}'), "expected sub-section icon U+F060D");
 }
+
+#[test]
+fn save_points_stay_within_part_page_range_and_self_heal_out_of_bounds() {
+    use copinote::domain::ChapterSavePoint;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use copinote::pdf::{PageBBoxes, PdfResult};
+
+    struct Stub20;
+    impl PdfBackend for Stub20 {
+        fn page_count(&self, _: &Path) -> PdfResult<usize> {
+            Ok(20)
+        }
+        fn render_page(&self, _: &Path, _: usize, _: u16, out: &Path) -> PdfResult<PathBuf> {
+            Ok(out.to_path_buf())
+        }
+        fn extract_bboxes(&self, _: &Path) -> PdfResult<Vec<PageBBoxes>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = Repository::init(Config::for_repo_root(tmp.path())).unwrap();
+    repo.create_project("Books", "").unwrap();
+    let pdf_path = tmp.path().join("quantum.pdf");
+    fs::write(&pdf_path, b"%PDF-1.4 stub").unwrap();
+    let dom = repo
+        .create_dom_from_pdf("books", "Quantum", &pdf_path, 20)
+        .unwrap();
+
+    // Chapter 1 (p.2..=11) with sections:
+    //   sec-a (p.3..=5), sub-a1 (p.4..=4), sec-b (p.6..=6), sec-c (p.6..=11)
+    // Chapter 2 (p.12..=20)
+    repo.create_structured_chapter_at_rel("books", &dom.slug, "chapters/ch1.md", "Ch1", 2, &[])
+        .unwrap();
+    repo.create_structured_chapter_at_rel("books", &dom.slug, "chapters/ch1/sec-a.md", "Sec A", 3, &[])
+        .unwrap();
+    repo.create_structured_chapter_at_rel("books", &dom.slug, "chapters/ch1/sec-a/sub-a1.md", "Sub A1", 4, &[])
+        .unwrap();
+    repo.create_structured_chapter_at_rel("books", &dom.slug, "chapters/ch1/sec-b.md", "Sec B", 6, &[])
+        .unwrap();
+    repo.create_structured_chapter_at_rel("books", &dom.slug, "chapters/ch1/sec-c.md", "Sec C", 6, &[])
+        .unwrap();
+    repo.create_structured_chapter_at_rel("books", &dom.slug, "chapters/ch2.md", "Ch2", 12, &[])
+        .unwrap();
+
+    let mut app = App::with_pdf_backend(repo.clone(), Arc::new(Stub20)).unwrap();
+
+    // 1) Verify computed page ranges across parent, section, sub-section, same-page sibling, and last chapter.
+    assert_eq!(app.chapter_page_range("books", &dom.slug, "chapters/ch1.md"), Some((2, 11)));
+    assert_eq!(app.chapter_page_range("books", &dom.slug, "chapters/ch1/sec-a.md"), Some((3, 5)));
+    assert_eq!(app.chapter_page_range("books", &dom.slug, "chapters/ch1/sec-a/sub-a1.md"), Some((4, 5)));
+    assert_eq!(app.chapter_page_range("books", &dom.slug, "chapters/ch1/sec-b.md"), Some((6, 6)));
+    assert_eq!(app.chapter_page_range("books", &dom.slug, "chapters/ch1/sec-c.md"), Some((6, 11)));
+    assert_eq!(app.chapter_page_range("books", &dom.slug, "chapters/ch2.md"), Some((12, 20)));
+
+    // 2) Open sec-a (p.3..=5), scroll 3 -> 5 -> 6 (crossing into sec-b) -> exit Focus Mode.
+    //    Save point for sec-a must stay at 5 (last in-range page), NEVER 6!
+    app.open_chapter_in_pdf("books", &dom.slug, "chapters/ch1/sec-a.md", "Sec A");
+    app.pdf_goto_page(5);
+    app.pdf_goto_page(6); // crosses out of sec-a
+    app.pdf_goto_page(15); // way into ch2
+    app.close_right_panel();
+    let d1 = repo.load_dom("books", &dom.slug).unwrap();
+    assert_eq!(
+        d1.save_point("chapters/ch1/sec-a.md").map(|s| s.page),
+        Some(5),
+        "save point must record last in-range page and not cross into another part"
+    );
+
+    // 3) Scrolling backward before a part's start_page must not overwrite its save point either.
+    app.open_chapter_in_pdf("books", &dom.slug, "chapters/ch2.md", "Ch2");
+    assert_eq!(app.pdf_viewer.as_ref().unwrap().current_page, 12);
+    app.pdf_goto_page(14);
+    app.pdf_goto_page(11); // crosses backward into ch1
+    app.close_right_panel();
+    let d2 = repo.load_dom("books", &dom.slug).unwrap();
+    assert_eq!(d2.save_point("chapters/ch2.md").map(|s| s.page), Some(14));
+
+    // 4) Switching ONLY the left Live Note (`ff` from LiveNote) to ch2 while PDF sits on p.3 (sec-a)
+    //    must NOT corrupt ch2's save point with p.3!
+    app.open_chapter_details("books", &dom.slug, "chapters/ch1/sec-a.md", "Sec A");
+    app.pdf_goto_page(3);
+    assert_eq!(app.focus, copinote::app::Focus::LiveNote);
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    for c in "ch2".chars() {
+        app.handle_key_event(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        app.live_note.as_ref().map(|n| n.rel_path.as_str()),
+        Some("chapters/ch2.md")
+    );
+    app.close_right_panel();
+    let d3 = repo.load_dom("books", &dom.slug).unwrap();
+    assert_eq!(d3.save_point("chapters/ch2.md").map(|s| s.page), Some(14));
+
+    // 5) Pre-existing out-of-bounds save point in dom.toml self-heals to start_page on open.
+    let mut corrupted = repo.load_dom("books", &dom.slug).unwrap();
+    corrupted.set_save_point(
+        "chapters/ch1/sec-b.md",
+        ChapterSavePoint {
+            page: 18, // out of range for sec-b (6..=6)
+            scroll_px: 400,
+            text_scroll: 10,
+            note_row: 0,
+        },
+    );
+    repo.update_dom("books", &dom.slug, corrupted).unwrap();
+    app.open_chapter_in_pdf("books", &dom.slug, "chapters/ch1/sec-b.md", "Sec B");
+    let viewer = app.pdf_viewer.as_ref().unwrap();
+    assert_eq!(viewer.current_page, 6);
+    assert_eq!(viewer.scroll_px, 0);
+}

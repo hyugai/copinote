@@ -355,3 +355,12 @@ src/
   - Updated `floating_pdf_chapter_nodes()` to emit chapters via `order_chapters_preorder()` when `floating_query` is empty and preserve `expandable` flags during fuzzy filtering.
   - Updated `expand_or_open_current()` for `EntityRef::Chapter` to mirror `EntityRef::Note`: `Enter` toggles expand/collapse on chapters/sections with children, and opens the PDF in Focus Mode on leaf items (`l`/`Right` expands, `h`/`Left` collapses/parent).
 - **Test:** Added `nested_chapters_keep_preorder_in_dom_toml_and_floating_browser_with_folder_icons` (`tests/pdf_poppler_tests.rs`) verifying pre-order, floating browser structure, and all 6 new icon glyphs.
+
+### Part-Bounded Save Points
+
+- **`src/app.rs`:**
+  - Added `App::chapter_page_range()` computing each chapter/section/sub-section's inclusive `[start_page, end_page]` from `page:` frontmatter in pre-order (skipping descendants so parent chapters span their full range while sections/sub-sections stop before the next non-descendant part; returns `None` when a note has no `page:` frontmatter).
+  - Updated `pdf_goto_page_with_pos()` to snapshot the active part's last in-range save point right before crossing outside `[start_page, end_page]`.
+  - Guarded `record_current_chapter_save_point()` so out-of-range PDF pages (from scrolling past a boundary, `ff` content search jumps, or left-only `Live Note` switches) never overwrite a part's saved PDF page/scroll (preserving any existing valid PDF position and updating only `note_row`).
+  - Guarded `open_chapter_in_pdf()` to ignore out-of-bounds stored save points in `dom.toml` and self-heal back to `start_page` with `scroll_px = 0`.
+- **Test:** Added `save_points_stay_within_part_page_range_and_self_heal_out_of_bounds` (`tests/pdf_poppler_tests.rs`).
